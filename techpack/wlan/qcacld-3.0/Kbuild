@@ -18,7 +18,7 @@ ifeq ($(KERNEL_BUILD), y)
 	WLAN_COMMON_INC := $(WLAN_ROOT)/$(WLAN_COMMON_ROOT)
 	WLAN_FW_API := $(WLAN_ROOT)/../fw-api/
 	WLAN_PROFILE := qca6490
-	DYNAMIC_SINGLE_CHIP := qca6490
+	# No chip subdirectory: the vendor ships wlan/qca_cld/WCNSS_qcom_cfg.ini
 endif
 
 WLAN_COMMON_ROOT ?= cmn
