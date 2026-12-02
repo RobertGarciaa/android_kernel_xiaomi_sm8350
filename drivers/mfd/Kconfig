@@ -2380,6 +2380,17 @@ config MFD_ACER_A500_EC
 	  The controller itself is ENE KB930, it is running firmware
 	  customized for the specific needs of the Acer A500 hardware.
 
+config MFD_QCOM_I2C_PMIC
+	bool "QTI I2C PMIC support (downstream qcom,i2c-pmic)"
+	depends on I2C && OF
+	select IRQ_DOMAIN
+	select REGMAP_I2C
+	select MFD_CORE
+	help
+	  Downstream driver for Qualcomm Technologies, Inc. PMICs accessed over
+	  I2C (e.g. PM8008/PM8010 camera PMICs) bound via "qcom,i2c-pmic".
+	  Provides register access and interrupts to the child peripherals.
+
 config MFD_QCOM_PM8008
 	tristate "QCOM PM8008 Power Management IC"
 	depends on I2C && OF

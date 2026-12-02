@@ -1100,6 +1100,14 @@ config REGULATOR_QCOM_PM8008
 	  Select this option to enable support for the voltage regulators in
 	  Qualcomm PM8008 PMICs.
 
+config REGULATOR_QCOM_PM8008_LEGACY
+	bool "Qualcomm PM8008/PM8010 regulators (downstream qcom,pm8008-regulator)"
+	depends on MFD_QCOM_I2C_PMIC
+	help
+	  Downstream driver for the LDOs and chip enable of Qualcomm PM8008 and
+	  PM8010 PMICs as described by the "qcom,pm8008-regulator",
+	  "qcom,pm8010-regulator" and "qcom,pm8008-chip" device tree bindings.
+
 config REGULATOR_QCOM_REFGEN
 	tristate "Qualcomm REFGEN regulator driver"
 	depends on ARCH_QCOM || COMPILE_TEST
