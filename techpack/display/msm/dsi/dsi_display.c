@@ -978,6 +978,14 @@ int dsi_display_check_status(struct drm_connector *connector, void *display,
 	if (atomic_read(&panel->esd_recovery_pending))
 		goto release_panel_lock;
 
+	/*
+	 * The status register only reads back the full-power value in DPMS_ON;
+	 * in doze/LP and mid power transitions it legitimately differs (e.g.
+	 * display-on not set yet), which would be reported as a dead panel.
+	 */
+	if (panel->power_mode != SDE_MODE_DPMS_ON)
+		goto release_panel_lock;
+
 	status_mode = panel->esd_config.status_mode;
 
 	if ((status_mode == ESD_MODE_SW_SIM_SUCCESS) || is_sim_panel(display))
