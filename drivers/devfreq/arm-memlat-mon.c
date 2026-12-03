@@ -523,7 +523,15 @@ static int memlat_event_hotplug_coming_up(unsigned int cpu)
 	}
 	mutex_unlock(&cpu_grp->mons_lock);
 
-	return ret;
+	/*
+	 * Never fail the CPU coming up because of the monitor. Creating CPU
+	 * perf counters needs the SELinux perf_event cpu permission once the
+	 * policy is loaded; without it every CPU stays offline after resume.
+	 */
+	if (ret)
+		pr_warn("memlat: cpu %d up without its counters: %d\n", cpu, ret);
+
+	return 0;
 }
 
 static int memlat_event_hotplug_going_down(unsigned int cpu)
