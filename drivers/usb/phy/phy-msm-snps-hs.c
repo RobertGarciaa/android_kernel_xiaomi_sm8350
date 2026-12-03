@@ -127,6 +127,8 @@ struct msm_hsphy {
 
 	int			*param_override_seq;
 	int			param_override_seq_cnt;
+	int			*param_override_seq_host;
+	int			param_override_seq_cnt_host;
 
 	void __iomem		*phy_rcal_reg;
 	u32			rcal_mask;
@@ -654,6 +656,11 @@ static int msm_hsphy_init(struct usb_phy *uphy)
 	if (phy->param_override_seq)
 		hsusb_phy_write_seq(phy->base, phy->param_override_seq,
 				phy->param_override_seq_cnt, 0);
+
+	/* host mode has its own eye-diagram tuning on some boards */
+	if ((phy->phy.flags & PHY_HOST_MODE) && phy->param_override_seq_host)
+		hsusb_phy_write_seq(phy->base, phy->param_override_seq_host,
+				phy->param_override_seq_cnt_host, 0);
 
 	if (phy->pre_emphasis) {
 		u8 val = TXPREEMPAMPTUNE0(phy->pre_emphasis) &
@@ -1229,6 +1236,34 @@ static int msm_hsphy_probe(struct platform_device *pdev)
 				phy->param_override_seq_cnt);
 		if (ret) {
 			dev_err(dev, "qcom,param-override-seq read failed %d\n",
+				ret);
+			return ret;
+		}
+	}
+
+	phy->param_override_seq_cnt_host = of_property_count_elems_of_size(
+					dev->of_node,
+					"qcom,param-override-seq-host",
+					sizeof(*phy->param_override_seq_host));
+	if (phy->param_override_seq_cnt_host > 0) {
+		if (phy->param_override_seq_cnt_host % 2) {
+			dev_err(dev, "invalid param_override_seq_host_len\n");
+			return -EINVAL;
+		}
+
+		phy->param_override_seq_host = devm_kcalloc(dev,
+					phy->param_override_seq_cnt_host,
+					sizeof(*phy->param_override_seq_host),
+					GFP_KERNEL);
+		if (!phy->param_override_seq_host)
+			return -ENOMEM;
+
+		ret = of_property_read_u32_array(dev->of_node,
+				"qcom,param-override-seq-host",
+				phy->param_override_seq_host,
+				phy->param_override_seq_cnt_host);
+		if (ret) {
+			dev_err(dev, "qcom,param-override-seq-host read failed %d\n",
 				ret);
 			return ret;
 		}
