@@ -8248,6 +8248,31 @@ err_hs_detect:
 	return ret;
 }
 
+/*
+ * 6.18 ASoC fails the whole card when a link's CPU DAI has neither stream
+ * (msm-5.4 created it anyway). Drop such backends, e.g. MI2S ports the DT
+ * leaves without data lines.
+ */
+static void msm_drop_streamless_be_links(struct snd_soc_card *card)
+{
+	struct snd_soc_dai_link *links = (struct snd_soc_dai_link *)card->dai_link;
+	int i, n = 0;
+
+	for (i = 0; i < card->num_links; i++) {
+		struct snd_soc_dai *dai = links[i].no_pcm ?
+			snd_soc_find_dai_with_mutex(links[i].cpus) : NULL;
+
+		if (dai && !snd_soc_dai_stream_valid(dai, SNDRV_PCM_STREAM_PLAYBACK) &&
+		    !snd_soc_dai_stream_valid(dai, SNDRV_PCM_STREAM_CAPTURE)) {
+			dev_dbg(card->dev, "%s: dropping %s, CPU DAI has no stream\n",
+				__func__, links[i].name);
+			continue;
+		}
+		links[n++] = links[i];
+	}
+	card->num_links = n;
+}
+
 static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev)
 {
 	struct snd_soc_card *card = NULL;
@@ -9476,6 +9501,7 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 		ret = -EPROBE_DEFER;
 		goto err;
 	}
+	msm_drop_streamless_be_links(card);
 
 	/* Get maximum WSA device count for this platform */
 	ret = of_property_read_u32(pdev->dev.of_node,
