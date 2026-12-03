@@ -250,6 +250,14 @@ enum drm_mode_status {
  *
  * For printing you can use %DRM_MODE_FMT and DRM_MODE_ARG().
  */
+/*
+ * Downstream msm: per-mode DSI panel type in drm_display_mode.flags, as the
+ * 5.4 msm kernels exposed it. Older sdm userspace reads it to decide whether
+ * the panel can doze.
+ */
+#define DRM_MODE_FLAG_MSM_VID_MODE_PANEL	(1 << 29)
+#define DRM_MODE_FLAG_MSM_CMD_MODE_PANEL	(1 << 30)
+
 struct drm_display_mode {
 	/**
 	 * @clock:

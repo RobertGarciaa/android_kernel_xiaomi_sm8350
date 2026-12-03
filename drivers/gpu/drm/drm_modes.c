@@ -1654,7 +1654,9 @@ drm_mode_validate_basic(const struct drm_display_mode *mode)
 	if (mode->type & ~DRM_MODE_TYPE_ALL)
 		return MODE_BAD;
 
-	if (mode->flags & ~DRM_MODE_FLAG_ALL)
+	if (mode->flags & ~(DRM_MODE_FLAG_ALL |
+			    DRM_MODE_FLAG_MSM_VID_MODE_PANEL |
+			    DRM_MODE_FLAG_MSM_CMD_MODE_PANEL))
 		return MODE_BAD;
 
 	if ((mode->flags & DRM_MODE_FLAG_3D_MASK) > DRM_MODE_FLAG_3D_MAX)
