@@ -3315,6 +3315,8 @@ static void dwc3_msm_update_imem_pid(struct dwc3 *dwc)
 	}
 
 	cdev = gadget_get_drvdata(dwc->gadget);
+	if (!cdev)
+		return;
 
 	if (cdev->desc.idVendor == 0x05c6 && is_diag_enabled(cdev)) {
 		struct usb_gadget_string_container *uc;
@@ -5099,7 +5101,7 @@ static int dwc3_msm_vbus_notifier(struct notifier_block *nb,
 		 * HS path.  Only listen for if there are spoof
 		 * connect/disconnect commands.
 		 */
-		if (dwc && dwc->gadget->speed >= USB_SPEED_SUPER) {
+		if (dwc && dwc->gadget && dwc->gadget->speed >= USB_SPEED_SUPER) {
 			if (mdwc->eud_active)
 				wcd_usbss_dpdm_switch_update(true, true);
 			else
@@ -5536,9 +5538,15 @@ static ssize_t enable_l1_suspend_show(struct device *dev,
 	struct dwc3_msm *mdwc = dev_get_drvdata(dev);
 	struct dwc3	 *dwc = platform_get_drvdata(mdwc->dwc3);
 
+	if (!dwc)
+		return -ENODEV;
+
 	/* gadget lpm capability only when otg/gadget mode is supported */
 	if (!(mdwc->otg_capable) && (dwc->dr_mode == USB_DR_MODE_HOST))
 		return -EPERM;
+
+	if (!dwc->gadget)
+		return -ENODEV;
 
 	return scnprintf(buf, PAGE_SIZE, "%d\n", dwc->gadget->lpm_capable);
 
@@ -5553,9 +5561,15 @@ static ssize_t enable_l1_suspend_store(struct device *dev,
 	bool		 enable_l1;
 	int		 ret;
 
+	if (!dwc)
+		return -ENODEV;
+
 	/* gadget lpm capability only when otg/gadget mode is supported */
 	if (!(mdwc->otg_capable) && (dwc->dr_mode == USB_DR_MODE_HOST))
 		return -EPERM;
+
+	if (!dwc->gadget)
+		return -ENODEV;
 
 	ret = kstrtobool(buf, &enable_l1);
 	if (ret < 0) {
@@ -6180,15 +6194,14 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 	}
 
 	mdwc->dwc3_drd_sw = usb_role_switch_find_by_fwnode(dev_fwnode(dwc->dev));
-	if (IS_ERR(mdwc->dwc3_drd_sw)) {
-		dev_err(mdwc->dev, "failed to find dwc3 drd role switch\n");
-		ret = PTR_ERR(mdwc->dwc3_drd_sw);
-		goto depopulate;
-	}
+	if (!mdwc->dwc3_drd_sw && dwc->dr_mode == USB_DR_MODE_OTG)
+		dev_warn(mdwc->dev, "failed to find dwc3 drd role switch\n");
 
 	mdwc->dwc3_pm_ops = kzalloc(sizeof(struct dev_pm_ops), GFP_ATOMIC);
-	if (!mdwc->dwc3_pm_ops)
-		goto depopulate;
+	if (!mdwc->dwc3_pm_ops) {
+		ret = -ENOMEM;
+		goto put_role_switch;
+	}
 
 	dwc3_msm_override_pm_ops(dwc->dev, mdwc->dwc3_pm_ops, false);
 
@@ -6196,8 +6209,10 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 		dev_pm_syscore_device(dwc->dev, true);
 
 	mdwc->xhci_pm_ops = kzalloc(sizeof(struct dev_pm_ops), GFP_ATOMIC);
-	if (!mdwc->xhci_pm_ops)
+	if (!mdwc->xhci_pm_ops) {
+		ret = -ENOMEM;
 		goto free_dwc_pm_ops;
+	}
 
 	dwc3_msm_notify_event(dwc, DWC3_GSI_EVT_BUF_ALLOC, 0);
 	pm_runtime_set_autosuspend_delay(dwc->dev, 0);
@@ -6207,6 +6222,10 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 
 free_dwc_pm_ops:
 	kfree(mdwc->dwc3_pm_ops);
+
+put_role_switch:
+	usb_role_switch_put(mdwc->dwc3_drd_sw);
+	mdwc->dwc3_drd_sw = NULL;
 
 depopulate:
 	of_platform_depopulate(mdwc->dev);
@@ -6936,6 +6955,8 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	if (mdwc->hs_phy)
 		mdwc->hs_phy->flags &= ~PHY_HOST_MODE;
 	dwc3_msm_notify_event(dwc, DWC3_GSI_EVT_BUF_FREE, 0);
+	usb_role_switch_put(mdwc->dwc3_drd_sw);
+	mdwc->dwc3_drd_sw = NULL;
 	platform_device_put(mdwc->dwc3);
 	of_platform_depopulate(&pdev->dev);
 
@@ -7378,6 +7399,24 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		usb_role_switch_set_role(mdwc->dwc3_drd_sw, USB_ROLE_HOST);
 		if (dwc->dr_mode == USB_DR_MODE_OTG)
 			flush_work(&dwc->drd_work);
+		if (!dwc->xhci) {
+			dev_err(mdwc->dev, "%s: xhci device not created\n", __func__);
+			usb_unregister_notify(&mdwc->host_nb);
+			usb_phy_notify_disconnect(mdwc->hs_phy, USB_SPEED_HIGH);
+			if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER) {
+				mdwc->ss_phy->flags &= ~PHY_HOST_MODE;
+				usb_phy_notify_disconnect(mdwc->ss_phy,
+							  USB_SPEED_SUPER);
+			}
+			usb_redriver_notify_disconnect(mdwc->redriver);
+			pm_runtime_put_sync_autosuspend(mdwc->dev);
+			if (mdwc->wcd_usbss)
+				wcd_usbss_switch_update(WCD_USBSS_USB,
+							WCD_USBSS_CABLE_DISCONNECT);
+			mdwc->hs_phy->flags &= ~PHY_HOST_MODE;
+			vbus_regulator_toggle(mdwc, false);
+			return -ENODEV;
+		}
 		dwc3_msm_override_pm_ops(&dwc->xhci->dev, mdwc->xhci_pm_ops, true);
 		mdwc->in_host_mode = true;
 		pm_runtime_use_autosuspend(&dwc->xhci->dev);
