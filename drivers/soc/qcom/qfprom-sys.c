@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 
 struct qfprom_sys {
@@ -21,6 +22,7 @@ static ssize_t qfprom_sys_cell_read(struct file *filp, struct kobject *kobj,
 				char *buf, loff_t pos, size_t count)
 {
 	struct nvmem_cell *cell;
+	ssize_t ret;
 	size_t len;
 	u8 *data;
 
@@ -32,10 +34,9 @@ static ssize_t qfprom_sys_cell_read(struct file *filp, struct kobject *kobj,
 	if (IS_ERR(data))
 		return -EINVAL;
 
-	len = min(len, count);
-	memcpy(buf, data, len);
+	ret = memory_read_from_buffer(buf, count, &pos, data, len);
 	kfree(data);
-	return len;
+	return ret;
 }
 
 static int qfprom_sys_probe(struct platform_device *pdev)
@@ -73,6 +74,8 @@ static int qfprom_sys_probe(struct platform_device *pdev)
 
 	ret = of_property_read_string_array(dev->of_node, "nvmem-cell-names",
 						cells, cell_count);
+	if (ret < 0)
+		return ret;
 
 	for (i = 0; i < cell_count; i++) {
 		cell = nvmem_cell_get(dev, cells[i]);
@@ -107,7 +110,7 @@ static int qfprom_sys_probe(struct platform_device *pdev)
 	}
 
 	priv->cell_count = cell_count;
-	dev->platform_data = priv;
+	platform_set_drvdata(pdev, priv);
 	return 0;
 
 remove_cells:
@@ -124,10 +127,10 @@ static void qfprom_sys_remove(struct platform_device *pdev)
 	struct qfprom_sys *priv;
 	int i;
 
-	priv = dev_get_platdata(&pdev->dev);
+	priv = platform_get_drvdata(pdev);
 	for (i = 0; i < priv->cell_count; i++) {
-		nvmem_cell_put(priv->cells[i]);
 		sysfs_remove_bin_file(&pdev->dev.kobj, priv->attrs[i]);
+		nvmem_cell_put(priv->cells[i]);
 	}
 }
 
