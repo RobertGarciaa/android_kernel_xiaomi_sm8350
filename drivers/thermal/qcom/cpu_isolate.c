@@ -151,7 +151,7 @@ static int cpu_isolate_probe(struct platform_device *pdev)
 	int ret = 0, cpu;
 	struct device_node *dev_phandle, *subsys_np;
 	struct device *cpu_dev;
-	struct cpu_isolate_cdev *cpu_isolate_cdev;
+	struct cpu_isolate_cdev *cpu_isolate_cdev, *next;
 	struct device_node *np = pdev->dev.of_node;
 
 	INIT_LIST_HEAD(&cpu_isolate_cdev_list);
@@ -161,7 +161,8 @@ static int cpu_isolate_probe(struct platform_device *pdev)
 						GFP_KERNEL);
 		if (!cpu_isolate_cdev) {
 			of_node_put(subsys_np);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto err_cleanup;
 		}
 		cpu_isolate_cdev->cpu_id = -1;
 
@@ -190,24 +191,25 @@ static int cpu_isolate_probe(struct platform_device *pdev)
 
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "cpu-isolate/cdev:online",
 				cpu_isolate_hp_online, NULL);
-	if (ret < 0) {
-		struct cpu_isolate_cdev *next;
-
-		list_for_each_entry_safe(cpu_isolate_cdev, next,
-					 &cpu_isolate_cdev_list, node) {
-			of_node_put(cpu_isolate_cdev->np);
-			list_del(&cpu_isolate_cdev->node);
-		}
-		return ret;
-	}
+	if (ret < 0)
+		goto err_cleanup;
 	cpu_hp_online = ret;
 
 	return 0;
+
+err_cleanup:
+	list_for_each_entry_safe(cpu_isolate_cdev, next,
+				 &cpu_isolate_cdev_list, node) {
+		of_node_put(cpu_isolate_cdev->np);
+		list_del(&cpu_isolate_cdev->node);
+	}
+	return ret;
 }
 
 static void cpu_isolate_remove(struct platform_device *pdev)
 {
 	struct cpu_isolate_cdev *cpu_isolate_cdev, *next;
+	LIST_HEAD(tmp_list);
 	cpumask_t mask;
 
 	if (cpu_hp_online) {
@@ -219,10 +221,14 @@ static void cpu_isolate_remove(struct platform_device *pdev)
 		cancel_work_sync(&cpu_isolate_cdev->reg_work);
 
 	mutex_lock(&cpu_isolate_lock);
-	list_for_each_entry_safe(cpu_isolate_cdev, next,
-				 &cpu_isolate_cdev_list, node) {
-		if (cpu_isolate_cdev->cdev)
+	list_splice_init(&cpu_isolate_cdev_list, &tmp_list);
+	mutex_unlock(&cpu_isolate_lock);
+
+	list_for_each_entry_safe(cpu_isolate_cdev, next, &tmp_list, node) {
+		if (cpu_isolate_cdev->cdev) {
 			thermal_cooling_device_unregister(cpu_isolate_cdev->cdev);
+			cpu_isolate_cdev->cdev = NULL;
+		}
 		if (cpu_isolate_cdev->cpu_isolate_state) {
 			cpumask_clear(&mask);
 			cpumask_set_cpu(cpu_isolate_cdev->cpu_id, &mask);
@@ -232,7 +238,6 @@ static void cpu_isolate_remove(struct platform_device *pdev)
 		of_node_put(cpu_isolate_cdev->np);
 		list_del(&cpu_isolate_cdev->node);
 	}
-	mutex_unlock(&cpu_isolate_lock);
 }
 
 static const struct of_device_id cpu_isolate_match[] = {
