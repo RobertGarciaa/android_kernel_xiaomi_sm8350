@@ -16,6 +16,7 @@
 #define AWAKE_BIT BIT(PROC_AWAKE_ID)
 static struct qcom_smem_state *state;
 static struct wakeup_source *notify_ws;
+static int sleepstate_irq;
 
 static int sleepstate_pm_notifier(struct notifier_block *nb,
 				  unsigned long event, void *unused)
@@ -84,12 +85,20 @@ static int smp2p_sleepstate_probe(struct platform_device *pdev)
 		dev_err(dev, "fail to register smp2p threaded_irq=%d\n", irq);
 		goto err;
 	}
+	sleepstate_irq = irq;
 	return 0;
 err:
 	wakeup_source_unregister(notify_ws);
 err_ws:
 	unregister_pm_notifier(&sleepstate_pm_nb);
 	return ret;
+}
+
+static void smp2p_sleepstate_remove(struct platform_device *pdev)
+{
+	unregister_pm_notifier(&sleepstate_pm_nb);
+	devm_free_irq(&pdev->dev, sleepstate_irq, &pdev->dev);
+	wakeup_source_unregister(notify_ws);
 }
 
 static const struct of_device_id smp2p_slst_match_table[] = {
@@ -100,6 +109,7 @@ MODULE_DEVICE_TABLE(of, smp2p_slst_match_table);
 
 static struct platform_driver smp2p_sleepstate_driver = {
 	.probe = smp2p_sleepstate_probe,
+	.remove = smp2p_sleepstate_remove,
 	.driver = {
 		.name = "smp2p_sleepstate",
 		.of_match_table = smp2p_slst_match_table,
@@ -119,6 +129,12 @@ static int __init smp2p_sleepstate_init(void)
 	return 0;
 }
 
+static void __exit smp2p_sleepstate_exit(void)
+{
+	platform_driver_unregister(&smp2p_sleepstate_driver);
+}
+
 module_init(smp2p_sleepstate_init);
+module_exit(smp2p_sleepstate_exit);
 MODULE_DESCRIPTION("SMP2P SLEEP STATE");
 MODULE_LICENSE("GPL v2");
