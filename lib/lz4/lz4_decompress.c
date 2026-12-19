@@ -63,13 +63,13 @@ static const int dec64table[8] = {0, 0, 0, -1, -4, 1, 2, 3};
  */
 typedef enum { loop_error = -2, initial_error = -1, ok = 0 } variable_length_error;
 
-static FORCE_INLINE unsigned int read_variable_length(const BYTE **ip,
-						      const BYTE *lencheck,
-						      int loop_check,
-						      int initial_check,
-						      variable_length_error *error)
+static FORCE_INLINE size_t read_variable_length(const BYTE **ip,
+						const BYTE *lencheck,
+						int loop_check,
+						int initial_check,
+						variable_length_error *error)
 {
-	unsigned int length = 0;
+	size_t length = 0;
 	unsigned int s;
 
 	if (initial_check && unlikely((*ip) >= lencheck)) {
@@ -327,6 +327,8 @@ static FORCE_INLINE int LZ4_decompress_generic(
 
 		if ((checkOffset) && (unlikely(match + dictSize < lowPrefix)))
 			goto _output_error;
+		if (unlikely(offset == 0))
+			goto _output_error;
 
 		if (length == ML_MASK) {
 			variable_length_error error = ok;
@@ -335,10 +337,10 @@ static FORCE_INLINE int LZ4_decompress_generic(
 						       endOnInput, 0, &error);
 			if (error != ok)
 				goto _output_error;
+			length += MINMATCH;
 			if ((safeDecode) &&
 			    unlikely((uptrval)(op) + length < (uptrval)op))
 				goto _output_error;
-			length += MINMATCH;
 			if (op + length >= oend - FASTLOOP_SAFE_DISTANCE)
 				goto safe_match_copy;
 		} else {
@@ -578,6 +580,8 @@ _copy_match:
 			/* Error : offset outside buffers */
 			goto _output_error;
 		}
+		if (unlikely(offset == 0))
+			goto _output_error;
 
 		if (length == ML_MASK) {
 			variable_length_error error = ok;
@@ -587,15 +591,16 @@ _copy_match:
 			if (error != ok)
 				goto _output_error;
 
+			length += MINMATCH;
 			if ((safeDecode)
 				&& unlikely(
 					(uptrval)(op) + length < (uptrval)op)) {
 				/* overflow detection */
 				goto _output_error;
 			}
+		} else {
+			length += MINMATCH;
 		}
-
-		length += MINMATCH;
 
 #if LZ4_FAST_DEC_LOOP
 safe_match_copy:
