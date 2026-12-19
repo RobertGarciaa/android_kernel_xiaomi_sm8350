@@ -3023,10 +3023,9 @@ struct sde_csc_cfg *sde_plane_get_csc_cfg(struct drm_plane *plane)
 	psde = to_sde_plane(plane);
 	pstate = to_sde_plane_state(plane->state);
 
-	if (sde_plane_is_fod_layer(&pstate->base) ||
-	    (cstate && cstate->color_invert_on))
+	if (sde_plane_is_fod_layer(&pstate->base))
 		csc_ptr = NULL;
-	else if (psde->csc_pcc_ptr)
+	else if (psde->csc_pcc_ptr && !(cstate && cstate->color_invert_on))
 		csc_ptr = psde->csc_pcc_ptr;
 	else
 		csc_ptr = pstate->csc_ptr;
@@ -3633,13 +3632,12 @@ static inline void _sde_plane_set_csc_pcc(struct sde_plane *psde,
 	struct sde_crtc_state *cstate = crtc && crtc->state ?
 		to_sde_crtc_state(crtc->state) : NULL;
 
-	if (!pcc_cfg && psde->fod_dim_alpha)
+	if (cstate && cstate->color_invert_on)
+		pcc_cfg = NULL;
+	else if (!pcc_cfg && psde->fod_dim_alpha)
 		pcc_cfg = &sde_identity_pcc_cfg;
 
 	if (pcc_cfg == psde->pcc_cfg)
-		return;
-
-	if (cstate && cstate->color_invert_on)
 		return;
 
 	psde->pcc_cfg = pcc_cfg;
