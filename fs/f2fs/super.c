@@ -30,7 +30,6 @@
 #include <linux/ctype.h>
 #include <linux/fs_parser.h>
 #include <linux/cleancache.h>
-#include <linux/k61-stop.h>
 
 #include "f2fs.h"
 #include "node.h"
@@ -2864,13 +2863,6 @@ static int f2fs_enable_checkpoint(struct f2fs_sb_info *sbi)
 	return ret;
 }
 
-/* DEBUG (k61.data=ckpt): is the checkpoint of this f2fs disabled? */
-bool f2fs_k61_checkpoint_disabled(struct super_block *sb)
-{
-	return sb->s_magic == F2FS_SUPER_MAGIC &&
-	       is_sbi_flag_set(F2FS_SB(sb), SBI_CP_DISABLED);
-}
-
 static int __f2fs_remount(struct fs_context *fc, struct super_block *sb)
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
@@ -2946,20 +2938,6 @@ static int __f2fs_remount(struct fs_context *fc, struct super_block *sb)
 
 	/* flush outstanding errors before changing fs state */
 	flush_work(&sbi->s_error_work);
-
-	/*
-	 * DEBUG (k61.data=ckpt): while the checkpoint is disabled, refuse any
-	 * remount that would enable it again (commit the writes since it was
-	 * disabled). default_options() cleared checkpoint=disable, so that is
-	 * every remount that does not ask for it again: vold's commitChanges
-	 * (checkpoint=enable), but also an emergency read-only remount.
-	 */
-	if (k61_stop_data_ckpt && is_sbi_flag_set(sbi, SBI_CP_DISABLED) &&
-	    !test_opt(sbi, DISABLE_CHECKPOINT)) {
-		k61_stop_ckpt_refuse_enable(sb->s_id);
-		err = -EPERM;
-		goto restore_opts;
-	}
 
 	/*
 	 * Previous and new state of filesystem is RO,
@@ -5517,13 +5495,6 @@ try_onemore:
 		if (err)
 			f2fs_err(sbi, "Cannot turn on quotas: error %d", err);
 	}
-
-	/*
-	 * DEBUG (k61.data=ro): a read-only test mount must not replay fsync data
-	 * or clean up orphans. Both write, and the bio barrier stops the run.
-	 */
-	if (k61_stop_data_ro && f2fs_readonly(sb))
-		set_opt(sbi, NORECOVERY);
 
 	quota_enabled = f2fs_recover_quota_begin(sbi);
 #endif
