@@ -660,6 +660,8 @@ void qcom_icc_rpmh_sync_state(struct device *dev)
 	static int probe_count;
 	int num_providers;
 
+	icc_sync_state(dev);
+
 	for (num_providers = 0; oft[num_providers].data; num_providers++)
 		;
 
