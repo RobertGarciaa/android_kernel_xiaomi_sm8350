@@ -3097,7 +3097,7 @@ static int msm_compr_pointer(struct snd_soc_component *component,
 	struct snd_compr_runtime *runtime = cstream->runtime;
 	struct msm_compr_audio *prtd = runtime->private_data;
 	struct msm_compr_pdata *pdata = NULL;
-	struct snd_compr_tstamp tstamp;
+	struct snd_compr_tstamp64 tstamp;
 	uint64_t timestamp = 0;
 	int rc = 0, first_buffer;
 	unsigned long flags;
@@ -3114,7 +3114,7 @@ static int msm_compr_pointer(struct snd_soc_component *component,
 	}
 
 	pr_debug("%s\n", __func__);
-	memset(&tstamp, 0x0, sizeof(struct snd_compr_tstamp));
+	memset(&tstamp, 0x0, sizeof(struct snd_compr_tstamp64));
 
 	spin_lock_irqsave(&prtd->lock, flags);
 	tstamp.sampling_rate = prtd->sample_rate;
@@ -3132,7 +3132,7 @@ static int msm_compr_pointer(struct snd_soc_component *component,
 		pr_err_ratelimited("%s Got RESET EVENTS notification, return error\n",
 				   __func__);
 		tstamp.pcm_io_frames = 0;
-		memcpy(arg, &tstamp, sizeof(struct snd_compr_tstamp));
+		memcpy(arg, &tstamp, sizeof(struct snd_compr_tstamp64));
 		spin_unlock_irqrestore(&prtd->lock, flags);
 		return -ENETRESET;
 	}
@@ -3174,7 +3174,7 @@ static int msm_compr_pointer(struct snd_soc_component *component,
 	pr_debug("%s: timestamp = %lld usec\n", __func__, timestamp);
 	timestamp *= prtd->sample_rate;
 	tstamp.pcm_io_frames = (snd_pcm_uframes_t)div64_u64(timestamp, 1000000);
-	memcpy(arg, &tstamp, sizeof(struct snd_compr_tstamp));
+	memcpy(arg, &tstamp, sizeof(struct snd_compr_tstamp64));
 
 	return 0;
 }
