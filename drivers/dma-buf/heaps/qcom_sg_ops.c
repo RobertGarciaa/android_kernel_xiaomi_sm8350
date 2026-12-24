@@ -159,6 +159,13 @@ static unsigned long qcom_sg_coherent_attrs(struct dma_buf_attachment *attachmen
 	    !(attrs & DMA_ATTR_FORCE_NON_COHERENT) &&
 	    qcom_sg_dev_hint_cached(attachment->dev))
 		attrs |= DMA_ATTR_FORCE_COHERENT;
+
+	/*
+	 * The DMA API only looks at the device when it unmaps, and would
+	 * invalidate CPU writes that the hardware has already snooped.
+	 */
+	if (attrs & DMA_ATTR_FORCE_COHERENT)
+		attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 	return attrs;
 }
 
@@ -207,6 +214,7 @@ struct sg_table *qcom_sg_map_dma_buf(struct dma_buf_attachment *attachment,
 	}
 
 	a->mapped = true;
+	a->coherent = attrs & DMA_ATTR_FORCE_COHERENT;
 	mutex_unlock(&buffer->lock);
 	return table;
 
@@ -275,7 +283,7 @@ int qcom_sg_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 		invalidate_kernel_vmap_range(buffer->vaddr, buffer->len);
 
 	list_for_each_entry(a, &buffer->attachments, list) {
-		if (!a->mapped)
+		if (!a->mapped || a->coherent)
 			continue;
 		dma_sync_sgtable_for_cpu(a->dev, a->table, direction);
 	}
@@ -306,7 +314,7 @@ int qcom_sg_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 		flush_kernel_vmap_range(buffer->vaddr, buffer->len);
 
 	list_for_each_entry(a, &buffer->attachments, list) {
-		if (!a->mapped)
+		if (!a->mapped || a->coherent)
 			continue;
 		dma_sync_sgtable_for_device(a->dev, a->table, direction);
 	}
@@ -398,7 +406,7 @@ int qcom_sg_dma_buf_begin_cpu_access_partial(struct dma_buf *dmabuf,
 		invalidate_kernel_vmap_range(buffer->vaddr + offset, len);
 
 	list_for_each_entry(a, &buffer->attachments, list) {
-		if (!a->mapped)
+		if (!a->mapped || a->coherent)
 			continue;
 
 		ret = sgl_sync_range(a->dev, a->table->sgl, a->table->orig_nents,
@@ -433,7 +441,7 @@ int qcom_sg_dma_buf_end_cpu_access_partial(struct dma_buf *dmabuf,
 		flush_kernel_vmap_range(buffer->vaddr + offset, len);
 
 	list_for_each_entry(a, &buffer->attachments, list) {
-		if (!a->mapped)
+		if (!a->mapped || a->coherent)
 			continue;
 
 		ret = sgl_sync_range(a->dev, a->table->sgl, a->table->orig_nents,
