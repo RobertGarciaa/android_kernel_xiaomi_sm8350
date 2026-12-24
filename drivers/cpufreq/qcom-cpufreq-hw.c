@@ -964,6 +964,7 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.suspend	= qcom_cpufreq_hw_suspend,
 	.resume		= qcom_cpufreq_hw_resume,
 	.boost_enabled	= true,
+	.set_boost	= cpufreq_boost_set_sw,
 };
 
 static int qcom_cpufreq_hw_driver_probe(struct platform_device *pdev)
