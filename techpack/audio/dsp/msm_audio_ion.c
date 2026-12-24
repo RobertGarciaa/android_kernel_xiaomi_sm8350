@@ -198,7 +198,7 @@ static int msm_audio_ion_unmap_kernel(void *vaddr, void *handle, bool cma_mem)
 		goto err;
 	}
 
-	dma_buf_vunmap((struct dma_buf *)handle, vaddr);
+	dma_buf_vunmap_unlocked((struct dma_buf *)handle, vaddr);
 
 	rc = dma_buf_end_cpu_access((struct dma_buf *)handle, DMA_BIDIRECTIONAL);
 	if (rc) {
@@ -353,7 +353,7 @@ static int msm_audio_ion_map_kernel(void *handle,
 		goto exit;
 	}
 
-	rc = dma_buf_vmap((struct dma_buf *)handle, iosys_vmap);
+	rc = dma_buf_vmap_unlocked((struct dma_buf *)handle, iosys_vmap);
 	if (rc) {
 		pr_err("%s: kernel mapping of dma_buf failed\n",
 		       __func__);

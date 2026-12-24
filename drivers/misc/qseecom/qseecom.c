@@ -1452,7 +1452,7 @@ static int qseecom_vaddr_map(int ion_fd,
 	*sb_length = new_sgt->sgl->length;
 	//Invalidate the Buffer
 	dma_buf_begin_cpu_access(new_dma_buf, DMA_BIDIRECTIONAL);
-	ret = dma_buf_vmap(new_dma_buf, &new_dma_buf_map);
+	ret = dma_buf_vmap_unlocked(new_dma_buf, &new_dma_buf_map);
 	new_va = ret ? NULL : new_dma_buf_map.vaddr;
 	if (!new_va) {
 		pr_err("dma_buf_vmap failed\n");
@@ -1488,7 +1488,7 @@ static void qseecom_vaddr_unmap(void *vaddr, struct sg_table *sgt,
 	if (!dmabuf || !vaddr || !sgt || !attach)
 		return;
 	pr_err("Trying to unmap vaddr");
-	dma_buf_vunmap(dmabuf, &dmabufmap);
+	dma_buf_vunmap_unlocked(dmabuf, &dmabufmap);
 	dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 	qseecom_dmabuf_unmap(sgt, attach, dmabuf);
 }

@@ -434,7 +434,7 @@ static int alloc_dma_mem(size_t size, u32 align, u32 flags,
 		struct iosys_map map;
 
 		dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
-		mem->kvaddr = dma_buf_vmap(dbuf, &map) ? NULL : map.vaddr;
+		mem->kvaddr = dma_buf_vmap_unlocked(dbuf, &map) ? NULL : map.vaddr;
 		if (!mem->kvaddr) {
 			s_vpr_e(sid, "Failed to map shared mem in kernel\n");
 			rc = -EIO;
@@ -478,7 +478,7 @@ static int free_dma_mem(struct msm_smem *mem, u32 sid)
 	if (mem->kvaddr) {
 		struct iosys_map map = IOSYS_MAP_INIT_VADDR(mem->kvaddr);
 
-		dma_buf_vunmap(dbuf, &map);
+		dma_buf_vunmap_unlocked(dbuf, &map);
 		mem->kvaddr = NULL;
 		dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
 	}
