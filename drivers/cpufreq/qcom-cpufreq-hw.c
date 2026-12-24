@@ -75,6 +75,7 @@ struct qcom_cpufreq_data {
 	 */
 	struct mutex throttle_lock;
 	int hw_clk_domain;
+	bool accumulative_counter;
 	int throttle_irq;
 	char irq_name[15];
 	bool cancel_throttle;
@@ -169,7 +170,7 @@ u64 qcom_cpufreq_get_cpu_cycle_counter(int cpu)
 	spin_lock_irqsave(&cpu_counter->lock, flags);
 
 	offset = CYCLE_CNTR_OFFSET(topology_core_id(cpu), policy->related_cpus,
-					soc_data->accumulative_counter);
+					data->accumulative_counter);
 	val = readl_relaxed(data->base +
 					soc_data->reg_cycle_cntr + offset);
 
@@ -776,6 +777,9 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		data->base = base;
 		data->res = res;
 		data->hw_clk_domain = index;
+		data->accumulative_counter = data->soc_data->accumulative_counter &&
+			!of_property_read_bool(dev->of_node,
+					       "qcom,no-accumulative-counter");
 	}
 
 	base = data->base;
