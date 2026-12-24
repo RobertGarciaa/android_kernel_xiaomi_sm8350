@@ -2252,9 +2252,7 @@ static int ufs_qcom_pwr_change_notify(struct ufs_hba *hba,
 				enum ufs_notify_change_status status,
 				struct ufs_pa_layer_attr *dev_req_params)
 {
-	/* 6.18 passes the requested limits in and takes the result back */
-	struct ufs_pa_layer_attr dev_max = *dev_req_params;
-	struct ufs_pa_layer_attr *dev_max_params = &dev_max;
+	struct ufs_pa_layer_attr dev_max_params;
 	u32 val;
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	struct phy *phy = host->generic_phy;
@@ -2269,6 +2267,9 @@ struct ufs_qcom_dev_params ufs_qcom_cap;
 
 	switch (status) {
 	case PRE_CHANGE:
+		/* The core passes the limits in and takes the result back */
+		dev_max_params = *dev_req_params;
+
 		ufs_qcom_cap.hs_rx_gear = host->limit_rx_hs_gear;
 		ufs_qcom_cap.hs_tx_gear = host->limit_tx_hs_gear;
 		ufs_qcom_cap.pwm_tx_gear = host->limit_tx_pwm_gear;
@@ -2288,7 +2289,7 @@ struct ufs_qcom_dev_params ufs_qcom_cap;
 					UFS_QCOM_LIMIT_DESIRED_MODE;
 
 		ret = ufs_qcom_get_pwr_dev_param(&ufs_qcom_cap,
-						 dev_max_params,
+						 &dev_max_params,
 						 dev_req_params);
 		if (ret) {
 			dev_err(hba->dev, "%s: failed to determine capabilities\n",
