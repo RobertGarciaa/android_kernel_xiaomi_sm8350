@@ -782,15 +782,10 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * Treat smp2p interrupt as wakeup source, but keep it disabled
-	 * by default. User space can decide enabling it depending on its
-	 * use cases. For example if remoteproc crashes and device wants
-	 * to handle it immediatedly (e.g. to not miss phone calls) it can
-	 * enable wakeup source from user space, while other devices which
-	 * do not have proper autosleep feature may want to handle it with
-	 * other wakeup events (e.g. Power button) instead waking up immediately.
+	 * Remote processors report fatal errors through this interrupt, so it
+	 * has to wake the system. User space can still turn that off.
 	 */
-	device_set_wakeup_capable(&pdev->dev, true);
+	device_init_wakeup(&pdev->dev, true);
 
 	ret = dev_pm_set_wake_irq(&pdev->dev, irq);
 	if (ret)
