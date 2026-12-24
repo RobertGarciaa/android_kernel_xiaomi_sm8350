@@ -32,6 +32,7 @@
 #define CLK_HW_DIV			2
 #define LUT_TURBO_IND			1
 #define MAX_FN_SIZE			20
+#define SDPM_REG_CELLS			2
 
 #define GT_IRQ_STATUS			BIT(2)
 
@@ -66,6 +67,8 @@ struct qcom_cpufreq_soc_data {
 struct qcom_cpufreq_data {
 	void __iomem *base;
 	void __iomem *pdmem_base;
+	void __iomem **sdpm_base;
+	int sdpm_base_count;
 	struct resource *res;
 	const struct qcom_cpufreq_soc_data *soc_data;
 
@@ -193,6 +196,16 @@ u64 qcom_cpufreq_get_cpu_cycle_counter(int cpu)
 }
 EXPORT_SYMBOL(qcom_cpufreq_get_cpu_cycle_counter);
 
+/* Vote the shared CX/MX rails for a CPU frequency */
+static void qcom_cpufreq_sdpm_vote(struct qcom_cpufreq_data *data,
+				   unsigned long freq_khz)
+{
+	int i;
+
+	for (i = 0; i < data->sdpm_base_count; i++)
+		writel_relaxed(freq_khz / 1000, data->sdpm_base[i]);
+}
+
 static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 					unsigned int index)
 {
@@ -206,11 +219,17 @@ static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 			writel_relaxed(index, data->pdmem_base);
 	}
 
+	if (freq > policy->cur)
+		qcom_cpufreq_sdpm_vote(data, freq);
+
 	writel_relaxed(index, data->base + soc_data->reg_perf_state);
 
 	if (data->per_core_dcvs)
 		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
 			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
+
+	if (freq < policy->cur)
+		qcom_cpufreq_sdpm_vote(data, freq);
 
 	if (icc_scaling_enabled)
 		qcom_cpufreq_set_bw(policy, freq);
@@ -274,16 +293,25 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 	struct qcom_cpufreq_data *data = policy->driver_data;
 	const struct qcom_cpufreq_soc_data *soc_data = data->soc_data;
 	unsigned int index;
+	unsigned int freq;
 	unsigned int i;
 
 	index = policy->cached_resolved_idx;
+	freq = policy->freq_table[index].frequency;
+
+	if (freq > policy->cur)
+		qcom_cpufreq_sdpm_vote(data, freq);
+
 	writel_relaxed(index, data->base + soc_data->reg_perf_state);
 
 	if (data->per_core_dcvs)
 		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
 			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
 
-	return policy->freq_table[index].frequency;
+	if (freq < policy->cur)
+		qcom_cpufreq_sdpm_vote(data, freq);
+
+	return freq;
 }
 
 static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
@@ -710,6 +738,40 @@ static void qcom_cpufreq_hw_lmh_exit(struct qcom_cpufreq_data *data)
 	free_irq(data->throttle_irq, data);
 }
 
+static int qcom_cpufreq_hw_sdpm_init(struct device *dev,
+				     struct qcom_cpufreq_data *data, int index)
+{
+	char sdpm_name[MAX_FN_SIZE] = {};
+	u32 reg, size;
+	int len, i;
+
+	snprintf(sdpm_name, sizeof(sdpm_name), "qcom,sdpm-cx-mx-%d", index);
+	len = of_property_count_u32_elems(dev->of_node, sdpm_name);
+	if (len <= 0)
+		return 0;
+
+	len /= SDPM_REG_CELLS;
+	data->sdpm_base = devm_kcalloc(dev, len, sizeof(*data->sdpm_base),
+				       GFP_KERNEL);
+	if (!data->sdpm_base)
+		return -ENOMEM;
+
+	for (i = 0; i < len; i++) {
+		of_property_read_u32_index(dev->of_node, sdpm_name,
+					   i * SDPM_REG_CELLS, &reg);
+		of_property_read_u32_index(dev->of_node, sdpm_name,
+					   i * SDPM_REG_CELLS + 1, &size);
+		data->sdpm_base[i] = devm_ioremap(dev, reg, size);
+		if (!data->sdpm_base[i]) {
+			dev_err(dev, "Failed to map SDPM %d domain-%d\n", i, index);
+			return -ENOMEM;
+		}
+	}
+	data->sdpm_base_count = len;
+
+	return 0;
+}
+
 static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 {
 	struct platform_device *pdev = cpufreq_get_driver_data();
@@ -780,6 +842,10 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		data->accumulative_counter = data->soc_data->accumulative_counter &&
 			!of_property_read_bool(dev->of_node,
 					       "qcom,no-accumulative-counter");
+
+		ret = qcom_cpufreq_hw_sdpm_init(dev, data, index);
+		if (ret)
+			return ret;
 	}
 
 	base = data->base;
@@ -861,6 +927,25 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 		enable_irq(data->throttle_irq);
 }
 
+static int qcom_cpufreq_hw_suspend(struct cpufreq_policy *policy)
+{
+	unsigned long freq = policy->freq_table[0].frequency;
+
+	if (freq < policy->cur)
+		qcom_cpufreq_sdpm_vote(policy->driver_data, freq);
+
+	return 0;
+}
+
+static int qcom_cpufreq_hw_resume(struct cpufreq_policy *policy)
+{
+	/* policy->cur can be the throttled frequency */
+	qcom_cpufreq_sdpm_vote(policy->driver_data,
+			       qcom_cpufreq_get_freq(policy->cpu));
+
+	return 0;
+}
+
 static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 			  CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -876,6 +961,8 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
 	.name		= "qcom-cpufreq-hw",
 	.ready		= qcom_cpufreq_ready,
+	.suspend	= qcom_cpufreq_hw_suspend,
+	.resume		= qcom_cpufreq_hw_resume,
 	.boost_enabled	= true,
 };
 
