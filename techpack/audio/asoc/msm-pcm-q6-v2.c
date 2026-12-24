@@ -2277,6 +2277,7 @@ static int msm_pcm_add_chmap_controls(struct snd_soc_pcm_runtime *rtd)
 	struct snd_pcm *pcm = rtd->pcm;
 	struct snd_pcm_chmap *chmap_info;
 	struct snd_kcontrol *kctl;
+	char kctl_name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
 	int i, ret = 0;
 
 	pr_debug("%s, Channel map cntrl add\n", __func__);
@@ -2304,6 +2305,10 @@ static int msm_pcm_add_chmap_controls(struct snd_soc_pcm_runtime *rtd)
 		for (i = 0; i < kctl->count; i++)
 			kctl->vd[i].access |= SNDRV_CTL_ELEM_ACCESS_WRITE;
 
+		snprintf(kctl_name, sizeof(kctl_name), "%s%d", kctl->id.name,
+			 pcm->device);
+		snd_ctl_rename(pcm->card, kctl, kctl_name);
+
 		kctl->put = msm_pcm_chmap_ctl_put;
 		kctl->get = msm_pcm_chmap_ctl_get;
 	}
@@ -2330,6 +2335,10 @@ static int msm_pcm_add_chmap_controls(struct snd_soc_pcm_runtime *rtd)
 		kctl = chmap_info->kctl;
 		for (i = 0; i < kctl->count; i++)
 			kctl->vd[i].access |= SNDRV_CTL_ELEM_ACCESS_WRITE;
+
+		snprintf(kctl_name, sizeof(kctl_name), "%s%d", kctl->id.name,
+			 pcm->device);
+		snd_ctl_rename(pcm->card, kctl, kctl_name);
 
 		kctl->put = msm_pcm_chmap_ctl_put;
 		kctl->get = msm_pcm_chmap_ctl_get;
