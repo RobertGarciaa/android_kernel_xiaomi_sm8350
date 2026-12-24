@@ -258,6 +258,35 @@ static void memcpy32_fromio(void *dest, void __iomem *src, size_t size)
 }
 
 /**
+ * qmp_submit_waiting() - Submit the messages other channels have queued
+ * @mbox:	mailbox whose tx slot was just freed.
+ *
+ * All channels share one tx slot. The mailbox core keeps a message that was
+ * refused because the slot was busy, but only retries it when that same
+ * channel completes a transfer.
+ */
+static void qmp_submit_waiting(struct qmp_mbox *mbox)
+{
+	struct mbox_chan *chan;
+	unsigned long flags;
+	bool waiting;
+	int i;
+
+	for (i = 0; i < mbox->ctrl.num_chans; i++) {
+		chan = &mbox->ctrl.chans[i];
+
+		spin_lock_irqsave(&chan->lock, flags);
+		waiting = chan->cl && chan->msg_count &&
+			  chan->active_req == MBOX_NO_MSG;
+		spin_unlock_irqrestore(&chan->lock, flags);
+
+		/* With no active request this only submits the queued message */
+		if (waiting)
+			mbox_chan_txdone(chan, 0);
+	}
+}
+
+/**
  * qmp_notify_timeout() - Notify client of tx timeout with -ETIME
  * @work:	Structure for work that was scheduled.
  */
@@ -280,6 +309,7 @@ static void qmp_notify_timeout(struct work_struct *work)
 	mbox->tx_sent = false;
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 	mbox_chan_txdone(chan, err);
+	qmp_submit_waiting(mbox);
 }
 
 static inline void qmp_schedule_tx_timeout(struct qmp_mbox *mbox)
@@ -670,6 +700,7 @@ static void __qmp_rx_worker(struct qmp_mbox *mbox)
 
 				spin_unlock_irqrestore(&mbox->tx_lock, flags);
 				mbox_chan_txdone(&mbox->ctrl.chans[idx], 0);
+				qmp_submit_waiting(mbox);
 				spin_lock_irqsave(&mbox->tx_lock, flags);
 			}
 		}
