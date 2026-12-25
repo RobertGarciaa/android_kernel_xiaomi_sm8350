@@ -705,4 +705,16 @@ config QSEECOM_PROXY
 	 These callback functions can be used to start, shutdown and
 	 send commands to the trusted apps.
 
+config MI_HARDWARE_ID
+	tristate "Xiaomi hardware identification module"
+	default n
+	help
+	  This adds support for mi hwid.
+
+config MMHARDWARE_OTHER_DETECTION
+	tristate "Register xiaomi mmhardware detection module"
+	default n
+	help
+	  This adds support for mmhardware detection.
+
 endmenu

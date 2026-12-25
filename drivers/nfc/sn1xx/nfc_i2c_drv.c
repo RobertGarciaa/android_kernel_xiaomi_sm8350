@@ -264,13 +264,6 @@ int nfc_i2c_dev_probe(struct i2c_client *client)
 
 	pr_debug("%s: enter\n", __func__);
 
-	if (client->dev.of_node && !mmi_device_is_available(client->dev.of_node)) {
-		pr_err("%s : mmi: device not supported\n", __func__);
-		return -ENODEV;
-	} else {
-		pr_err("%s : supported device found\n", __func__);
-	}
-
 	//retrieve details of gpios from dt
 
 	ret = nfc_parse_dt(&client->dev, &nfc_gpio, &nfc_ldo, PLATFORM_IF_I2C);

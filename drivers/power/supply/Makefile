@@ -126,5 +126,6 @@ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
 obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
 obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 
-# tundra (from seventeen-6.1)
-obj-$(CONFIG_QTI_BATTERY_CHARGER)	+= qti_battery_charger.o
+# vendor (from seventeen-6.1)
+obj-$(CONFIG_QTI_BATTERY_CHARGER)	+= qti_battery_charger_main.o
+qti_battery_charger_main-y		:= qti_battery_charger.o qti_battery_charger_xiaomi.o

@@ -82,3 +82,5 @@ obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
 # vendor (from seventeen-6.1)
 obj-$(CONFIG_QSEECOM_PROXY) 	+= qseecom_proxy.o
 obj-$(CONFIG_QSEECOM)		+= qseecom/
+obj-$(CONFIG_MI_HARDWARE_ID)	+= hwid.o
+obj-$(CONFIG_MMHARDWARE_OTHER_DETECTION) += mmhardware_others.o

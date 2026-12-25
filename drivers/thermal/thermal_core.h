@@ -17,6 +17,8 @@
 #include "thermal_thresholds.h"
 #include "thermal_debugfs.h"
 
+struct class *thermal_class_get(void);
+
 struct thermal_attr {
 	struct device_attribute attr;
 	char name[THERMAL_NAME_LENGTH];

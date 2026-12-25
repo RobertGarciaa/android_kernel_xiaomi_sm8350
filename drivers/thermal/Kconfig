@@ -517,4 +517,11 @@ config LOONGSON2_THERMAL
 	  is higher than the high temperature threshold or lower than the low
 	  temperature threshold, the interrupt will occur.
 
+config MI_THERMAL_INTERFACE
+	tristate "Xiaomi thermal control interface"
+	depends on THERMAL
+	default n
+	help
+	  This is the Xiaomi thermal control sysfs interface (/sys/class/thermal/thermal_message).
+
 endif

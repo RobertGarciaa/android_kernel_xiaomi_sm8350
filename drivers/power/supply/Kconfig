@@ -1100,7 +1100,7 @@ config FUEL_GAUGE_MM8013
 
 config QTI_BATTERY_CHARGER
 	tristate "QTI Glink battery charger"
-	depends on QTI_PMIC_GLINK && EXTCON
+	depends on QTI_PMIC_GLINK
 	help
 	  Say Y here to enable Qualcomm Technologies, Inc. battery charger
 	  driver which interfaces with the charger firmware running on the
@@ -1110,5 +1110,47 @@ config QTI_BATTERY_CHARGER
 
 	  To compile the driver as a module, choose M here: the module will be
 	  called qti_battery_charger.
+
+config BQ2597X
+	bool "BQ2597X charger"
+	depends on QTI_BATTERY_CHARGER
+	help
+	  Say Y here to enable BQ2597X charger.
+
+config BQ_FG_1S
+	bool "BQ 1S battery cell config"
+	depends on QTI_BATTERY_CHARGER
+
+config BQ_FUEL_GAUGE
+	bool "BQ fuel gauge config"
+	depends on QTI_BATTERY_CHARGER
+
+config BQ_CLOUD_AUTHENTICATION
+	bool "BQ cloud authentication config"
+	depends on QTI_BATTERY_CHARGER
+
+config DUAL_FUEL_GAUGE
+	bool "Dual fuel gauge"
+	depends on QTI_BATTERY_CHARGER
+
+config MI_WIRELESS
+	bool "Xiaomi wireless charger config"
+	depends on QTI_BATTERY_CHARGER
+
+config AI_RSOC_M20
+	bool "Average current and RSOC config"
+	depends on QTI_BATTERY_CHARGER
+
+config RENOIR_FOR_BUILD
+	bool "Xiaomi renoir charger config"
+	depends on QTI_BATTERY_CHARGER
+
+config REDWOOD_FOR_BUILD
+	bool "Xiaomi redwood charger config"
+	depends on QTI_BATTERY_CHARGER
+
+config VENUS_FOR_BUILD
+	bool "Xiaomi venus charger config"
+	depends on QTI_BATTERY_CHARGER
 
 endif # POWER_SUPPLY

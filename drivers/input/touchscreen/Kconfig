@@ -1424,4 +1424,8 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+source "drivers/input/touchscreen/xiaomi/Kconfig"
+source "drivers/input/touchscreen/gt9897t/Kconfig"
+source "drivers/input/touchscreen/focaltech_3658u/Kconfig"
+
 endif

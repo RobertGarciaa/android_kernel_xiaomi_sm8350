@@ -27,7 +27,6 @@
 
 #include <linux/nfc_i2c_drv.h>
 #include <linux/nfc_i3c_drv.h>
-#include <linux/mmi_device.h>
 
 // Max device count for this driver
 #define DEV_COUNT            1

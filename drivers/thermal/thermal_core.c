@@ -1939,6 +1939,12 @@ static struct notifier_block thermal_pm_nb = {
 	.priority = INT_MIN,
 };
 
+struct class *thermal_class_get(void)
+{
+	return thermal_class;
+}
+EXPORT_SYMBOL_GPL(thermal_class_get);
+
 static int __init thermal_init(void)
 {
 	int result;
