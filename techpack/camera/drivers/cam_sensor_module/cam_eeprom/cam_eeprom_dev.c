@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include "cam_eeprom_dev.h"
@@ -9,6 +10,8 @@
 #include "cam_eeprom_core.h"
 #include "cam_debug_util.h"
 #include "camera_main.h"
+#include "cam_compat.h"
+#include "cam_mem_mgr_api.h"
 
 static int cam_eeprom_subdev_close_internal(struct v4l2_subdev *sd,
 	struct v4l2_subdev_fh *fh)
@@ -161,7 +164,7 @@ static int cam_eeprom_init_subdev(struct cam_eeprom_ctrl_t *e_ctrl)
 
 	e_ctrl->v4l2_dev_str.internal_ops = &cam_eeprom_internal_ops;
 	e_ctrl->v4l2_dev_str.ops = &cam_eeprom_subdev_ops;
-	strlcpy(e_ctrl->device_name, CAM_EEPROM_NAME,
+	strscpy(e_ctrl->device_name, CAM_EEPROM_NAME,
 		sizeof(e_ctrl->device_name));
 	e_ctrl->v4l2_dev_str.name = e_ctrl->device_name;
 	e_ctrl->v4l2_dev_str.sd_flags =
@@ -177,8 +180,7 @@ static int cam_eeprom_init_subdev(struct cam_eeprom_ctrl_t *e_ctrl)
 	return rc;
 }
 
-static int cam_eeprom_i2c_driver_probe(struct i2c_client *client,
-	 const struct i2c_device_id *id)
+static int cam_eeprom_i2c_driver_probe(struct i2c_client *client)
 {
 	int                             rc = 0;
 	struct cam_eeprom_ctrl_t       *e_ctrl = NULL;
@@ -190,14 +192,14 @@ static int cam_eeprom_i2c_driver_probe(struct i2c_client *client,
 		goto probe_failure;
 	}
 
-	e_ctrl = kzalloc(sizeof(*e_ctrl), GFP_KERNEL);
+	e_ctrl = CAM_MEM_ZALLOC(sizeof(*e_ctrl), GFP_KERNEL);
 	if (!e_ctrl) {
-		CAM_ERR(CAM_EEPROM, "kzalloc failed");
+		CAM_ERR(CAM_EEPROM, "CAM_MEM_ZALLOC failed");
 		rc = -ENOMEM;
 		goto probe_failure;
 	}
 
-	soc_private = kzalloc(sizeof(*soc_private), GFP_KERNEL);
+	soc_private = CAM_MEM_ZALLOC(sizeof(*soc_private), GFP_KERNEL);
 	if (!soc_private)
 		goto ectrl_free;
 
@@ -246,37 +248,43 @@ static int cam_eeprom_i2c_driver_probe(struct i2c_client *client,
 
 	return rc;
 free_soc:
-	kfree(soc_private);
+	CAM_MEM_FREE(soc_private);
+	soc_private = NULL;
 ectrl_free:
-	kfree(e_ctrl);
+	CAM_MEM_FREE(e_ctrl);
+	e_ctrl = NULL;
 probe_failure:
 	return rc;
 }
 
-static int cam_eeprom_i2c_driver_remove(struct i2c_client *client)
+int cam_eeprom_i2c_driver_remove_common(struct i2c_client *client)
 {
-	int                             i;
+	int rc = 0;
+	int i = 0;
 	struct v4l2_subdev             *sd = i2c_get_clientdata(client);
 	struct cam_eeprom_ctrl_t       *e_ctrl;
 	struct cam_eeprom_soc_private  *soc_private;
-	struct cam_hw_soc_info         *soc_info;
+	struct cam_hw_soc_info         *soc_info = NULL;
 
 	if (!sd) {
 		CAM_ERR(CAM_EEPROM, "Subdevice is NULL");
-		return -EINVAL;
+		rc = -EINVAL;
+		return rc;
 	}
 
 	e_ctrl = (struct cam_eeprom_ctrl_t *)v4l2_get_subdevdata(sd);
 	if (!e_ctrl) {
 		CAM_ERR(CAM_EEPROM, "eeprom device is NULL");
-		return -EINVAL;
+		rc = -EINVAL;
+		return rc;
 	}
 
 	soc_private =
 		(struct cam_eeprom_soc_private *)e_ctrl->soc_info.soc_private;
 	if (!soc_private) {
 		CAM_ERR(CAM_EEPROM, "soc_info.soc_private is NULL");
-		return -EINVAL;
+		rc = -EINVAL;
+		return rc;
 	}
 
 	CAM_INFO(CAM_EEPROM, "i2c driver remove invoked");
@@ -288,12 +296,17 @@ static int cam_eeprom_i2c_driver_remove(struct i2c_client *client)
 	cam_eeprom_shutdown(e_ctrl);
 	mutex_unlock(&(e_ctrl->eeprom_mutex));
 	mutex_destroy(&(e_ctrl->eeprom_mutex));
-	cam_unregister_subdev(&(e_ctrl->v4l2_dev_str));
-	kfree(soc_private);
-	v4l2_set_subdevdata(&e_ctrl->v4l2_dev_str.sd, NULL);
-	kfree(e_ctrl);
+	rc = cam_unregister_subdev(&(e_ctrl->v4l2_dev_str));
+	if (rc)
+		CAM_ERR(CAM_EEPROM, "unregistering eeprom subdev is not sucessful");
 
-	return 0;
+	CAM_MEM_FREE(soc_private);
+	soc_private = NULL;
+	v4l2_set_subdevdata(&e_ctrl->v4l2_dev_str.sd, NULL);
+	CAM_MEM_FREE(e_ctrl);
+	e_ctrl = NULL;
+
+	return rc;
 }
 
 static int cam_eeprom_spi_setup(struct spi_device *spi)
@@ -305,7 +318,7 @@ static int cam_eeprom_spi_setup(struct spi_device *spi)
 	struct cam_sensor_power_ctrl_t *power_info = NULL;
 	int                             rc = 0;
 
-	e_ctrl = kzalloc(sizeof(*e_ctrl), GFP_KERNEL);
+	e_ctrl = CAM_MEM_ZALLOC(sizeof(*e_ctrl), GFP_KERNEL);
 	if (!e_ctrl)
 		return -ENOMEM;
 
@@ -318,13 +331,14 @@ static int cam_eeprom_spi_setup(struct spi_device *spi)
 	e_ctrl->cal_data.mapdata = NULL;
 	e_ctrl->cal_data.map = NULL;
 
-	spi_client = kzalloc(sizeof(*spi_client), GFP_KERNEL);
+	spi_client = CAM_MEM_ZALLOC(sizeof(*spi_client), GFP_KERNEL);
 	if (!spi_client) {
-		kfree(e_ctrl);
+		CAM_MEM_FREE(e_ctrl);
+		e_ctrl = NULL;
 		return -ENOMEM;
 	}
 
-	eb_info = kzalloc(sizeof(*eb_info), GFP_KERNEL);
+	eb_info = CAM_MEM_ZALLOC(sizeof(*eb_info), GFP_KERNEL);
 	if (!eb_info)
 		goto spi_free;
 	e_ctrl->soc_info.soc_private = eb_info;
@@ -369,10 +383,13 @@ static int cam_eeprom_spi_setup(struct spi_device *spi)
 	return rc;
 
 board_free:
-	kfree(e_ctrl->soc_info.soc_private);
+	CAM_MEM_FREE(e_ctrl->soc_info.soc_private);
+	e_ctrl->soc_info.soc_private = NULL;
 spi_free:
-	kfree(spi_client);
-	kfree(e_ctrl);
+	CAM_MEM_FREE(spi_client);
+	spi_client = NULL;
+	CAM_MEM_FREE(e_ctrl);
+	e_ctrl = NULL;
 	return rc;
 }
 
@@ -391,23 +408,26 @@ static int cam_eeprom_spi_driver_probe(struct spi_device *spi)
 	return cam_eeprom_spi_setup(spi);
 }
 
-static int cam_eeprom_spi_driver_remove(struct spi_device *sdev)
+int cam_eeprom_spi_driver_remove_common(struct spi_device *sdev)
 {
-	int                             i;
 	struct v4l2_subdev             *sd = spi_get_drvdata(sdev);
 	struct cam_eeprom_ctrl_t       *e_ctrl;
 	struct cam_eeprom_soc_private  *soc_private;
 	struct cam_hw_soc_info         *soc_info;
+	int rc = 0;
+	int i = 0;
 
 	if (!sd) {
 		CAM_ERR(CAM_EEPROM, "Subdevice is NULL");
-		return -EINVAL;
+		rc = -EINVAL;
+		return rc;
 	}
 
 	e_ctrl = (struct cam_eeprom_ctrl_t *)v4l2_get_subdevdata(sd);
 	if (!e_ctrl) {
 		CAM_ERR(CAM_EEPROM, "eeprom device is NULL");
-		return -EINVAL;
+		rc = -EINVAL;
+		return rc;
 	}
 
 	soc_info = &e_ctrl->soc_info;
@@ -418,7 +438,11 @@ static int cam_eeprom_spi_driver_remove(struct spi_device *sdev)
 	cam_eeprom_shutdown(e_ctrl);
 	mutex_unlock(&(e_ctrl->eeprom_mutex));
 	mutex_destroy(&(e_ctrl->eeprom_mutex));
-	cam_unregister_subdev(&(e_ctrl->v4l2_dev_str));
+	rc = cam_unregister_subdev(&(e_ctrl->v4l2_dev_str));
+
+	if (rc)
+		CAM_ERR(CAM_EEPROM, "unregistering eeprom spi subdevis unsucessful");
+
 	kfree(e_ctrl->io_master_info.spi_client);
 	e_ctrl->io_master_info.spi_client = NULL;
 	soc_private =
@@ -431,8 +455,7 @@ static int cam_eeprom_spi_driver_remove(struct spi_device *sdev)
 	}
 	v4l2_set_subdevdata(&e_ctrl->v4l2_dev_str.sd, NULL);
 	kfree(e_ctrl);
-
-	return 0;
+	return rc;
 }
 
 static int cam_eeprom_component_bind(struct device *dev,
@@ -443,7 +466,7 @@ static int cam_eeprom_component_bind(struct device *dev,
 	struct cam_eeprom_soc_private  *soc_private = NULL;
 	struct platform_device *pdev = to_platform_device(dev);
 
-	e_ctrl = kzalloc(sizeof(struct cam_eeprom_ctrl_t), GFP_KERNEL);
+	e_ctrl = CAM_MEM_ZALLOC(sizeof(struct cam_eeprom_ctrl_t), GFP_KERNEL);
 	if (!e_ctrl)
 		return -ENOMEM;
 
@@ -456,14 +479,14 @@ static int cam_eeprom_component_bind(struct device *dev,
 	e_ctrl->userspace_probe = false;
 
 	e_ctrl->io_master_info.master_type = CCI_MASTER;
-	e_ctrl->io_master_info.cci_client = kzalloc(
+	e_ctrl->io_master_info.cci_client = CAM_MEM_ZALLOC(
 		sizeof(struct cam_sensor_cci_client), GFP_KERNEL);
 	if (!e_ctrl->io_master_info.cci_client) {
 		rc = -ENOMEM;
 		goto free_e_ctrl;
 	}
 
-	soc_private = kzalloc(sizeof(struct cam_eeprom_soc_private),
+	soc_private = CAM_MEM_ZALLOC(sizeof(struct cam_eeprom_soc_private),
 		GFP_KERNEL);
 	if (!soc_private) {
 		rc = -ENOMEM;
@@ -500,11 +523,14 @@ static int cam_eeprom_component_bind(struct device *dev,
 
 	return rc;
 free_soc:
-	kfree(soc_private);
+	CAM_MEM_FREE(soc_private);
+	soc_private = NULL;
 free_cci_client:
-	kfree(e_ctrl->io_master_info.cci_client);
+	CAM_MEM_FREE(e_ctrl->io_master_info.cci_client);
+	e_ctrl->io_master_info.cci_client = NULL;
 free_e_ctrl:
-	kfree(e_ctrl);
+	CAM_MEM_FREE(e_ctrl);
+	e_ctrl = NULL;
 
 	return rc;
 }
@@ -534,11 +560,14 @@ static void cam_eeprom_component_unbind(struct device *dev,
 	mutex_unlock(&(e_ctrl->eeprom_mutex));
 	mutex_destroy(&(e_ctrl->eeprom_mutex));
 	cam_unregister_subdev(&(e_ctrl->v4l2_dev_str));
-	kfree(soc_info->soc_private);
-	kfree(e_ctrl->io_master_info.cci_client);
+	CAM_MEM_FREE(soc_info->soc_private);
+	soc_info->soc_private = NULL;
+	CAM_MEM_FREE(e_ctrl->io_master_info.cci_client);
+	e_ctrl->io_master_info.cci_client = NULL;
 	platform_set_drvdata(pdev, NULL);
 	v4l2_set_subdevdata(&e_ctrl->v4l2_dev_str.sd, NULL);
-	kfree(e_ctrl);
+	CAM_MEM_FREE(e_ctrl);
+	e_ctrl = NULL;
 }
 
 const static struct component_ops cam_eeprom_component_ops = {
@@ -559,10 +588,9 @@ static int32_t cam_eeprom_platform_driver_probe(
 	return rc;
 }
 
-static int cam_eeprom_platform_driver_remove(struct platform_device *pdev)
+static void cam_eeprom_platform_driver_remove(struct platform_device *pdev)
 {
 	component_del(&pdev->dev, &cam_eeprom_component_ops);
-	return 0;
 }
 
 static const struct of_device_id cam_eeprom_dt_match[] = {

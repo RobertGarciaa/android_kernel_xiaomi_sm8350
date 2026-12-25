@@ -42,8 +42,7 @@ static int msm_v4l2_open(struct file *filp)
 		core->id, vid_dev->type);
 		return -ENOMEM;
 	}
-	clear_bit(V4L2_FL_USES_V4L2_FH, &vdev->flags);
-	filp->private_data = &(vidc_inst->event_handler);
+	v4l2_fh_add(&vidc_inst->event_handler, filp);
 	trace_msm_v4l2_vidc_open_end("msm v4l2_open end");
 	return 0;
 }
@@ -56,8 +55,8 @@ static int msm_v4l2_close(struct file *filp)
 	trace_msm_v4l2_vidc_close_start("msm v4l2_close start");
 	vidc_inst = get_vidc_inst(filp, NULL);
 
+	v4l2_fh_del(&vidc_inst->event_handler, filp);
 	rc = msm_vidc_close(vidc_inst);
-	filp->private_data = NULL;
 	trace_msm_v4l2_vidc_close_end("msm v4l2_close end");
 	return rc;
 }
@@ -446,7 +445,7 @@ static int msm_vidc_register_video_device(enum session_type sess_type,
 		V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_VIDEO_OUTPUT_MPLANE |
 		V4L2_CAP_STREAMING;
 	rc = video_register_device(&core->vdev[sess_type].vdev,
-					VFL_TYPE_GRABBER, nr);
+					VFL_TYPE_VIDEO, nr);
 	if (rc) {
 		d_vpr_e("Failed to register the video device\n");
 		return rc;
@@ -635,20 +634,20 @@ static int msm_vidc_probe(struct platform_device *pdev)
 	return -EINVAL;
 }
 
-static int msm_vidc_remove(struct platform_device *pdev)
+static void msm_vidc_remove(struct platform_device *pdev)
 {
 	int rc = 0;
 	struct msm_vidc_core *core;
 
 	if (!pdev) {
 		d_vpr_e("%s: invalid input %pK", __func__, pdev);
-		return -EINVAL;
+		return;
 	}
 
 	core = dev_get_drvdata(&pdev->dev);
 	if (!core) {
 		d_vpr_e("%s: invalid core", __func__);
-		return -EINVAL;
+		return;
 	}
 
 	if (core->vidc_core_workq)
@@ -669,7 +668,7 @@ static int msm_vidc_remove(struct platform_device *pdev)
 	mutex_destroy(&core->lock);
 	kfree(core);
 	kfree(vidc_driver->ctxt);
-	return rc;
+	return;
 }
 
 static int msm_vidc_pm_suspend(struct device *dev)

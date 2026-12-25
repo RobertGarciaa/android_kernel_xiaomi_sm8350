@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
  */
 
@@ -12,8 +12,9 @@
 #include <linux/debugfs.h>
 #include <linux/of_device.h>
 #include <linux/firmware.h>
-#include <drm/drmP.h>
+#include <linux/ktime.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_bridge.h>
 
 #include "msm_drv.h"
 #include "dsi_defs.h"
@@ -25,6 +26,13 @@
 #define DSI_CLIENT_NAME_SIZE		20
 #define MAX_CMDLINE_PARAM_LEN	 512
 #define MAX_CMD_PAYLOAD_SIZE	256
+
+#define DSI_MODE_MATCH_ACTIVE_TIMINGS (1 << 0)
+#define DSI_MODE_MATCH_PORCH_TIMINGS (1 << 1)
+#define DSI_MODE_MATCH_FULL_TIMINGS (DSI_MODE_MATCH_ACTIVE_TIMINGS | DSI_MODE_MATCH_PORCH_TIMINGS)
+#define DSI_MODE_MATCH_DSC_CONFIG (1 << 2)
+#define DSI_MODE_MATCH_NONDSC_BPP_CONFIG (1 << 3)
+
 /*
  * DSI Validate Mode modifiers
  * @DSI_VALIDATE_FLAG_ALLOW_ADJUST:	Allow mode validation to also do fixup
@@ -105,18 +113,10 @@ struct dsi_display_boot_param {
 
 /**
  * struct dsi_display_clk_info - dsi display clock source information
- * @src_clks:          Source clocks for DSI display.
- * @mux_clks:          Mux clocks used for DFPS.
- * @shadow_clks:       Used for D-phy clock switch.
- * @shadow_cphy_clks:  Used for C-phy clock switch.
+ * @pll_clks:  PLL clocks for DSI.
  */
 struct dsi_display_clk_info {
-	struct dsi_clk_link_set xo_clks;
-	struct dsi_clk_link_set src_clks;
-	struct dsi_clk_link_set mux_clks;
-	struct dsi_clk_link_set cphy_clks;
-	struct dsi_clk_link_set shadow_clks;
-	struct dsi_clk_link_set shadow_cphy_clks;
+	struct dsi_clk_link_set pll_clks;
 };
 
 /**
@@ -146,9 +146,12 @@ struct dsi_display_ext_bridge {
  * @list:             List pointer.
  * @is_active:        Is display active.
  * @is_cont_splash_enabled:  Is continuous splash enabled
+ * @is_hibernate_splash_enabled: Is hibernation splash enabled.
+ * @is_hibernate_exit: Is hibernate exit.
  * @sw_te_using_wd:   Is software te enabled
  * @display_lock:     Mutex for dsi_display interface.
  * @disp_te_gpio:     GPIO for panel TE interrupt.
+ * @is_spurious_interrupt: bool to specify spurious interrupt.
  * @is_te_irq_enabled:bool to specify whether TE interrupt is enabled.
  * @esd_te_gate:      completion gate to signal TE interrupt.
  * @ctrl_count:       Number of DSI interfaces required by panel.
@@ -163,6 +166,8 @@ struct dsi_display_ext_bridge {
  *		      index into the ctrl[MAX_DSI_CTRLS_PER_DISPLAY] array.
  * @cmd_master_idx:   The master controller for sending DSI commands to panel.
  * @video_master_idx: The master controller for enabling video engine.
+ * @dyn_bit_clk:      The DSI bit clock rate dynamically set by user mode client.
+ * @dyn_bit_clk_pending: Flag indicating the pending DSI dynamic bit clock rate change.
  * @cached_clk_rate:  The cached DSI clock rate set dynamically by sysfs.
  * @clkrate_change_pending: Flag indicating the pending DSI clock re-enabling.
  * @clock_info:       Clock sourcing for DSI display.
@@ -189,8 +194,7 @@ struct dsi_display_ext_bridge {
  * @te_source         vsync source pin information
  * @clk_gating_config Clocks for which clock gating needs to be enabled
  * @queue_cmd_waits   Indicates if wait for dma commands done has to be queued.
- * @dma_cmd_workq:	Pointer to the workqueue of DMA command transfer done
- *				wait sequence.
+ * @post_cmd_tx_workq: Pointer to the workqueue of post command transfer work.
  * @is_active:        status of the display
  * @trusted_vm_env:   Set to true, it the executing VM is Trusted VM.
  *                    Set to false, otherwise.
@@ -204,21 +208,19 @@ struct dsi_display {
 	struct drm_device *drm_dev;
 	struct drm_connector *drm_conn;
 	struct drm_connector *ext_conn;
-	struct class *class;
-	struct device *dev;
 
 	const char *name;
 	const char *display_type;
-	enum dsi_display_selection_type display_selection_type;
 	struct list_head list;
 	bool is_cont_splash_enabled;
+	bool is_hibernate_splash_enabled;
+	bool is_hibernate_exit;
 	bool sw_te_using_wd;
 	struct mutex display_lock;
 	int disp_te_gpio;
 	bool is_te_irq_enabled;
 	struct completion esd_te_gate;
-	bool needs_clk_src_reset;
-	bool needs_ctrl_vreg_disable;
+	bool is_spurious_interrupt;
 
 	u32 ctrl_count;
 	struct dsi_display_ctrl ctrl[MAX_DSI_CTRLS_PER_DISPLAY];
@@ -240,7 +242,9 @@ struct dsi_display {
 	u32 video_master_idx;
 
 	/* dynamic DSI clock info*/
-	u32  cached_clk_rate;
+	u32 dyn_bit_clk;
+	bool dyn_bit_clk_pending;
+	u32 cached_clk_rate;
 	atomic_t clkrate_change_pending;
 
 	struct dsi_display_clk_info clock_info;
@@ -291,7 +295,7 @@ struct dsi_display {
 	u32 te_source;
 	u32 clk_gating_config;
 	bool queue_cmd_waits;
-	struct workqueue_struct *dma_cmd_workq;
+	struct workqueue_struct *post_cmd_tx_workq;
 
 	/* panel id of the display */
 	u64 panel_id;
@@ -307,7 +311,7 @@ struct dsi_display {
 };
 
 int dsi_display_dev_probe(struct platform_device *pdev);
-int dsi_display_dev_remove(struct platform_device *pdev);
+void dsi_display_dev_remove(struct platform_device *pdev);
 
 /**
  * dsi_display_get_num_of_displays() - returns number of display devices
@@ -424,16 +428,7 @@ void dsi_display_put_mode(struct dsi_display *display,
  */
 int dsi_display_get_default_lms(void *dsi_display, u32 *num_lm);
 
-/**
- * dsi_display_get_qsync_min_fps() - get qsync min fps for given fps
- * @display:            Handle to display.
- * @mode_fps:           Fps value of current mode
- *
- * Return: error code.
- */
-int dsi_display_get_qsync_min_fps(void *dsi_display, u32 mode_fps);
-
-/**
+/*
  * dsi_conn_get_lm_from_mode() - retrieves LM count from dsi mode priv info
  * @display:            Handle to display.
  * @mode:               Pointer to DRM mode structure
@@ -446,12 +441,14 @@ int dsi_conn_get_lm_from_mode(void *dsi_display, const struct drm_display_mode *
  * dsi_display_find_mode() - retrieve cached DSI mode given relevant params
  * @display:            Handle to display.
  * @cmp:                Mode to use as comparison to find original
+ * @sub_mode:           Additional mode info to drm display mode
  * @out_mode:           Output parameter, pointer to retrieved mode
  *
  * Return: error code.
  */
 int dsi_display_find_mode(struct dsi_display *display,
-		const struct dsi_display_mode *cmp,
+		struct dsi_display_mode *cmp,
+		struct msm_sub_mode *sub_mode,
 		struct dsi_display_mode **out_mode);
 /**
  * dsi_display_validate_mode() - validates if mode is supported by display
@@ -635,8 +632,11 @@ int dsi_pre_clkon_cb(void *priv, enum dsi_clk_type clk_type,
  * Return: error code.
  */
 int dsi_display_unprepare(struct dsi_display *display);
-int dsi_display_set_ulp_load(struct dsi_display *display, bool enable);
-int dsi_display_set_tpg_state(struct dsi_display *display, bool enable);
+
+int dsi_display_set_tpg_state(struct dsi_display *display, bool enable,
+		enum dsi_test_pattern type,
+		u32 init_val,
+		enum dsi_ctrl_tpg_pattern pattern);
 
 int dsi_display_clock_gate(struct dsi_display *display, bool enable);
 int dsi_dispaly_static_frame(struct dsi_display *display, bool enable);
@@ -649,6 +649,14 @@ int dsi_dispaly_static_frame(struct dsi_display *display, bool enable);
  * Return: drm_panel/NULL.
  */
 struct drm_panel *dsi_display_get_drm_panel(struct dsi_display *display);
+
+/**
+ * dsi_display_has_dsc_switch_support() - check if dsc switch is supported.
+ * @display:            Handle to display.
+ *
+ * Return: True of panel supports both dsc and non-dsc modes.
+ */
+bool dsi_display_has_dsc_switch_support(struct dsi_display *display);
 
 /**
  * dsi_display_enable_event() - enable interrupt based connector event
@@ -701,9 +709,10 @@ int dsi_display_cmd_transfer(struct drm_connector *connector,
  * @cmd_buf_len:        Command buffer length in bytes
  * @recv_buf:           Receive buffer
  * @recv_buf_len:       Receive buffer length in bytes
+ * @ts:                 Command time stamp in nano-seconds.
  */
 int dsi_display_cmd_receive(void *display, const char *cmd_buf,
-			    u32 cmd_buf_len, u8 *recv_buf, u32 recv_buf_len);
+			    u32 cmd_buf_len, u8 *recv_buf, u32 recv_buf_len, ktime_t *ts);
 
 /**
  * dsi_display_soft_reset() - perform a soft reset on DSI controller
@@ -792,6 +801,8 @@ int dsi_display_cont_splash_res_disable(void *display);
 int dsi_display_get_panel_vfp(void *display,
 	int h_active, int v_active);
 
+struct dsi_display *get_main_display(void);
+
 /**
  * dsi_display_dump_clks_state() - dump clocks state to console
  * @display:         Handle to display
@@ -801,41 +812,55 @@ int dsi_display_get_panel_vfp(void *display,
 int dsi_display_dump_clks_state(struct dsi_display *display);
 
 /**
- * dsi_display_dfps_update_parent() - update dsi clock parent to src clock
+ * dsi_display_update_dyn_bit_clk() - update mode timing to compensate for dynamic bit clock
  * @display:         Handle to display
- */
-void dsi_display_dfps_update_parent(struct dsi_display *display);
-
-/**
- * dsi_display_unset_clk_src() - reset the clocks source to default
- * @display:         Handle to display
- *
+ * @mode:            Mode to be updated
  * Return: Zero on Success
  */
-int dsi_display_unset_clk_src(struct dsi_display *display);
+int dsi_display_update_dyn_bit_clk(struct dsi_display *display, struct dsi_display_mode *mode);
 
 /**
- * dsi_display_set_clk_src() - set the clocks source
+ * dsi_display_restore_bit_clk() - restore mode bit clock rate value from dynamic bit clock
  * @display:         Handle to display
- *
+ * @mode:            Mode to be updated
  * Return: Zero on Success
  */
-int dsi_display_set_clk_src(struct dsi_display *display);
+int dsi_display_restore_bit_clk(struct dsi_display *display, struct dsi_display_mode *mode);
 
 /**
- * dsi_display_ctrl_vreg_on() - enable dsi ctrl regulator
- * @display:         Handle to display
- *
- * Return: Zero on Success
+ * dsi_display_mode_match() - compares two dsi mode structures
+ * @mode1:       dsi_display_mode to be compared
+ * @mode2:       dsi_display_mode to be compared
+ * @match_flags: Values to compare
+ * Return: True if mode matches
  */
-int dsi_display_ctrl_vreg_on(struct dsi_display *display);
+bool dsi_display_mode_match(const struct dsi_display_mode *mode1,
+		struct dsi_display_mode *mode2, unsigned int match_flags);
 
 /**
- * dsi_display_ctrl_vreg_off() - disable dsi ctrl regulator
- * @display:         Handle to display
+ * dsi_display_update_transfer_time() - update DSI transfer time and clocks
+ * @display:     handle to display
+ * @transfer_time: transfer time value to be updated
  *
- * Return: Zero on Success
+ * Return: error code
  */
-int dsi_display_ctrl_vreg_off(struct dsi_display *display);
+int dsi_display_update_transfer_time(void *display, u32 transfer_time);
+
+/**
+ * dsi_display_get_panel_scan_line() - get panel scan line
+ * @display:     handle to display
+ * @scan_line:   scan line buffer value
+ * @scan_line_ts:   scan line time stamp value in nano-seconds
+ *
+ * Return: error code
+ */
+int dsi_display_get_panel_scan_line(void *display, u16 *scan_line, ktime_t *scan_line_ts);
+
+/**
+ * dsi_display_report_dead() - report panel dead and cancel work queue
+ * @display:     handle to display
+ *
+ */
+void dsi_display_report_dead(struct dsi_display *display);
 
 #endif /* _DSI_DISPLAY_H_ */

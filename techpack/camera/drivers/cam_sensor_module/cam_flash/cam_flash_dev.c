@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/module.h>
@@ -9,6 +10,11 @@
 #include "cam_flash_core.h"
 #include "cam_common_util.h"
 #include "camera_main.h"
+#ifdef CONFIG_CAMERA_FLASH_PWM
+#include "pm6125_flash_gpio.h"
+#endif
+#include "cam_compat.h"
+#include "cam_mem_mgr_api.h"
 
 static int32_t cam_flash_driver_cmd(struct cam_flash_ctrl *fctrl,
 		void *arg, struct cam_flash_private_soc *soc_private)
@@ -138,10 +144,17 @@ static int32_t cam_flash_driver_cmd(struct cam_flash_ctrl *fctrl,
 	}
 	case CAM_QUERY_CAP: {
 		struct cam_flash_query_cap_info flash_cap = {0};
-
+#ifdef CONFIG_CAMERA_FLASH_IIC_COMPATIBLE
+		uint32_t flash_iic_supplier[3];
+		uint32_t flashid=0;
+#endif
 		CAM_DBG(CAM_FLASH, "CAM_QUERY_CAP");
 		flash_cap.slot_info  = fctrl->soc_info.index;
 		flash_cap.flash_type = soc_private->flash_type;
+		CAM_DBG(CAM_FLASH, "dts flash_type is %d, it should same with camx&chi flash_type", soc_private->flash_type);
+#ifdef CONFIG_CAMERA_FLASH_PWM
+		CAM_DBG(CAM_FLASH, "get flash_enabel_gpio %d", soc_private->flash_gpio_enable);
+#endif
 		for (i = 0; i < fctrl->flash_num_sources; i++) {
 			flash_cap.max_current_flash[i] =
 				soc_private->flash_max_current[i];
@@ -152,7 +165,39 @@ static int32_t cam_flash_driver_cmd(struct cam_flash_ctrl *fctrl,
 		for (i = 0; i < fctrl->torch_num_sources; i++)
 			flash_cap.max_current_torch[i] =
 				soc_private->torch_max_current[i];
-
+#ifdef CONFIG_CAMERA_FLASH_IIC_COMPATIBLE
+		rc = of_property_read_u32_array(fctrl->of_node, "distinguish-flash-supplier",
+			flash_iic_supplier, 3);
+		if (!rc) {
+			CAM_DBG(CAM_FLASH, "Distinguish IIC Flash Supplier dev:0x%x addr:0x%x data:0x%x",
+				flash_iic_supplier[0],flash_iic_supplier[1],flash_iic_supplier[2]);
+			if (cam_flash_fill_vreg_setting(fctrl)){
+				CAM_ERR(CAM_FLASH, "Flash Fill Vreg Failed");
+				goto release_mutex;
+			}
+			if (cam_flash_fill_i2c_default_setting(fctrl, flash_iic_supplier[0])){
+				CAM_ERR(CAM_FLASH, "Failed Flash Fill I2C Setting rc =%d",rc);
+				goto release_mutex;
+			}
+			if (fctrl->func_tbl.power_ops(fctrl, true)){
+				CAM_ERR(CAM_FLASH, "Power Up Failed");
+				goto release_mutex;
+			}
+			rc = camera_io_dev_read(&(fctrl->io_master_info),
+				flash_iic_supplier[1],&flashid,
+				CAMERA_SENSOR_I2C_TYPE_BYTE,
+				CAMERA_SENSOR_I2C_TYPE_BYTE);
+			CAM_DBG(CAM_FLASH, "flashid=%d",flashid);
+			if ((!rc) && (flashid == flash_iic_supplier[2]))
+				flash_cap.flash_supplier = 1;
+			else
+				flash_cap.flash_supplier = 0;
+			if (fctrl->func_tbl.power_ops(fctrl, false)){
+				CAM_ERR(CAM_FLASH, "Power Down Failed");
+				goto release_mutex;
+			}
+		}
+#endif
 		if (copy_to_user(u64_to_user_ptr(cmd->handle),
 			&flash_cap, sizeof(struct cam_flash_query_cap_info))) {
 			CAM_ERR(CAM_FLASH, "Failed Copy to User");
@@ -224,7 +269,7 @@ static int32_t cam_flash_init_default_params(struct cam_flash_ctrl *fctrl)
 		"master_type: %d", fctrl->io_master_info.master_type);
 	/* Initialize cci_client */
 	if (fctrl->io_master_info.master_type == CCI_MASTER) {
-		fctrl->io_master_info.cci_client = kzalloc(sizeof(
+		fctrl->io_master_info.cci_client = CAM_MEM_ZALLOC(sizeof(
 			struct cam_sensor_cci_client), GFP_KERNEL);
 		if (!(fctrl->io_master_info.cci_client))
 			return -ENOMEM;
@@ -358,22 +403,24 @@ static long cam_flash_subdev_do_ioctl(struct v4l2_subdev *sd,
 }
 #endif
 
-static int32_t cam_flash_i2c_driver_remove(struct i2c_client *client)
+int cam_flash_i2c_driver_remove_common(struct i2c_client *client)
 {
-	int32_t rc = 0;
+	int rc = 0;
 	struct cam_flash_ctrl *fctrl = i2c_get_clientdata(client);
 	/* Handle I2C Devices */
+
 	if (!fctrl) {
 		CAM_ERR(CAM_FLASH, "Flash device is NULL");
-		return -EINVAL;
+		rc = -EINVAL;
+		return rc;
 	}
-
 	CAM_INFO(CAM_FLASH, "i2c driver remove invoked");
 	/*Free Allocated Mem */
 	kfree(fctrl->i2c_data.per_frame);
 	fctrl->i2c_data.per_frame = NULL;
 	kfree(fctrl);
-	return rc;
+
+	return 0;
 }
 
 static struct v4l2_subdev_core_ops cam_flash_subdev_core_ops = {
@@ -395,7 +442,7 @@ static int cam_flash_init_subdev(struct cam_flash_ctrl *fctrl)
 {
 	int rc = 0;
 
-	strlcpy(fctrl->device_name, CAM_FLASH_NAME,
+	strscpy(fctrl->device_name, CAM_FLASH_NAME,
 		sizeof(fctrl->device_name));
 	fctrl->v4l2_dev_str.internal_ops =
 		&cam_flash_internal_ops;
@@ -429,7 +476,7 @@ static int cam_flash_component_bind(struct device *dev,
 		return -EINVAL;
 	}
 
-	fctrl = kzalloc(sizeof(struct cam_flash_ctrl), GFP_KERNEL);
+	fctrl = CAM_MEM_ZALLOC(sizeof(struct cam_flash_ctrl), GFP_KERNEL);
 	if (!fctrl)
 		return -ENOMEM;
 
@@ -440,11 +487,15 @@ static int cam_flash_component_bind(struct device *dev,
 	fctrl->soc_info.dev_name = pdev->name;
 
 	platform_set_drvdata(pdev, fctrl);
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	dev_set_drvdata(&pdev->dev, fctrl);
+#endif
 
 	rc = cam_flash_get_dt_data(fctrl, &fctrl->soc_info);
 	if (rc) {
 		CAM_ERR(CAM_FLASH, "cam_flash_get_dt_data failed with %d", rc);
-		kfree(fctrl);
+		CAM_MEM_FREE(fctrl);
+		fctrl = NULL;
 		return -EINVAL;
 	}
 
@@ -483,7 +534,8 @@ static int cam_flash_component_bind(struct device *dev,
 			&fctrl->power_info.gpio_num_info);
 		if ((rc < 0) || (!fctrl->power_info.gpio_num_info)) {
 			CAM_ERR(CAM_FLASH, "No/Error Flash GPIOs");
-			return -EINVAL;
+			/* In Current target no GPIO required for flash, hence need
+			to remove the condition */
 		}
 		rc = cam_sensor_util_regulator_powerup(soc_info);
 		if (rc < 0) {
@@ -492,7 +544,7 @@ static int cam_flash_component_bind(struct device *dev,
 		}
 
 		fctrl->i2c_data.per_frame =
-			kzalloc(sizeof(struct i2c_settings_array) *
+			CAM_MEM_ZALLOC(sizeof(struct i2c_settings_array) *
 			MAX_PER_FRAME_ARRAY, GFP_KERNEL);
 		if (fctrl->i2c_data.per_frame == NULL) {
 			CAM_ERR(CAM_FLASH, "No Memory");
@@ -539,18 +591,21 @@ static int cam_flash_component_bind(struct device *dev,
 
 	fctrl->flash_state = CAM_FLASH_STATE_INIT;
 	CAM_DBG(CAM_FLASH, "Component bound successfully");
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	pm6125_flash_control_create_device(&pdev->dev);
+#endif
 	return rc;
 
 free_cci_resource:
-	kfree(fctrl->io_master_info.cci_client);
+	CAM_MEM_FREE(fctrl->io_master_info.cci_client);
 	fctrl->io_master_info.cci_client = NULL;
 free_resource:
-	kfree(fctrl->i2c_data.per_frame);
-	kfree(fctrl->soc_info.soc_private);
+	CAM_MEM_FREE(fctrl->i2c_data.per_frame);
+	CAM_MEM_FREE(fctrl->soc_info.soc_private);
 	cam_soc_util_release_platform_resource(&fctrl->soc_info);
 	fctrl->i2c_data.per_frame = NULL;
 	fctrl->soc_info.soc_private = NULL;
-	kfree(fctrl);
+	CAM_MEM_FREE(fctrl);
 	fctrl = NULL;
 	return rc;
 }
@@ -560,6 +615,10 @@ static void cam_flash_component_unbind(struct device *dev,
 {
 	struct cam_flash_ctrl *fctrl;
 	struct platform_device *pdev = to_platform_device(dev);
+
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	pm6125_flash_control_remove_device(&pdev->dev);
+#endif
 
 	fctrl = platform_get_drvdata(pdev);
 	if (!fctrl) {
@@ -573,8 +632,12 @@ static void cam_flash_component_unbind(struct device *dev,
 	cam_unregister_subdev(&(fctrl->v4l2_dev_str));
 	cam_flash_put_source_node_data(fctrl);
 	platform_set_drvdata(pdev, NULL);
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	dev_set_drvdata(&pdev->dev, NULL);
+#endif
 	v4l2_set_subdevdata(&fctrl->v4l2_dev_str.sd, NULL);
-	kfree(fctrl);
+	CAM_MEM_FREE(fctrl);
+	fctrl = NULL;
 	CAM_INFO(CAM_FLASH, "Flash Sensor component unbind");
 }
 
@@ -583,10 +646,9 @@ const static struct component_ops cam_flash_component_ops = {
 	.unbind = cam_flash_component_unbind,
 };
 
-static int cam_flash_platform_remove(struct platform_device *pdev)
+static void cam_flash_platform_remove(struct platform_device *pdev)
 {
 	component_del(&pdev->dev, &cam_flash_component_ops);
-	return 0;
 }
 
 static int32_t cam_flash_platform_probe(struct platform_device *pdev)
@@ -601,9 +663,9 @@ static int32_t cam_flash_platform_probe(struct platform_device *pdev)
 	return rc;
 }
 
-static int32_t cam_flash_i2c_driver_probe(struct i2c_client *client,
-	const struct i2c_device_id *id)
+static int32_t cam_flash_i2c_driver_probe(struct i2c_client *client)
 {
+	const struct i2c_device_id *id = i2c_client_get_device_id(client);
 	int32_t rc = 0, i = 0;
 	struct cam_flash_ctrl *fctrl;
 	struct cam_hw_soc_info *soc_info = NULL;
@@ -625,7 +687,7 @@ static int32_t cam_flash_i2c_driver_probe(struct i2c_client *client,
 	}
 
 	/* Create sensor control structure */
-	fctrl = kzalloc(sizeof(*fctrl), GFP_KERNEL);
+	fctrl = CAM_MEM_ZALLOC(sizeof(*fctrl), GFP_KERNEL);
 	if (!fctrl)
 		return -ENOMEM;
 
@@ -681,7 +743,7 @@ static int32_t cam_flash_i2c_driver_probe(struct i2c_client *client,
 		goto free_ctrl;
 
 	fctrl->i2c_data.per_frame =
-		kzalloc(sizeof(struct i2c_settings_array) *
+		CAM_MEM_ZALLOC(sizeof(struct i2c_settings_array) *
 		MAX_PER_FRAME_ARRAY, GFP_KERNEL);
 	if (fctrl->i2c_data.per_frame == NULL) {
 		rc = -ENOMEM;
@@ -715,7 +777,7 @@ static int32_t cam_flash_i2c_driver_probe(struct i2c_client *client,
 unreg_subdev:
 	cam_unregister_subdev(&(fctrl->v4l2_dev_str));
 free_ctrl:
-	kfree(fctrl);
+	CAM_MEM_FREE(fctrl);
 	fctrl = NULL;
 	return rc;
 }

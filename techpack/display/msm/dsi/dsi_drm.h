@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2016-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _DSI_DRM_H_
 #define _DSI_DRM_H_
 
 #include <linux/types.h>
-#include <drm/drmP.h>
 #include <drm/drm_crtc.h>
 
 #include "msm_drv.h"
@@ -69,6 +69,7 @@ void dsi_connector_put_modes(struct drm_connector *connector,
 /**
  * dsi_conn_get_mode_info - retrieve information on the mode selected
  * @drm_mode: Display mode set for the display
+ * @sub_mode: Additional mode info to drm display mode
  * @mode_info: Out parameter. information of the mode.
  * @display: Pointer to private display structure
  * @avail_res: Pointer with curr available resources
@@ -76,6 +77,7 @@ void dsi_connector_put_modes(struct drm_connector *connector,
  */
 int dsi_conn_get_mode_info(struct drm_connector *connector,
 		const struct drm_display_mode *drm_mode,
+		struct msm_sub_mode *sub_mode,
 		struct msm_mode_info *mode_info,
 		void *display, const struct msm_resource_caps_info *avail_res);
 
@@ -88,7 +90,7 @@ int dsi_conn_get_mode_info(struct drm_connector *connector,
  * Returns: Validity status for specified mode
  */
 enum drm_mode_status dsi_conn_mode_valid(struct drm_connector *connector,
-		struct drm_display_mode *mode,
+		const struct drm_display_mode *mode,
 		void *display, const struct msm_resource_caps_info *avail_res);
 
 /**
@@ -135,9 +137,6 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 void dsi_convert_to_drm_mode(const struct dsi_display_mode *dsi_mode,
 				struct drm_display_mode *drm_mode);
 
-u64 dsi_drm_find_bit_clk_rate(void *display,
-			      const struct drm_display_mode *drm_mode);
-
 /**
  * dsi_conn_prepare_commit - program pre commit time features
  * @display: Pointer to private display structure
@@ -155,4 +154,38 @@ int dsi_conn_prepare_commit(void *display,
 void dsi_conn_set_allowed_mode_switch(struct drm_connector *connector,
 		void *display);
 
+/**
+ * dsi_conn_set_dyn_bit_clk - set target dynamic clock rate
+ * @connector: Pointer to drm connector structure
+ * @value: Target dynamic clock rate
+ * Returns: Zero on success
+ */
+int dsi_conn_set_dyn_bit_clk(struct drm_connector *connector,
+		uint64_t value);
+
+/**
+ * dsi_conn_set_submode_blob_info - populate given sub mode blob
+ * @connector: Pointer to drm connector structure
+ * @info: Pointer to sde connector info structure
+ * @display: Pointer to private display handle
+ * @drm_mode: Pointer to drm_display_mode structure
+ */
+void dsi_conn_set_submode_blob_info(struct drm_connector *conn,
+		void *info, void *display, struct drm_display_mode *drm_mode);
+
+/**
+ * dsi_conn_get_qsync_min_fps() - get qsync min fps for given fps
+ * @conn_state:         Pointer to drm_connector_state structure
+ *
+ * Return: Qsync min fps rate or -ve error code.
+ */
+int dsi_conn_get_qsync_min_fps(struct drm_connector_state *conn_state);
+
+/**
+ * dsi_conn_get_avr_step_fps() - get avr step fps for given mode
+ * @conn_state:         Pointer to drm_connector_state structure
+ *
+ * Return: AVR step fps rate or -ve error code.
+ */
+int dsi_conn_get_avr_step_fps(struct drm_connector_state *conn_state);
 #endif /* _DSI_DRM_H_ */

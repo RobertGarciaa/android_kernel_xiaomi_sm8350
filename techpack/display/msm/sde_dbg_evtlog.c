@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  */
 
 #define pr_fmt(fmt)	"sde_dbg:[%s] " fmt, __func__
 
 #include <linux/delay.h>
+#include <linux/vmalloc.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>
 #include <linux/debugfs.h>
@@ -59,23 +60,18 @@ bool sde_evtlog_is_enabled(struct sde_dbg_evtlog *evtlog, u32 flag)
 void sde_evtlog_log(struct sde_dbg_evtlog *evtlog, const char *name, int line,
 		int flag, ...)
 {
-	unsigned long flags;
 	int i, val = 0;
 	va_list args;
 	struct sde_dbg_evtlog_log *log;
+	u32 index;
 
-	if (!evtlog)
+	if (!evtlog || !sde_evtlog_is_enabled(evtlog, flag) ||
+			_sde_evtlog_is_filtered_no_lock(evtlog, name))
 		return;
 
-	if (!sde_evtlog_is_enabled(evtlog, flag))
-		return;
+	index = abs(atomic_inc_return(&evtlog->curr) % SDE_EVTLOG_ENTRY);
 
-	spin_lock_irqsave(&evtlog->spin_lock, flags);
-
-	if (_sde_evtlog_is_filtered_no_lock(evtlog, name))
-		goto exit;
-
-	log = &evtlog->logs[evtlog->curr];
+	log = &evtlog->logs[index];
 	log->time = local_clock();
 	log->name = name;
 	log->line = line;
@@ -94,12 +90,9 @@ void sde_evtlog_log(struct sde_dbg_evtlog *evtlog, const char *name, int line,
 	}
 	va_end(args);
 	log->data_cnt = i;
-	evtlog->curr = (evtlog->curr + 1) % SDE_EVTLOG_ENTRY;
-	evtlog->last++;
+	atomic_inc_return(&evtlog->last);
 
 	trace_sde_evtlog(name, line, log->data_cnt, log->data);
-exit:
-	spin_unlock_irqrestore(&evtlog->spin_lock, flags);
 }
 
 void sde_reglog_log(u8 blk_id, u32 val, u32 addr)
@@ -108,7 +101,7 @@ void sde_reglog_log(u8 blk_id, u32 val, u32 addr)
 	struct sde_dbg_reglog *reglog = sde_dbg_base_reglog;
 	int index;
 
-	if (!reglog)
+	if (!reglog || !reglog->enable)
 		return;
 
 	index = abs(atomic64_inc_return(&reglog->curr) % SDE_REGLOG_ENTRY);
@@ -134,7 +127,7 @@ static bool _sde_evtlog_dump_calc_range(struct sde_dbg_evtlog *evtlog,
 	evtlog->first = evtlog->next;
 
 	if (update_last_entry)
-		evtlog->last_dump = evtlog->last;
+		evtlog->last_dump = (u32)atomic_read(&evtlog->last);
 
 	if (evtlog->last_dump == evtlog->first)
 		return false;
@@ -201,35 +194,48 @@ exit:
 	return off;
 }
 
-void sde_evtlog_dump_all(struct sde_dbg_evtlog *evtlog)
+u32 sde_evtlog_count(struct sde_dbg_evtlog *evtlog)
 {
-	char buf[SDE_EVTLOG_BUF_MAX];
-	bool update_last_entry = true;
+	u32 first, next, last, last_dump;
 
 	if (!evtlog)
-		return;
+		return 0;
 
-	while (sde_evtlog_dump_to_buffer(evtlog, buf, sizeof(buf),
-				update_last_entry, false)) {
-		pr_info("%s\n", buf);
-		update_last_entry = false;
+	first = evtlog->first;
+	next = evtlog->next;
+	last = (u32)atomic_read(&evtlog->last);
+	last_dump = evtlog->last_dump;
+
+	first = next;
+	last_dump = last;
+
+	if (last_dump == first)
+		return 0;
+
+	if (last_dump < first) {
+		first %= SDE_EVTLOG_ENTRY;
+		if (last_dump < first)
+			last_dump += SDE_EVTLOG_ENTRY;
 	}
+
+	if ((last_dump - first) > SDE_EVTLOG_ENTRY)
+		return SDE_EVTLOG_ENTRY;
+
+	return last_dump - first;
 }
 
 struct sde_dbg_evtlog *sde_evtlog_init(void)
 {
 	struct sde_dbg_evtlog *evtlog;
 
-	evtlog = kzalloc(sizeof(*evtlog), GFP_KERNEL);
+	evtlog = vzalloc(sizeof(*evtlog));
 	if (!evtlog)
 		return ERR_PTR(-ENOMEM);
 
-	if (sde_mini_dump_add_region("evt_log", sizeof(*evtlog),
-			evtlog) < 0)
-		pr_err("minidump add region failed for evtlog\n");
-
 	spin_lock_init(&evtlog->spin_lock);
+	atomic_set(&evtlog->curr, 0);
 	evtlog->enable = SDE_EVTLOG_DEFAULT_ENABLE;
+	evtlog->dump_mode = SDE_DBG_DEFAULT_DUMP_MODE;
 
 	INIT_LIST_HEAD(&evtlog->filter_list);
 
@@ -240,14 +246,16 @@ struct sde_dbg_reglog *sde_reglog_init(void)
 {
 	struct sde_dbg_reglog *reglog;
 
-	reglog = kzalloc(sizeof(*reglog), GFP_KERNEL);
+	reglog = vzalloc(sizeof(*reglog));
 	if (!reglog)
 		return ERR_PTR(-ENOMEM);
 
 	atomic64_set(&reglog->curr, 0);
-	if (sde_mini_dump_add_region("reg_log", sizeof(*reglog),
-			reglog) < 0)
-		pr_err("minidump add region failed for reglog\n");
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+	reglog->enable = true;
+#else
+	reglog->enable = false;
+#endif
 
 	return reglog;
 }
@@ -268,7 +276,7 @@ int sde_evtlog_get_filter(struct sde_dbg_evtlog *evtlog, int index,
 			continue;
 
 		/* don't care about return value */
-		(void)strlcpy(buf, filter_node->filter, bufsz);
+		(void)strscpy(buf, filter_node->filter, bufsz);
 		rc = 0;
 		break;
 	}
@@ -323,7 +331,7 @@ void sde_evtlog_set_filter(struct sde_dbg_evtlog *evtlog, char *filter)
 		}
 
 		/* don't care if copy truncated */
-		(void)strlcpy(filter_node->filter, flt,
+		(void)strscpy(filter_node->filter, flt,
 				SDE_EVTLOG_FILTER_STRSIZE);
 
 		spin_lock_irqsave(&evtlog->spin_lock, flags);
@@ -351,7 +359,7 @@ void sde_evtlog_destroy(struct sde_dbg_evtlog *evtlog)
 		list_del(&filter_node->list);
 		kfree(filter_node);
 	}
-	kfree(evtlog);
+	vfree(evtlog);
 }
 
 void sde_reglog_destroy(struct sde_dbg_reglog *reglog)
@@ -359,5 +367,5 @@ void sde_reglog_destroy(struct sde_dbg_reglog *reglog)
 	if (!reglog)
 		return;
 
-	kfree(reglog);
+	vfree(reglog);
 }

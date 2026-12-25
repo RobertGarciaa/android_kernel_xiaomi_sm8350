@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2012-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _IPAHAL_FLTRT_I_H_
@@ -55,6 +56,9 @@ enum ipa_fltrt_equations {
 #define IPA3_0_RULE_MAX_PRIORITY (0)
 #define IPA3_0_RULE_MIN_PRIORITY (1023)
 
+#define IPA5_0_RULE_MAX_PRIORITY (0)
+#define IPA5_0_RULE_MIN_PRIORITY (255)
+
 /*
  * RULE ID, bit length (e.g. 10 bits).
  */
@@ -104,7 +108,7 @@ struct ipa3_0_rt_rule_hw_hdr {
 };
 
 /**
- * struct ipa3_0_rt_rule_hw_hdr - HW header of IPA routing rule
+ * struct ipa4_5_rt_rule_hw_hdr - HW header of IPA routing rule
  * @word: routing rule header properties
  * @en_rule: enable rule - Equation bit fields
  * @pipe_dest_idx: destination pipe index
@@ -141,6 +145,108 @@ struct ipa4_5_rt_rule_hw_hdr {
 		} hdr;
 	} u;
 };
+
+/**
+ * struct ipa5_0_rt_rule_hw_hdr - HW header of IPA routing rule
+ * @word: routing rule header properties
+ * @en_rule: enable rule - Equation bit fields
+ * @pipe_dest_idx: destination pipe index
+ * @stats_cnt_idx_lsb: stats cnt index
+ * @priority: Rule priority. Added to distinguish rules order
+ *  at the integrated table consisting from hashable and
+ *  non-hashable parts
+ * @rsvd: reserved bit
+ * @close_aggr_irq_mod: close aggregation/coalescing and close GSI
+ *  interrupt moderation
+ * @rule_id: rule ID that will be returned in the packet status
+ * @hdr_offset: header offset
+ * @proc_ctx: whether hdr_offset points to header table or to
+ *	header processing context table
+ * @retain_hdr: added to add back to the packet the header removed
+ *  as part of header removal. This will be done as part of
+ *  header insertion block.
+ * @system: Is referenced header is lcl or sys memory
+ */
+struct ipa5_0_rt_rule_hw_hdr {
+	union {
+		u64 word;
+		struct {
+			u64 en_rule : 16;
+			u64 pipe_dest_idx : 8;
+			u64 stats_cnt_idx : 8;
+			u64 priority : 8;
+			u64 rsvd : 1;
+			u64 close_aggr_irq_mod : 1;
+			u64 rule_id : 10;
+			u64 hdr_offset : 9;
+			u64 proc_ctx : 1;
+			u64 retain_hdr : 1;
+			u64 system : 1;
+		} hdr;
+	} u;
+};
+
+/**
+ * struct ipa5_5_rt_rule_hw_hdr - HW header of IPA routing rule
+ * @word: routing rule header properties
+ * @en_rule: enable rule - Equation bit fields
+ * @pipe_dest_idx: destination pipe index
+ * @stats_cnt_idx_lsb: stats cnt index
+ * @priority: Rule priority. Added to distinguish rules order
+ *  at the integrated table consisting from hashable and
+ *  non-hashable parts
+ * @ext_hdr: indicates whethere extention header is present or not.
+ * @close_aggr_irq_mod: close aggregation/coalescing and close GSI
+ *  interrupt moderation
+ * @rule_id: rule ID that will be returned in the packet status
+ * @hdr_offset: header offset
+ * @proc_ctx: whether hdr_offset points to header table or to
+ *	header processing context table
+ * @retain_hdr: added to add back to the packet the header removed
+ *  as part of header removal. This will be done as part of
+ *  header insertion block.
+ * @system: Is referenced header is lcl or sys memory
+ */
+struct ipa5_5_rt_rule_hw_hdr {
+	union {
+		u64 word;
+		struct {
+			u64 en_rule : 16;
+			u64 pipe_dest_idx : 8;
+			u64 stats_cnt_idx : 8;
+			u64 priority : 8;
+			u64 ext_hdr : 1;
+			u64 close_aggr_irq_mod : 1;
+			u64 rule_id : 10;
+			u64 hdr_offset : 9;
+			u64 proc_ctx : 1;
+			u64 retain_hdr : 1;
+			u64 system : 1;
+		} hdr;
+	} u;
+};
+
+/**
+ * struct ipa5_5_rt_rule_hw_hdr_ext - HW header of IPA routing rule
+ * extention
+ * @word: routing rule extention header properties
+ * @ttl: enable ttl decrement.
+ * @qos_class: qos classification value.
+ * @skip_ingress: Skip ingress policing.
+ * @rsvd: Reserved bits
+ */
+struct ipa5_5_rt_rule_hw_hdr_ext {
+	union {
+		u16 word;
+		struct {
+			u16 ttl : 1;
+			u16 qos_class : 6;
+			u16 skip_ingress : 1;
+			u16 rsvd : 8;
+		} hdr;
+	} u;
+};
+
 
 /**
  * struct ipa3_0_flt_rule_hw_hdr - HW header of IPA filter rule
@@ -248,6 +354,108 @@ struct ipa4_5_flt_rule_hw_hdr {
 			u64 rsvd2 : 4;
 			u64 rule_id : 10;
 			u64 stats_cnt_idx_lsb : 6;
+		} hdr;
+	} u;
+};
+
+/**
+ * struct ipa5_0_flt_rule_hw_hdr - HW header of IPA filter rule
+ * @word: filtering rule properties
+ * @en_rule: enable rule
+ * @rt_tbl_idx: index in routing table
+ * @stats_cnt_idx: stats cnt index
+ * @priority: Rule priority. Added to distinguish rules order
+ *  at the integrated table consisting from hashable and
+ *  non-hashable parts
+ * @close_aggr_irq_mod: close aggregation/coalescing and close GSI
+ *  interrupt moderation
+ * @rule_id: rule ID that will be returned in the packet status
+ * @action: post filtering action
+ * @pdn_idx: in case of go to src nat action possible to input the pdn index to
+ *  the NAT block
+ * @set_metadata: enable metadata replacement in the NAT block
+ * @retain_hdr: added to add back to the packet the header removed
+ *  as part of header removal. This will be done as part of
+ *  header insertion block.
+ * @rsvd1\rsvd2: reserved bits
+ */
+struct ipa5_0_flt_rule_hw_hdr {
+	union {
+		u64 word;
+		struct {
+			u64 en_rule : 16;
+			u64 rt_tbl_idx : 8;
+			u64 stats_cnt_idx : 8;
+			u64 priority : 8;
+			u64 rsvd1 : 1;
+			u64 close_aggr_irq_mod : 1;
+			u64 rule_id : 10;
+			u64 action : 5;
+			u64 pdn_idx : 4;
+			u64 set_metadata : 1;
+			u64 retain_hdr : 1;
+			u64 rsvd2 : 1;
+		} hdr;
+	} u;
+};
+
+/**
+ * struct ipa5_5_flt_rule_hw_hdr - HW header of IPA filter rule
+ * @word: filtering rule properties
+ * @en_rule: enable rule
+ * @rt_tbl_idx: index in routing table
+ * @stats_cnt_idx: stats cnt index
+ * @priority: Rule priority. Added to distinguish rules order
+ *  at the integrated table consisting from hashable and
+ *  non-hashable parts
+ * @ext_hdr: indicates whethere extention header is present or not.
+ * @close_aggr_irq_mod: close aggregation/coalescing and close GSI
+ *  interrupt moderation
+ * @rule_id: rule ID that will be returned in the packet status
+ * @action: post filtering action
+ * @pdn_idx: in case of go to src nat action possible to input the pdn index to
+ *  the NAT block
+ * @set_metadata: enable metadata replacement in the NAT block
+ * @retain_hdr: added to add back to the packet the header removed
+ *  as part of header removal. This will be done as part of
+ *  header insertion block.
+ * @rsvd: reserved bits
+ */
+struct ipa5_5_flt_rule_hw_hdr {
+	union {
+		u64 word;
+		struct {
+			u64 en_rule : 16;
+			u64 rt_tbl_idx : 8;
+			u64 stats_cnt_idx : 8;
+			u64 priority : 8;
+			u64 ext_hdr : 1;
+			u64 close_aggr_irq_mod : 1;
+			u64 rule_id : 10;
+			u64 action : 5;
+			u64 pdn_idx : 4;
+			u64 set_metadata : 1;
+			u64 retain_hdr : 1;
+			u64 rsvd : 1;
+		} hdr;
+	} u;
+};
+
+/**
+ * struct ipa5_5_flt_rule_hw_hdr_ext - HW header of IPA filter rule
+ * extention
+ * @word: filtering rule extention header properties
+ * @ttl: enable ttl decrement.
+ * @qos_class: qos classification value.
+ * @rsvd: Reserved bits
+ */
+struct ipa5_5_flt_rule_hw_hdr_ext {
+	union {
+		u16 word;
+		struct {
+			u16 ttl : 1;
+			u16 qos_class : 6;
+			u16 rsvd : 9;
 		} hdr;
 	} u;
 };

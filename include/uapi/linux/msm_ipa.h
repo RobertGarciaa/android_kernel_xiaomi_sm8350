@@ -48,7 +48,13 @@
  */
 #define IPAHAL_NAT_INVALID_PROTOCOL   0xFF
 
+/*
+ * Version of the 5.4 ethernet offload API (include/linux/ipa_eth.h). The
+ * 6.1 driver implements the older API, so only userspace sees it.
+ */
+#ifndef __KERNEL__
 #define IPA_ETH_API_VER 2
+#endif
 
 /**
  * commands supported by IPA driver
@@ -155,6 +161,10 @@
 #define IPA_IOCTL_SEND_TUNNEL_TEMPLATE_INFO     98
 #define IPA_IOCTL_QUERY_TUNNEL_FEATURE          99
 #define IPA_IOCTL_ADD_IPOGRE_MAPPING            100
+/* 6.1 additions, numbered after the 5.4 ioctls */
+#define IPA_IOCTL_SET_NAT_EXC_RT_TBL_IDX        101
+#define IPA_IOCTL_SET_CONN_TRACK_EXC_RT_TBL_IDX 102
+#define IPA_IOCTL_COAL_EVICT_POLICY             103
 /**
  * max size of the header to be inserted
  */
@@ -532,13 +542,35 @@ enum ipa_client_type {
 	IPA_CLIENT_TPUT_CONS                    = 125,
 
 	IPA_CLIENT_Q6_DL_NLO_ETH_DATA_PROD      = 126,
-	/* RESERVED CONS			            = 127, */
+	IPA_CLIENT_APPS_LAN_COAL_CONS           = 127,
 
 	IPA_CLIENT_APPS_WAN_ETH_PROD            = 128,
 	/* RESERVED CONS			            = 129, */
+
+	/* 6.1 additions, numbered after the 5.4 clients */
+	IPA_CLIENT_IPSEC_DECAP_PROD		= 130,
+	IPA_CLIENT_IPSEC_DECAP_RECOVERABLE_ERR_CONS = 131,
+
+	IPA_CLIENT_IPSEC_ENCAP_PROD		= 132,
+	IPA_CLIENT_IPSEC_DECAP_NON_RECOVERABLE_ERR_CONS = 133,
+
+	IPA_CLIENT_Q6_DL_NLO_DATA_XLAT_PROD     = 134,
+	IPA_CLIENT_IPSEC_ENCAP_ERR_CONS		= 135,
+
+	/* RESERVED PROD			= 136, */
+	IPA_CLIENT_UC_RTP1_CONS = 137,
+
+	/* RESERVED PROD			= 138, */
+	IPA_CLIENT_UC_RTP2_CONS = 139,
+
+	/* RESERVED PROD			= 140, */
+	IPA_CLIENT_UC_RTP3_CONS = 141,
+
+	/* RESERVED PROD			= 142, */
+	IPA_CLIENT_UC_RTP4_CONS = 143,
 };
 
-#define IPA_CLIENT_MAX (IPA_CLIENT_APPS_WAN_ETH_PROD + 1)
+#define IPA_CLIENT_MAX (IPA_CLIENT_UC_RTP4_CONS + 1)
 
 #define IPA_CLIENT_WLAN2_PROD IPA_CLIENT_A5_WLAN_AMPDU_PROD
 #define IPA_CLIENT_Q6_DL_NLO_DATA_PROD IPA_CLIENT_Q6_DL_NLO_DATA_PROD
@@ -569,9 +601,18 @@ enum ipa_client_type {
 #define IPA_CLIENT_MHI_COAL_CONS IPA_CLIENT_MHI_COAL_CONS
 #define IPA_CLIENT_WLAN2_PROD1 IPA_CLIENT_WLAN2_PROD1
 #define IPA_CLIENT_WLAN3_PROD1 IPA_CLIENT_WLAN3_PROD1
+#define IPA_CLIENT_APPS_LAN_COAL_CONS IPA_CLIENT_APPS_LAN_COAL_CONS
+#define IPA_CLIENT_IPSEC_DECAP_PROD IPA_CLIENT_IPSEC_DECAP_PROD
+#define IPA_CLIENT_IPSEC_ENCAP_PROD IPA_CLIENT_IPSEC_ENCAP_PROD
+#define IPA_CLIENT_Q6_DL_NLO_DATA_XLAT_PROD IPA_CLIENT_Q6_DL_NLO_DATA_XLAT_PROD
+#define IPA_CLIENT_IPSEC_DECAP_RECOVERABLE_ERR_CONS IPA_CLIENT_IPSEC_DECAP_RECOVERABLE_ERR_CONS
+#define IPA_CLIENT_IPSEC_DECAP_NON_RECOVERABLE_ERR_CONS \
+	IPA_CLIENT_IPSEC_DECAP_NON_RECOVERABLE_ERR_CONS
+#define IPA_CLIENT_IPSEC_ENCAP_ERR_CONS IPA_CLIENT_IPSEC_ENCAP_ERR_CONS
 
 #define IPA_CLIENT_IS_APPS_CONS(client) \
 	((client) == IPA_CLIENT_APPS_LAN_CONS || \
+	(client) == IPA_CLIENT_APPS_LAN_COAL_CONS || \
 	(client) == IPA_CLIENT_APPS_WAN_CONS || \
 	(client) == IPA_CLIENT_APPS_WAN_COAL_CONS || \
 	(client) == IPA_CLIENT_APPS_WAN_LOW_LAT_CONS || \
@@ -594,6 +635,18 @@ enum ipa_client_type {
 #define IPA_CLIENT_IS_WAN_CONS(client) \
 	((client) == IPA_CLIENT_APPS_WAN_CONS || \
 	(client) == IPA_CLIENT_APPS_WAN_COAL_CONS)
+
+#define IPA_CLIENT_IS_LAN_CONS(client) \
+	((client) == IPA_CLIENT_APPS_LAN_CONS || \
+	 (client) == IPA_CLIENT_APPS_LAN_COAL_CONS)
+
+#define IPA_CLIENT_IS_LAN_or_WAN_CONS(client) \
+	((client) == IPA_CLIENT_APPS_LAN_CONS || \
+	 (client) == IPA_CLIENT_APPS_WAN_CONS)
+
+#define IPA_CLIENT_IS_APPS_COAL_CONS(client) \
+	((client) == IPA_CLIENT_APPS_LAN_COAL_CONS || \
+	 (client) == IPA_CLIENT_APPS_WAN_COAL_CONS)
 
 #define IPA_CLIENT_IS_LOW_LAT_CONS(client) \
 	((client) == IPA_CLIENT_APPS_WAN_LOW_LAT_CONS)
@@ -982,7 +1035,14 @@ enum ipa_ipogre_event {
 	IPA_IPOGRE_EVENT_MAX
 #define IPA_IPOGRE_EVENT_MAX IPA_IPOGRE_EVENT_MAX
 };
-#define IPA_EVENT_MAX_NUM (IPA_IPOGRE_EVENT_MAX)
+
+/* 6.1 addition, numbered after the 5.4 events */
+enum ipa_warning_limit_event {
+	IPA_WARNING_LIMIT_REACHED = IPA_IPOGRE_EVENT_MAX,
+	IPA_WARNING_LIMIT_EVENT_MAX,
+#define IPA_WARNING_LIMIT_EVENT_MAX IPA_WARNING_LIMIT_EVENT_MAX
+};
+#define IPA_EVENT_MAX_NUM (IPA_WARNING_LIMIT_EVENT_MAX)
 #define IPA_EVENT_MAX ((int)IPA_EVENT_MAX_NUM)
 
 /**
@@ -1074,8 +1134,10 @@ enum ipa_hw_type {
 	IPA_HW_v5_0 = 21,
 	IPA_HW_v5_1 = 22,
 	IPA_HW_v5_2 = 23,
+	IPA_HW_v5_5 = 24,
+	IPA_HW_v6_0 = 25,
 };
-#define IPA_HW_MAX (IPA_HW_v5_2 + 1)
+#define IPA_HW_MAX (IPA_HW_v6_0 + 1)
 
 #define IPA_HW_v4_0 IPA_HW_v4_0
 #define IPA_HW_v4_1 IPA_HW_v4_1
@@ -1087,6 +1149,8 @@ enum ipa_hw_type {
 #define IPA_HW_v5_0 IPA_HW_v5_0
 #define IPA_HW_v5_1 IPA_HW_v5_1
 #define IPA_HW_v5_2 IPA_HW_v5_2
+#define IPA_HW_v5_5 IPA_HW_v5_5
+#define IPA_HW_v6_0 IPA_HW_v6_0
 
 /**
  * enum ipa_hw_feature_support - IPA HW supported feature
@@ -1558,9 +1622,14 @@ enum ipa_hdr_proc_type {
 	IPA_HDR_PROC_GRE_HEADER_ADD,
 	IPA_HDR_PROC_GRE_HEADER_REMOVE,
 	IPA_HDR_PROC_IPOGRE_HEADER_ADD,
-	IPA_HDR_PROC_IPOGRE_HEADER_REMOVE
+	IPA_HDR_PROC_IPOGRE_HEADER_REMOVE,
+	/* 6.1 additions, numbered after the 5.4 types */
+	IPA_HDR_PROC_RTP_METADATA_STREAM0,
+	IPA_HDR_PROC_RTP_METADATA_STREAM1,
+	IPA_HDR_PROC_RTP_METADATA_STREAM2,
+	IPA_HDR_PROC_RTP_METADATA_STREAM3,
 };
-#define IPA_HDR_PROC_MAX (IPA_HDR_PROC_IPOGRE_HEADER_REMOVE + 1)
+#define IPA_HDR_PROC_MAX (IPA_HDR_PROC_RTP_METADATA_STREAM3 + 1)
 
 /**
  * struct ipa_rt_rule - attributes of a routing rule
@@ -3734,12 +3803,13 @@ enum ipa_vlan_ifaces {
 	IPA_VLAN_IF_ETH1,
 	IPA_VLAN_IF_RNDIS,
 	IPA_VLAN_IF_ECM,
-	IPA_VLAN_IF_WLAN
+	IPA_VLAN_IF_WLAN,
+	IPA_VLAN_IF_NCM		/* 6.1 addition */
 };
 
 #define IPA_VLAN_IF_EMAC IPA_VLAN_IF_ETH
 #define IPA_VLAN_IF_WLAN IPA_VLAN_IF_WLAN
-#define IPA_VLAN_IF_MAX (IPA_VLAN_IF_WLAN + 1)
+#define IPA_VLAN_IF_MAX (IPA_VLAN_IF_NCM + 1)
 
 /**
  * struct ipa_get_vlan_mode - get vlan mode of a Lan interface
@@ -4334,6 +4404,18 @@ struct ipa_ioc_dscp_pcp_map_info {
 				IPA_IOCTL_ADD_IPOGRE_MAPPING, \
 				struct ipa_ioc_ipogre_info)
 
+#define IPA_IOC_SET_NAT_EXC_RT_TBL_IDX _IOW(IPA_IOC_MAGIC, \
+				IPA_IOCTL_SET_NAT_EXC_RT_TBL_IDX, \
+				uint32_t)
+
+#define IPA_IOC_SET_CONN_TRACK_EXC_RT_TBL_IDX _IOW(IPA_IOC_MAGIC, \
+				IPA_IOCTL_SET_CONN_TRACK_EXC_RT_TBL_IDX, \
+				uint32_t)
+
+#define IPA_IOC_COAL_EVICT_POLICY _IOWR(IPA_IOC_MAGIC, \
+				IPA_IOCTL_COAL_EVICT_POLICY, \
+				struct ipa_ioc_coal_evict_policy *)
+
 /*
  * unique magic number of the Tethering bridge ioctls
  */
@@ -4421,6 +4503,35 @@ struct teth_ioc_set_bridge_mode {
 struct teth_ioc_aggr_params {
 	struct teth_aggr_params aggr_params;
 	uint16_t lcid;
+};
+
+/**
+ * struct ipa_ioc_coal_evict_policy -
+ *
+ *   Structure used with the IPA_IOCTL_COAL_EVICT_POLICY ioctl to
+ *   control TCP/UDP eviction policy (6.1 addition).
+ *
+ * @coal_vp_thrshld: connections opened below this value are not
+ *   evicted. Valid till v5_2.
+ * @coal_eviction_en: enable eviction
+ * @coal_vp_gran_sel: time granularity (0-3). Valid from v5_5.
+ * @coal_vp_udp_thrshld: UDP LRU VP stickiness threshold. Valid from v5_5.
+ * @coal_vp_tcp_thrshld: TCP LRU VP stickiness threshold. Valid from v5_5.
+ * @coal_vp_udp_thrshld_en: enable UDP evictions. Valid from v5_5.
+ * @coal_vp_tcp_thrshld_en: enable TCP evictions. Valid from v5_5.
+ * @coal_vp_tcp_num: TCP NUM value for excess handling. Valid from v5_5.
+ */
+struct ipa_ioc_coal_evict_policy {
+	uint32_t coal_vp_thrshld;
+	uint32_t reserved1; /* reserved bits for alignment */
+	uint8_t  coal_eviction_en;
+	uint8_t  coal_vp_gran_sel;
+	uint8_t  coal_vp_udp_thrshld;
+	uint8_t  coal_vp_tcp_thrshld;
+	uint8_t  coal_vp_udp_thrshld_en;
+	uint8_t  coal_vp_tcp_thrshld_en;
+	uint8_t  coal_vp_tcp_num;
+	uint8_t  reserved2; /* reserved bits for alignment */
 };
 
 /**

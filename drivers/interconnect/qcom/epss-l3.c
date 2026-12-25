@@ -5,6 +5,7 @@
  */
 
 #include <dt-bindings/interconnect/qcom,epss-l3.h>
+#include <linux/of.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/interconnect-provider.h>
@@ -180,7 +181,7 @@ static int qcom_icc_l3_cpu_set(struct icc_node *src, struct icc_node *dst)
 	return 0;
 }
 
-static int qcom_epss_l3_remove(struct platform_device *pdev)
+static void qcom_epss_l3_remove(struct platform_device *pdev)
 {
 	struct qcom_epss_l3_icc_provider *qp = platform_get_drvdata(pdev);
 	struct icc_provider *provider = &qp->provider;
@@ -191,7 +192,7 @@ static int qcom_epss_l3_remove(struct platform_device *pdev)
 		icc_node_destroy(n->id);
 	}
 
-	return icc_provider_del(provider);
+	icc_provider_deregister(provider);
 }
 
 static int qcom_epss_l3_probe(struct platform_device *pdev)
@@ -281,12 +282,10 @@ static int qcom_epss_l3_probe(struct platform_device *pdev)
 	if (!compat || (compatlen <= 0))
 		return -EINVAL;
 
-	ret = icc_provider_add(provider);
-	if (ret) {
-		dev_err(&pdev->dev, "error adding interconnect provider\n");
-		return ret;
-	}
+	icc_provider_init(provider);
 
+	/* nodes[] is __counted_by(num_nodes), so set it before the first write */
+	data->num_nodes = num_nodes;
 	for (i = 0; i < num_nodes; i++) {
 		size_t j;
 
@@ -309,13 +308,18 @@ static int qcom_epss_l3_probe(struct platform_device *pdev)
 
 		data->nodes[i] = node;
 	}
-	data->num_nodes = num_nodes;
 
 	platform_set_drvdata(pdev, qp);
 
+	ret = icc_provider_register(provider);
+	if (ret) {
+		dev_err(&pdev->dev, "error adding interconnect provider\n");
+		icc_nodes_remove(provider);
+	}
+
 	return ret;
 err:
-	qcom_epss_l3_remove(pdev);
+	icc_nodes_remove(provider);
 	return ret;
 }
 
@@ -332,6 +336,7 @@ static struct platform_driver epss_l3_driver = {
 	.driver = {
 		.name = "epss-l3",
 		.of_match_table = epss_l3_of_match,
+		.sync_state = icc_sync_state,
 	},
 };
 module_platform_driver(epss_l3_driver);

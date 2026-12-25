@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2014-2015, 2018, 2020, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
+ * Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt) "dev-cpufreq: " fmt
@@ -104,7 +95,7 @@ static int update_node(struct devfreq_node *node)
 	if (!node->timeout)
 		goto out;
 
-	if (df->previous_freq <= df->min_freq)
+	if (df->previous_freq <= df->scaling_min_freq)
 		goto out;
 
 	schedule_delayed_work(&node->dwork,
@@ -263,7 +254,7 @@ static int register_cpufreq(void)
 	if (cpufreq_cnt)
 		goto cnt_not_zero;
 
-	get_online_cpus();
+	cpus_read_lock();
 
 	ret = devfreq_cpufreq_cpu_hp_init();
 	if (ret < 0)
@@ -283,7 +274,7 @@ static int register_cpufreq(void)
 		}
 	}
 out:
-	put_online_cpus();
+	cpus_read_unlock();
 cnt_not_zero:
 	if (!ret)
 		cpufreq_cnt++;
@@ -333,10 +324,10 @@ static unsigned int interpolate_freq(struct devfreq *df, unsigned int cpu)
 		dev_min = freq_table[0];
 		dev_max = freq_table[df->profile->max_state - 1];
 	} else {
-		if (df->max_freq <= df->min_freq)
+		if (df->scaling_max_freq <= df->scaling_min_freq)
 			return 0;
-		dev_min = df->min_freq;
-		dev_max = df->max_freq;
+		dev_min = df->scaling_min_freq;
+		dev_max = df->scaling_max_freq;
 	}
 
 	cpu_percent = ((cpu_freq - cpu_min) * 100) / (cpu_max - cpu_min);
@@ -701,6 +692,7 @@ static int __init devfreq_cpufreq_init(void)
 		pr_err("Governor add failed!\n");
 		return ret;
 	}
+	pr_err("Governor add success for cpufreq!\n");
 
 	return 0;
 }
@@ -734,4 +726,4 @@ static void __exit devfreq_cpufreq_exit(void)
 module_exit(devfreq_cpufreq_exit);
 
 MODULE_DESCRIPTION("CPU freq based generic governor for devfreq devices");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (c) 2016, 2019-2020, The Linux Foundation. All rights reserved. */
+/* Copyright (c) 2016, 2019-2021, The Linux Foundation. All rights reserved. */
 
 #ifndef __QCOM_CLK_DEBUG_H__
 #define __QCOM_CLK_DEBUG_H__
@@ -64,6 +64,7 @@ struct measure_clk_data {
  */
 struct clk_debug_mux {
 	int *mux_sels;
+	int num_mux_sels;
 	int *pre_div_vals;
 	int num_parents;
 	struct regmap *regmap;
@@ -79,6 +80,7 @@ struct clk_debug_mux {
 	u32 post_div_val;
 	u32 period_offset;
 	struct clk_hw hw;
+	struct list_head list;
 };
 
 #define to_clk_measure(_hw) container_of((_hw), struct clk_debug_mux, hw)
@@ -86,25 +88,39 @@ struct clk_debug_mux {
 extern const struct clk_ops clk_debug_mux_ops;
 
 int clk_debug_measure_register(struct clk_hw *hw);
+int devm_clk_register_debug_mux(struct device *pdev, struct clk_debug_mux *mux);
 void clk_debug_measure_add(struct clk_hw *hw, struct dentry *dentry);
 int map_debug_bases(struct platform_device *pdev, const char *base,
 		    struct clk_debug_mux *mux);
 
 void clk_common_debug_init(struct clk_hw *hw, struct dentry *dentry);
 
+/* hw debug registration */
+int clk_hw_debug_register(struct device *dev, struct clk_hw *clk_hw);
+int clk_debug_init(void);
+void clk_debug_exit(void);
 extern void clk_debug_print_hw(struct clk_hw *hw, struct seq_file *f);
 
-#define WARN_CLK(hw, cond, fmt, ...) do {				\
-	clk_debug_print_hw(hw, NULL);					\
-	WARN(cond, "%s: " fmt, clk_hw_get_name(hw), ##__VA_ARGS__);	\
-} while (0)
+#define WARN_CLK(hw, cond, fmt, ...)						\
+	do {									\
+		clk_debug_print_hw(hw, NULL);					\
+		WARN(cond, "%s: " fmt, qcom_clk_hw_get_name(hw), ##__VA_ARGS__);	\
+	} while (0)
 
-#define clock_debug_output(m, fmt, ...)		\
+#define clock_debug_output(m, fmt, ...)			\
 	do {							\
-		if (m)                                          \
-			seq_printf(m, fmt, ##__VA_ARGS__);      \
-		else                                            \
-			pr_info(fmt, ##__VA_ARGS__);            \
+		if (m)						\
+			seq_printf(m, fmt, ##__VA_ARGS__);	\
+		else						\
+			pr_info(fmt, ##__VA_ARGS__);		\
+	} while (0)
+
+#define clock_debug_output_cont(s, fmt, ...)			\
+	do {							\
+		if (s)						\
+			seq_printf(s, fmt, ##__VA_ARGS__);	\
+		else						\
+			pr_cont(fmt, ##__VA_ARGS__);		\
 	} while (0)
 
 #endif

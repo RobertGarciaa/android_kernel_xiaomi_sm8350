@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
 #include <linux/types.h>
 #include <soc/qcom/cmd-db.h>
 #include <soc/qcom/tcs.h>
 
 #include "adreno.h"
 #include "adreno_a6xx.h"
+#include "adreno_hfi.h"
 #include "kgsl_bus.h"
 #include "kgsl_device.h"
 
@@ -120,7 +121,6 @@ static void tcs_cmd_data(struct bcm *bcms, int count, u32 ab, u32 ib,
 		u32 *data)
 {
 	int i;
-	u64 total_width;
 
 	for (i = 0; i < count; i++) {
 		bool valid = true;
@@ -146,11 +146,8 @@ static void tcs_cmd_data(struct bcm *bcms, int count, u32 ab, u32 ib,
 		/* Multiple the bandwidth by the width of the connection */
 		avg = ((u64) ab) * bcms[i].width;
 
-		total_width = bcms[i].buswidth * bcms[i].channels;
-
 		/* And then divide by the total width across channels */
-		if (total_width)
-			do_div(avg, (u32) total_width);
+		do_div(avg, bcms[i].buswidth * bcms[i].channels);
 
 		peak = ((u64) ib) * bcms[i].width;
 		do_div(peak, bcms[i].buswidth);
@@ -209,7 +206,7 @@ static struct rpmh_bw_votes *build_rpmh_bw_votes(struct bcm *bcms,
 	if (!votes)
 		return ERR_PTR(-ENOMEM);
 
-	votes->addrs = kcalloc(bcm_count, sizeof(*votes->addrs), GFP_KERNEL);
+	votes->addrs = kcalloc(bcm_count, sizeof(*votes->cmds), GFP_KERNEL);
 	if (!votes->addrs) {
 		free_rpmh_bw_votes(votes);
 		return ERR_PTR(-ENOMEM);
@@ -258,26 +255,36 @@ static struct rpmh_bw_votes *build_rpmh_bw_votes(struct bcm *bcms,
 
 /*
  * setup_gmu_arc_votes - Build the gmu voting table
- * @hfi: Pointer to hfi device
+ * @adreno_dev: Pointer to adreno device
  * @pri_rail: Pointer to primary power rail vlvl table
  * @sec_rail: Pointer to second/dependent power rail vlvl table
+ * @freqs: List of GMU frequencies
+ * @vlvls: List of GMU voltage levels
  *
  * This function initializes the cx votes for all gmu frequencies
  * for gmu dcvs
  */
-static int setup_cx_arc_votes(struct a6xx_hfi *hfi,
-	struct rpmh_arc_vals *pri_rail, struct rpmh_arc_vals *sec_rail)
+static int setup_cx_arc_votes(struct adreno_device *adreno_dev,
+	struct rpmh_arc_vals *pri_rail, struct rpmh_arc_vals *sec_rail,
+	u32 *freqs, u32 *vlvls)
 {
 	/* Hardcoded values of GMU CX voltage levels */
-	u16 gmu_cx_vlvl[] = { 0, RPMH_REGULATOR_LEVEL_MIN_SVS };
+	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
+	struct a6xx_hfi *hfi = &gmu->hfi;
+	u16 gmu_cx_vlvl[MAX_CX_LEVELS];
 	u32 cx_votes[MAX_CX_LEVELS];
 	struct hfi_dcvstable_cmd *table = &hfi->dcvs_table;
 	int ret, i;
 
-	table->gmu_level_num = 2;
+	gmu_cx_vlvl[0] = 0;
+	gmu_cx_vlvl[1] = vlvls[0];
+	gmu_cx_vlvl[2] = vlvls[1];
+
+	table->gmu_level_num = 3;
 
 	table->cx_votes[0].freq = 0;
-	table->cx_votes[1].freq = GMU_FREQUENCY / 1000;
+	table->cx_votes[1].freq = freqs[0] / 1000;
+	table->cx_votes[2].freq = freqs[1] / 1000;
 
 	ret = setup_volt_dependency_tbl(cx_votes, pri_rail,
 			sec_rail, gmu_cx_vlvl, table->gmu_level_num);
@@ -287,6 +294,29 @@ static int setup_cx_arc_votes(struct a6xx_hfi *hfi,
 	}
 
 	return ret;
+}
+
+static int to_cx_hlvl(struct rpmh_arc_vals *cx_rail, u32 vlvl, u32 *hlvl)
+{
+	u32 i;
+
+	/*
+	 * This means that the Gx level doesn't have a dependency on Cx level.
+	 * Return the same value to disable cx voting at GMU.
+	 */
+	if (vlvl == 0xffffffff) {
+		*hlvl = vlvl;
+		return 0;
+	}
+
+	for (i = 0; i < cx_rail->num; i++) {
+		if (cx_rail->val[i] >= vlvl) {
+			*hlvl = i;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
 }
 
 /*
@@ -299,7 +329,8 @@ static int setup_cx_arc_votes(struct a6xx_hfi *hfi,
  * for gpu dcvs
  */
 static int setup_gx_arc_votes(struct adreno_device *adreno_dev,
-	struct rpmh_arc_vals *pri_rail, struct rpmh_arc_vals *sec_rail)
+	struct rpmh_arc_vals *pri_rail, struct rpmh_arc_vals *sec_rail,
+	struct rpmh_arc_vals *cx_rail)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
@@ -323,20 +354,32 @@ static int setup_gx_arc_votes(struct adreno_device *adreno_dev,
 	memset(vlvl_tbl, 0, sizeof(vlvl_tbl));
 
 	table->gx_votes[0].freq = 0;
+	table->gx_votes[0].cx_vote = 0;
+	/* Disable cx vote in gmu dcvs table if it is not supported in DT */
+	if (pwr->pwrlevels[0].cx_level == 0xffffffff)
+		table->gx_votes[0].cx_vote = 0xffffffff;
 
 	/* GMU power levels are in ascending order */
 	for (index = 1, i = pwr->num_pwrlevels - 1; i >= 0; i--, index++) {
+		u32 cx_vlvl = pwr->pwrlevels[i].cx_level;
+
 		vlvl_tbl[index] = pwr->pwrlevels[i].voltage_level;
 		table->gx_votes[index].freq = pwr->pwrlevels[i].gpu_freq / 1000;
+
+		ret = to_cx_hlvl(cx_rail, cx_vlvl,
+				&table->gx_votes[index].cx_vote);
+		if (ret) {
+			dev_err(&gmu->pdev->dev, "Unsupported cx corner: %u\n",
+					cx_vlvl);
+			return ret;
+		}
 	}
 
 	ret = setup_volt_dependency_tbl(gx_votes, pri_rail,
 			sec_rail, vlvl_tbl, table->gpu_level_num);
 	if (!ret) {
-		for (i = 0; i < table->gpu_level_num; i++) {
+		for (i = 0; i < table->gpu_level_num; i++)
 			table->gx_votes[i].vote = gx_votes[i];
-			table->gx_votes[i].acd = 0xffffffff;
-		}
 	}
 
 	return ret;
@@ -350,7 +393,9 @@ static int build_dcvs_table(struct adreno_device *adreno_dev)
 	struct rpmh_arc_vals gx_arc, cx_arc, mx_arc;
 	int ret;
 
-	CMD_MSG_HDR(hfi->dcvs_table, H2F_MSG_PERF_TBL);
+	ret = CMD_MSG_HDR(hfi->dcvs_table, H2F_MSG_PERF_TBL);
+	if (ret)
+		return ret;
 
 	ret = rpmh_arc_cmds(&gx_arc, "gfx.lvl");
 	if (ret)
@@ -364,11 +409,12 @@ static int build_dcvs_table(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	ret = setup_cx_arc_votes(hfi, &cx_arc, &mx_arc);
+	ret = setup_cx_arc_votes(adreno_dev, &cx_arc, &mx_arc,
+					gmu->freqs, gmu->vlvls);
 	if (ret)
 		return ret;
 
-	return setup_gx_arc_votes(adreno_dev, &gx_arc, &mx_arc);
+	return setup_gx_arc_votes(adreno_dev, &gx_arc, &mx_arc, &cx_arc);
 }
 
 /*
@@ -424,6 +470,7 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 	struct rpmh_bw_votes *ddr, *cnoc = NULL;
 	u32 *cnoc_table;
 	u32 count;
+	int ret;
 
 	ddr = build_rpmh_bw_votes(a660_ddr_bcms, ARRAY_SIZE(a660_ddr_bcms),
 		pwr->ddr_table, pwr->ddr_table_count);
@@ -444,7 +491,9 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 		return PTR_ERR(cnoc);
 	}
 
-	CMD_MSG_HDR(gmu->hfi.bw_table, H2F_MSG_BW_VOTE_TBL);
+	ret = CMD_MSG_HDR(gmu->hfi.bw_table, H2F_MSG_BW_VOTE_TBL);
+	if (ret)
+		return ret;
 
 	build_bw_table_cmd(&gmu->hfi.bw_table, ddr, cnoc);
 

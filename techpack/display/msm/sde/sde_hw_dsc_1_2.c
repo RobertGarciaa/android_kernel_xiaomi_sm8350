@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2020 - 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2020-2022, The Linux Foundation. All rights reserved.
  */
 
 #include "sde_hw_mdss.h"
@@ -55,24 +56,27 @@
 #define DSC_CFG                    0x04
 #define DSC_DATA_IN_SWAP           0x08
 #define DSC_CLK_CTRL               0x0C
-
+#define DSC_4HS_MERGE_EN           0x10
+#define DSC_4HS_MERGE_CFG          0x14
 
 static int _dsc_calc_ob_max_addr(struct sde_hw_dsc *hw_dsc, int num_ss)
 {
 	enum sde_dsc idx;
+	bool reduced_ob_max;
 
 	idx = hw_dsc->idx;
+	reduced_ob_max = hw_dsc->caps->features & BIT(SDE_DSC_REDUCED_OB_MAX);
 
 	if (!(hw_dsc->caps->features & BIT(SDE_DSC_NATIVE_422_EN))) {
 		if (num_ss == 1)
-			return 2399;
+			return reduced_ob_max ? 1199 : 2399;
 		else if (num_ss == 2)
-			return 1199;
+			return reduced_ob_max ? 599 : 1199;
 	} else {
 		if (num_ss == 1)
-			return 1199;
+			return reduced_ob_max ? 599 : 1199;
 		else if (num_ss == 2)
-			return 599;
+			return reduced_ob_max ? 299 : 599;
 	}
 	return 0;
 }
@@ -122,6 +126,36 @@ static void sde_hw_dsc_disable(struct sde_hw_dsc *hw_dsc)
 	SDE_REG_WRITE(dsc_c, DSC_MAIN_CONF + idx, 0);
 }
 
+static void sde_hw_dsc_4hs_config(struct sde_hw_dsc *hw_dsc,
+		struct msm_display_dsc_info *dsc, u32 mode, u32 idx)
+{
+	struct sde_hw_blk_reg_map *dsc_c;
+	u32 data = 0, en = 0;
+
+	dsc_c = &hw_dsc->hw;
+
+	if (test_bit(SDE_DSC_4HS, &hw_dsc->caps->features)) {
+		if (dsc->dsc_4hsmerge_en) {
+			data = dsc->dsc_4hsmerge_alignment << 12;
+			data |= dsc->dsc_4hsmerge_padding << 8;
+			data |= ((mode & DSC_MODE_VIDEO) ? 1 : 0);
+			en = BIT(0);
+		}
+
+		SDE_REG_WRITE(dsc_c, DSC_4HS_MERGE_CFG + idx, data);
+		SDE_REG_WRITE(dsc_c, DSC_4HS_MERGE_EN + idx, en);
+	} else if (dsc->dsc_4hsmerge_en) {
+		data = SDE_REG_READ(dsc_c, DSC_CFG + idx);
+
+		data |= dsc->dsc_4hsmerge_padding << 18;
+		data |= dsc->dsc_4hsmerge_alignment << 22;
+		data |= ((mode & DSC_MODE_VIDEO) ? 1 : 0) << 17;
+		data |= BIT(16);
+
+		SDE_REG_WRITE(dsc_c, DSC_CFG + idx, data);
+	}
+}
+
 static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 		struct msm_display_dsc_info *dsc, u32 mode,
 		bool ich_reset_override)
@@ -129,7 +163,7 @@ static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 	struct sde_hw_blk_reg_map *dsc_c;
 	u32 idx;
 	u32 data = 0;
-	u32 slice_count_per_enc;
+	u32 bpp;
 
 	if (!hw_dsc || !dsc)
 		return;
@@ -138,7 +172,6 @@ static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 		return;
 
 	dsc_c = &hw_dsc->hw;
-	slice_count_per_enc = dsc->config.slice_count;
 
 	if (mode & DSC_MODE_SPLIT_PANEL)
 		data |= BIT(0);
@@ -146,19 +179,18 @@ static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 	if (mode & DSC_MODE_MULTIPLEX)
 		data |= BIT(1);
 
-	if (dsc->dsc_4hsmerge_en)
-		slice_count_per_enc = dsc->config.slice_count >> 2;
-	else if ((mode & DSC_MODE_MULTIPLEX) || (dsc->half_panel_pu))
-		slice_count_per_enc = dsc->config.slice_count >> 1;
-
-	data |= (slice_count_per_enc & 0x3) << 7;
+	data |= (dsc->num_active_ss_per_enc & 0x3) << 7;
 	SDE_REG_WRITE(dsc_c, DSC_CMN_MAIN_CNF, data);
 
 	data = (dsc->initial_lines & 0xff);
 	data |= ((mode & DSC_MODE_VIDEO) ? 1 : 0) << 9;
 	if (ich_reset_override)
 		data |= 0xC00; // set bit 10 and 11
-	data |= (_dsc_calc_ob_max_addr(hw_dsc, slice_count_per_enc) << 18);
+	data |= (_dsc_calc_ob_max_addr(hw_dsc, dsc->num_active_ss_per_enc) << 18);
+
+	if (test_bit(SDE_DSC_FULL_ICH_PREC, &hw_dsc->caps->features) &&
+			dsc->config.bits_per_component > 8)
+		data |= BIT(12);
 
 	SDE_REG_WRITE(dsc_c, ENC_DF_CTRL + idx, data);
 
@@ -170,8 +202,14 @@ static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 			data |= BIT(21);
 	}
 
+	bpp = dsc->config.bits_per_pixel;
+	/* as per hw requirement bpp should be programmed
+	 * twice the actual value in case of 420 or 422 encoding
+	 */
+	if (dsc->config.native_422 || dsc->config.native_420)
+		bpp = 2 * bpp;
 	data |= (dsc->config.block_pred_enable ? 1 : 0) << 20;
-	data |= (dsc->config.bits_per_pixel << 10);
+	data |= (bpp << 10);
 	data |= (dsc->config.line_buf_depth & 0xf) << 6;
 	data |= dsc->config.convert_rgb << 4;
 	data |= dsc->config.bits_per_component & 0xf;
@@ -258,15 +296,15 @@ static void sde_hw_dsc_config(struct sde_hw_dsc *hw_dsc,
 		data |= BIT(12);
 	if (mode & DSC_MODE_MULTIPLEX)
 		data |= BIT(13);
+	/* lahaina: command mode, as 5.4 and the bootloader program it */
 	if (!(mode & DSC_MODE_VIDEO))
 		data |= BIT(17);
-	if (dsc->dsc_4hsmerge_en) {
-		data |= dsc->dsc_4hsmerge_padding << 18;
-		data |= dsc->dsc_4hsmerge_alignment << 22;
-		data |= BIT(16);
-	}
 
 	SDE_REG_WRITE(dsc_c, DSC_CFG + idx, data);
+
+	wmb(); /* ensure the register is committed */
+
+	sde_hw_dsc_4hs_config(hw_dsc, dsc, mode, idx);
 }
 
 static void sde_hw_dsc_config_thresh(struct sde_hw_dsc *hw_dsc,

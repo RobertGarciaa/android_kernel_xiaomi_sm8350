@@ -3,7 +3,7 @@
  * Copyright (c) 2015-2019, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/ipa.h>
+#include "ipa.h"
 #include "ipa_i.h"
 
 /* MHI uC interface definitions */
@@ -955,3 +955,4 @@ int ipa3_uc_mhi_print_stats(char *dbg_buff, int size)
 
 	return nBytes;
 }
+EXPORT_SYMBOL(ipa3_uc_mhi_print_stats);

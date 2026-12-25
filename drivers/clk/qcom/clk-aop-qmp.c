@@ -6,12 +6,14 @@
 #define pr_fmt(fmt) "%s: " fmt, __func__
 
 #include <linux/clk-provider.h>
+#include <linux/platform_device.h>
 #include <linux/clk.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/panic_notifier.h>
 #include <linux/mailbox_client.h>
 #include <linux/mailbox_controller.h>
 #include <dt-bindings/clock/qcom,aop-qmp.h>

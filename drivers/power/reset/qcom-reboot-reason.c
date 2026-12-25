@@ -10,6 +10,7 @@
 #include <linux/platform_device.h>
 #include <linux/module.h>
 #include <linux/reboot.h>
+#include <linux/panic_notifier.h>
 #include <linux/pm.h>
 #include <linux/of_address.h>
 #include <linux/nvmem-consumer.h>
@@ -41,7 +42,7 @@ static struct poweroff_reason reasons[] = {
 
 static struct poweroff_reason restart_reasons[] = {
 	{ "lp_kthread",			0x28 },
-	{ NULL,				0x00 }, //end loop flag, not reset reason
+	{ NULL,				0x00 }, /* end loop flag, not reset reason */
 };
 
 #define RESTART_REASON_PANIC  6
@@ -76,21 +77,21 @@ static int qcom_reboot_reason_reboot(struct notifier_block *this,
 }
 
 /*
- * 	this function only used in restart chain for limited reset reasons
- * 	eg: long press power key kthread, because it cannot trigger
- *	reboot chain to set reset reason
-*/
+ * This function is only used in restart chain for limited reset reasons,
+ * e.g. long press power key kthread, because it cannot trigger
+ * reboot chain to set reset reason.
+ */
 static int qcom_restart_reason_reboot(struct notifier_block *this,
-				     unsigned long event, void *ptr)
+				      unsigned long event, void *ptr)
 {
 	char *cmd = ptr;
 	struct qcom_reboot_reason *reboot = container_of(this,
 		struct qcom_reboot_reason, restart_nb);
 	struct poweroff_reason *reason;
 
-	if (!cmd) {
+	if (!cmd)
 		return NOTIFY_OK;
-	}
+
 	for (reason = restart_reasons; reason->cmd; reason++) {
 		if (!strcmp(cmd, reason->cmd)) {
 			nvmem_cell_write(reboot->nvmem_cell,
@@ -104,12 +105,12 @@ static int qcom_restart_reason_reboot(struct notifier_block *this,
 	return NOTIFY_OK;
 }
 
-
 static int panic_prep_restart(struct notifier_block *this,
 			      unsigned long event, void *ptr)
 {
 	struct qcom_reboot_reason *reboot = container_of(this,
 		struct qcom_reboot_reason, panic_nb);
+
 	nvmem_cell_write(reboot->nvmem_cell,
 			&reasons[RESTART_REASON_PANIC].pon_reason,
 			sizeof(reasons[RESTART_REASON_PANIC].pon_reason));
@@ -126,8 +127,7 @@ static int qcom_reboot_reason_probe(struct platform_device *pdev)
 
 	reboot->dev = &pdev->dev;
 
-	reboot->nvmem_cell = nvmem_cell_get(reboot->dev, "restart_reason");
-
+	reboot->nvmem_cell = devm_nvmem_cell_get(reboot->dev, "restart_reason");
 	if (IS_ERR(reboot->nvmem_cell))
 		return PTR_ERR(reboot->nvmem_cell);
 
@@ -141,7 +141,7 @@ static int qcom_reboot_reason_probe(struct platform_device *pdev)
 	reboot->panic_nb.priority = INT_MAX;
 	atomic_notifier_chain_register(&panic_notifier_list, &reboot->panic_nb);
 
-	/*register restart chain for set restart reason*/
+	/* register restart chain for set restart reason */
 	reboot->restart_nb.notifier_call = qcom_restart_reason_reboot;
 	reboot->restart_nb.priority = 200;
 	register_restart_handler(&reboot->restart_nb);
@@ -149,14 +149,13 @@ static int qcom_reboot_reason_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int qcom_reboot_reason_remove(struct platform_device *pdev)
+static void qcom_reboot_reason_remove(struct platform_device *pdev)
 {
 	struct qcom_reboot_reason *reboot = platform_get_drvdata(pdev);
 
 	atomic_notifier_chain_unregister(&panic_notifier_list, &reboot->panic_nb);
 	unregister_reboot_notifier(&reboot->reboot_nb);
 	unregister_restart_handler(&reboot->restart_nb);
-	return 0;
 }
 
 static const struct of_device_id of_qcom_reboot_reason_match[] = {

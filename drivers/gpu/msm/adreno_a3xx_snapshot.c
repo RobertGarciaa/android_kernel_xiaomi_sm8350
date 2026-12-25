@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2012-2017,2019-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/io.h>
@@ -63,12 +64,6 @@ static const unsigned int a3xx_hlsq_registers[] = {
 	0x0e00, 0x0e05, 0x0e0c, 0x0e0c, 0x0e22, 0x0e23,
 	0x2200, 0x2212, 0x2214, 0x2217, 0x221a, 0x221a,
 	0x2600, 0x2612, 0x2614, 0x2617, 0x261a, 0x261a,
-};
-
-/* The set of additional registers to be dumped for A330 */
-
-static const unsigned int a330_registers[] = {
-	0x1d0, 0x1d0, 0x1d4, 0x1d4, 0x453, 0x453,
 };
 
 /* Shader memory size in words */
@@ -280,7 +275,6 @@ static size_t a3xx_snapshot_cp_pm4_ram(struct kgsl_device *device, u8 *buf,
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct kgsl_snapshot_debug *header = (struct kgsl_snapshot_debug *)buf;
 	unsigned int *data = (unsigned int *)(buf + sizeof(*header));
-	int i;
 	struct adreno_firmware *fw = ADRENO_FW(adreno_dev, ADRENO_FW_PM4);
 	size_t size = fw->size - 1;
 
@@ -298,10 +292,8 @@ static size_t a3xx_snapshot_cp_pm4_ram(struct kgsl_device *device, u8 *buf,
 	 * use the cached version of the size, however, instead of trying to
 	 * maintain always changing hardcoded constants
 	 */
-
-	kgsl_regwrite(device, A3XX_CP_ME_RAM_RADDR, 0x0);
-	for (i = 0; i < size; i++)
-		kgsl_regread(device, A3XX_CP_ME_RAM_DATA, &data[i]);
+	kgsl_regmap_read_indexed(&device->regmap, A3XX_CP_ME_RAM_RADDR,
+		A3XX_CP_ME_RAM_DATA, data, size);
 
 	return DEBUG_SECTION_SZ(size);
 }
@@ -312,7 +304,6 @@ static size_t a3xx_snapshot_cp_pfp_ram(struct kgsl_device *device, u8 *buf,
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct kgsl_snapshot_debug *header = (struct kgsl_snapshot_debug *)buf;
 	unsigned int *data = (unsigned int *)(buf + sizeof(*header));
-	int i;
 	struct adreno_firmware *fw = ADRENO_FW(adreno_dev, ADRENO_FW_PFP);
 	int size = fw->size - 1;
 
@@ -330,17 +321,56 @@ static size_t a3xx_snapshot_cp_pfp_ram(struct kgsl_device *device, u8 *buf,
 	 * use the cached version of the size, however, instead of trying to
 	 * maintain always changing hardcoded constants
 	 */
-	kgsl_regwrite(device, A3XX_CP_PFP_UCODE_ADDR, 0x0);
-	for (i = 0; i < size; i++)
-		kgsl_regread(device, A3XX_CP_PFP_UCODE_DATA, &data[i]);
+	kgsl_regmap_read_indexed(&device->regmap, A3XX_CP_PFP_UCODE_ADDR,
+		A3XX_CP_PFP_UCODE_DATA, data, size);
 
 	return DEBUG_SECTION_SZ(size);
+}
+
+static size_t a3xx_snapshot_cp_roq(struct kgsl_device *device, u8 *buf,
+		size_t remain, void *priv)
+{
+	struct kgsl_snapshot_debug *header = (struct kgsl_snapshot_debug *) buf;
+	u32 *data = (u32 *) (buf + sizeof(*header));
+
+	if (remain < DEBUG_SECTION_SZ(128)) {
+		SNAPSHOT_ERR_NOMEM(device, "CP ROQ DEBUG");
+		return 0;
+	}
+
+	header->type = SNAPSHOT_DEBUG_CP_ROQ;
+	header->size = 128;
+
+	kgsl_regmap_read_indexed(&device->regmap, A3XX_CP_ROQ_ADDR,
+		A3XX_CP_ROQ_DATA, data, 128);
+
+	return DEBUG_SECTION_SZ(128);
+}
+
+static size_t a3xx_snapshot_cp_meq(struct kgsl_device *device, u8 *buf,
+		size_t remain, void *priv)
+{
+	struct kgsl_snapshot_debug *header = (struct kgsl_snapshot_debug *) buf;
+	u32 *data = (u32 *) (buf + sizeof(*header));
+
+	if (remain < DEBUG_SECTION_SZ(16)) {
+		SNAPSHOT_ERR_NOMEM(device, "CP MEQ DEBUG");
+		return 0;
+	}
+
+	header->type = SNAPSHOT_DEBUG_CP_MEQ;
+	header->size = 16;
+
+	kgsl_regmap_read_indexed(&device->regmap, A3XX_CP_MEQ_ADDR,
+		A3XX_CP_MEQ_DATA, data, 16);
+
+	return DEBUG_SECTION_SZ(16);
 }
 
 /*
  * a3xx_snapshot() - A3XX GPU snapshot function
  * @adreno_dev: Device being snapshotted
- * @snapshot: Snapshot meta data
+ * @snapshot: Snapshot metadata
  * @remain: Amount of space left in snapshot memory
  *
  * This is where all of the A3XX specific bits and pieces are grabbed
@@ -350,7 +380,7 @@ void a3xx_snapshot(struct adreno_device *adreno_dev,
 		struct kgsl_snapshot *snapshot)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	unsigned int reg, val;
+	unsigned int reg;
 
 	/* Disable Clock gating temporarily for the debug bus to work */
 	kgsl_regwrite(device, A3XX_RBBM_CLOCK_CTL, 0x0);
@@ -381,10 +411,8 @@ void a3xx_snapshot(struct adreno_device *adreno_dev,
 		snapshot, a3xx_snapshot_vpc_memory, NULL);
 
 	/* CP MEQ */
-	val = 16;
-
 	kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_DEBUG, snapshot,
-		adreno_snapshot_cp_meq, &val);
+		a3xx_snapshot_cp_meq, NULL);
 
 	/* Shader working/shadow memory */
 	 kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_DEBUG,
@@ -414,9 +442,8 @@ void a3xx_snapshot(struct adreno_device *adreno_dev,
 		snapshot, a3xx_snapshot_cp_pm4_ram, NULL);
 
 	/* CP ROQ */
-	val = 128;
 	kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_DEBUG,
-		snapshot, adreno_snapshot_cp_roq, &val);
+		snapshot, a3xx_snapshot_cp_roq, NULL);
 
 	a3xx_snapshot_debugbus(device, snapshot);
 }

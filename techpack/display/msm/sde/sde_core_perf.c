@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  */
 
@@ -12,8 +13,6 @@
 #include <linux/clk.h>
 #include <linux/bitmap.h>
 #include <linux/sde_rsc.h>
-#include <linux/platform_device.h>
-#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "msm_prop.h"
 
@@ -195,9 +194,11 @@ int sde_core_perf_crtc_check(struct drm_crtc *crtc,
 	u64 bw_sum_of_intfs = 0;
 	enum sde_crtc_client_type curr_client_type;
 	struct sde_crtc_state *sde_cstate;
+	struct msm_drm_private *priv;
 	struct drm_crtc *tmp_crtc;
 	struct sde_kms *kms;
-	int i;
+	u64 current_clk_rate, new_clk_rate;
+	int i, ret;
 
 	if (!crtc || !state) {
 		SDE_ERROR("invalid crtc\n");
@@ -211,9 +212,27 @@ int sde_core_perf_crtc_check(struct drm_crtc *crtc,
 	}
 
 	sde_cstate = to_sde_crtc_state(state);
+	priv = kms->dev->dev_private;
 
 	/* obtain new values */
 	_sde_core_perf_calc_crtc(kms, crtc, state, &sde_cstate->new_perf);
+
+	/* reserve core clk */
+	current_clk_rate = kms->perf.core_clk_rate;
+	new_clk_rate = sde_cstate->new_perf.core_clk_rate;
+	if (new_clk_rate > current_clk_rate) {
+		new_clk_rate = clk_round_rate(kms->perf.core_clk,
+			new_clk_rate);
+		ret = sde_power_clk_set_rate(&priv->phandle,
+			kms->perf.clk_name, new_clk_rate,
+			MMRM_CLIENT_DATA_FLAG_RESERVE_ONLY);
+		if (ret) {
+			SDE_ERROR("cannot reserve core clk rate:%llu\n",
+				new_clk_rate);
+
+			return -E2BIG;
+		}
+	}
 
 	for (i = SDE_POWER_HANDLE_DBUS_ID_MNOC;
 			i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
@@ -291,6 +310,47 @@ static inline enum sde_crtc_client_type _get_sde_client_type(
 		return RT_CLIENT;
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
+void sde_core_perf_llcc_stale_configure(struct sde_mdss_cfg *sde_cfg, struct llcc_slice_desc *slice)
+{
+	struct llcc_staling_mode_params params = {0};
+
+	if (!sde_cfg || !slice || !test_bit(SDE_FEATURE_SYS_CACHE_STALING, sde_cfg->features))
+		return;
+
+	llcc_configure_staling_mode(slice, &params);
+}
+
+void sde_core_perf_llcc_stale_frame(struct drm_crtc *crtc, enum sde_sys_cache_type type)
+{
+	struct sde_kms *kms;
+
+	if (!crtc) {
+		SDE_ERROR("invalid crtc\n");
+		return;
+	}
+
+	kms = _sde_crtc_get_kms(crtc);
+	if (!kms || !kms->catalog) {
+		SDE_ERROR("invalid kms\n");
+		return;
+	}
+
+	if (!test_bit(SDE_FEATURE_SYS_CACHE_STALING, kms->catalog->features) ||
+			!kms->perf.llcc_active[type])
+		return;
+
+	llcc_notif_staling_inc_counter(kms->catalog->sc_cfg[type].slice);
+}
+#else
+void sde_core_perf_llcc_stale_configure(struct sde_mdss_cfg *sde_cfg, struct llcc_slice_desc *slice)
+{
+}
+void sde_core_perf_llcc_stale_frame(struct drm_crtc *crtc, enum sde_sys_cache_type type)
+{
+}
+#endif
+
 /**
  * @_sde_core_perf_activate_llcc() - Activates/deactivates the system llcc
  * @kms - pointer to the kms
@@ -307,7 +367,7 @@ static int _sde_core_perf_activate_llcc(struct sde_kms *kms,
 	struct drm_device *drm_dev;
 	struct device *dev;
 	struct platform_device *pdev;
-	u32 llcc_id[SDE_SYS_CACHE_MAX] = {LLCC_ROTATOR, LLCC_DISP};
+	u32 scid;
 	int rc = 0;
 
 	if (!kms || !kms->dev || !kms->dev->dev) {
@@ -321,7 +381,6 @@ static int _sde_core_perf_activate_llcc(struct sde_kms *kms,
 	pdev = to_platform_device(dev);
 
 	/* If LLCC is already in the requested state, skip */
-	SDE_EVT32(activate, type, kms->perf.llcc_active[type]);
 	if ((activate && kms->perf.llcc_active[type]) ||
 		(!activate && !kms->perf.llcc_active[type])) {
 		SDE_DEBUG("skip llcc type:%d request:%d state:%d\n",
@@ -329,17 +388,18 @@ static int _sde_core_perf_activate_llcc(struct sde_kms *kms,
 		goto exit;
 	}
 
-	SDE_DEBUG("%sactivate the llcc type:%d state:%d\n",
-		activate ? "" : "de",
-		type, kms->perf.llcc_active[type]);
-
-	slice = llcc_slice_getd(llcc_id[type]);
+	slice = llcc_slice_getd(kms->catalog->sc_cfg[type].llcc_uid);
 	if (IS_ERR_OR_NULL(slice))  {
 		SDE_ERROR("failed to get llcc slice for uid:%d\n",
-				llcc_id[type]);
+				kms->catalog->sc_cfg[type].llcc_uid);
 		rc = -EINVAL;
 		goto exit;
 	}
+
+	scid = llcc_get_slice_id(slice);
+	SDE_EVT32(activate, type, kms->perf.llcc_active[type], scid);
+	SDE_DEBUG("%sactivate the llcc type:%d state:%d scid:%d\n", activate ? "" : "de", type,
+			kms->perf.llcc_active[type], scid);
 
 	if (activate) {
 		llcc_slice_activate(slice);
@@ -363,15 +423,13 @@ static void _sde_core_perf_crtc_set_llcc_cache_type(struct sde_kms *kms,
 {
 	struct drm_crtc *tmp_crtc;
 	struct sde_crtc *sde_crtc;
-	struct sde_sc_cfg *sc_cfg = kms->perf.catalog->sc_cfg;
 	struct sde_core_perf_params *cur_perf;
 	enum sde_crtc_client_type curr_client_type
 					= sde_crtc_get_client_type(crtc);
 	u32 llcc_active = 0;
 
-	if (!sc_cfg[type].has_sys_cache) {
-		SDE_DEBUG("System Cache %d is not enabled!. Won't use\n",
-				type);
+	if (!test_bit(type, kms->perf.catalog->sde_sys_cache_type_map)) {
+		SDE_DEBUG("system cache %d is not enabled!. Won't use\n", type);
 		return;
 	}
 
@@ -401,7 +459,7 @@ void sde_core_perf_crtc_update_llcc(struct drm_crtc *crtc)
 	struct sde_kms *kms;
 	struct sde_crtc *sde_crtc;
 	struct sde_core_perf_params *old, *new;
-	int update_llcc[SDE_SYS_CACHE_MAX] = {0, 0};
+	int update_llcc[SDE_SYS_CACHE_MAX] = {0};
 	int i;
 
 	if (!crtc) {
@@ -422,9 +480,12 @@ void sde_core_perf_crtc_update_llcc(struct drm_crtc *crtc)
 
 	mutex_lock(&sde_core_perf_lock);
 
-	if (!kms->perf.idle_sys_cache_enabled) {
-		SDE_DEBUG("disp system cache is disabled from debugfs\n");
-		new->llcc_active[SDE_SYS_CACHE_DISP] = false;
+	/* update based on sys_cache_enabled debugfs node */
+	for (i = 0; i < SDE_SYS_CACHE_MAX; i++) {
+		if (!(kms->perf.sys_cache_enabled & BIT(i))) {
+			SDE_DEBUG("system cache[%d] is disabled from debugfs\n", i);
+			new->llcc_active[i] = false;
+		}
 	}
 
 	if (_sde_core_perf_crtc_is_power_on(crtc)) {
@@ -470,31 +531,57 @@ static void _sde_core_uidle_setup_wd(struct sde_kms *kms,
 		uidle->ops.setup_wd_timer(uidle, &wd);
 }
 
+static bool _sde_core_uidle_fal10_override(struct sde_kms *kms,
+	struct drm_crtc *crtc)
+{
+	bool fal10_override, is_vid_mode = false;
+	struct drm_encoder *drm_enc;
+
+	fal10_override = kms->catalog->uidle_cfg.fal10_override;
+	if (!fal10_override)
+		return false;
+
+	drm_for_each_encoder(drm_enc, kms->dev) {
+		if (drm_enc->crtc != crtc)
+			continue;
+
+		if (sde_encoder_check_curr_mode(drm_enc, MSM_DISPLAY_VIDEO_MODE)) {
+			is_vid_mode = true;
+			break;
+		}
+	}
+
+	SDE_EVT32(fal10_override, is_vid_mode);
+
+	return fal10_override && is_vid_mode;
+}
+
 static void _sde_core_uidle_setup_cfg(struct sde_kms *kms,
-	bool enable)
+	struct drm_crtc *crtc, enum sde_uidle_state state)
 {
 	struct sde_uidle_ctl_cfg cfg;
 	struct sde_hw_uidle *uidle;
 
 	uidle = kms->hw_uidle;
-	cfg.uidle_enable = enable;
+	cfg.uidle_state = state;
 	cfg.fal10_danger =
 		kms->catalog->uidle_cfg.fal10_danger;
 	cfg.fal10_exit_cnt =
 		kms->catalog->uidle_cfg.fal10_exit_cnt;
 	cfg.fal10_exit_danger =
 		kms->catalog->uidle_cfg.fal10_exit_danger;
+	cfg.fal10_override = _sde_core_uidle_fal10_override(kms, crtc);
 
 	SDE_DEBUG("fal10_danger:%d fal10_exit_cnt:%d fal10_exit_danger:%d\n",
 		cfg.fal10_danger, cfg.fal10_exit_cnt, cfg.fal10_exit_danger);
-	SDE_EVT32(enable, cfg.fal10_danger, cfg.fal10_exit_cnt,
+	SDE_EVT32(state, cfg.fal10_danger, cfg.fal10_exit_cnt,
 		cfg.fal10_exit_danger);
 
 	if (uidle->ops.set_uidle_ctl)
 		uidle->ops.set_uidle_ctl(uidle, &cfg);
 }
 
-void sde_core_uidle_setup_ctl(struct drm_crtc *crtc,
+void sde_core_perf_uidle_setup_ctl(struct drm_crtc *crtc,
 	bool enable)
 {
 	struct drm_encoder *drm_enc;
@@ -509,20 +596,22 @@ void sde_core_uidle_setup_ctl(struct drm_crtc *crtc,
 }
 
 static int _sde_core_perf_enable_uidle(struct sde_kms *kms,
-	struct drm_crtc *crtc, bool enable)
+	struct drm_crtc *crtc, enum sde_uidle_state uidle_state)
 {
 	int rc = 0;
+	bool enable = (uidle_state > UIDLE_STATE_DISABLE);
 
-	if (!kms->dev || !kms->dev->dev || !kms->hw_uidle) {
-		SDE_ERROR("wrong params won't enable uidlen");
+	if (!kms->dev || !kms->dev->dev || !kms->hw_uidle ||
+			uidle_state >= UIDLE_STATE_ENABLE_MAX) {
+		SDE_ERROR("wrong params won't enable uidle_state %d\n", uidle_state);
 		rc = -EINVAL;
 		goto exit;
 	}
 
-	SDE_EVT32(enable);
+	SDE_EVT32(uidle_state);
 	_sde_core_uidle_setup_wd(kms, enable);
-	_sde_core_uidle_setup_cfg(kms, enable);
-	sde_core_uidle_setup_ctl(crtc, true);
+	_sde_core_uidle_setup_cfg(kms, crtc, uidle_state);
+	sde_core_perf_uidle_setup_ctl(crtc, true);
 
 	kms->perf.uidle_enabled = enable;
 
@@ -576,7 +665,7 @@ void sde_core_perf_crtc_update_uidle(struct drm_crtc *crtc,
 {
 	struct drm_crtc *tmp_crtc;
 	struct sde_kms *kms;
-	bool disable_uidle = false;
+	enum sde_uidle_state uidle_status = UIDLE_STATE_FAL1_FAL10;
 	u32 fps, num_crtc = 0;
 
 	if (!crtc) {
@@ -601,6 +690,8 @@ void sde_core_perf_crtc_update_uidle(struct drm_crtc *crtc,
 	}
 
 	drm_for_each_crtc(tmp_crtc, crtc->dev) {
+		enum sde_uidle_state uidle_crtc_status = UIDLE_STATE_FAL1_FAL10;
+
 		if (_sde_core_perf_crtc_is_power_on(tmp_crtc)) {
 
 			num_crtc++;
@@ -615,23 +706,36 @@ void sde_core_perf_crtc_update_uidle(struct drm_crtc *crtc,
 			if (!fps)
 				fps = sde_crtc_get_fps_mode(tmp_crtc);
 
-			SDE_DEBUG("crtc=%d fps:%d wb:%d cwb:%d dis:%d en:%d\n",
+			SDE_DEBUG("crtc=%d fps:%d wb:%d cwb:%d uidle:%d uidle_crtc:%d en:%d\n",
 				tmp_crtc->base.id, fps,
 				_sde_core_perf_is_wb(tmp_crtc),
 				_sde_core_perf_is_cwb(tmp_crtc),
-				disable_uidle, enable);
+				uidle_status, uidle_crtc_status, enable);
 
 			if ((num_crtc > 1) || _sde_core_perf_is_wb(tmp_crtc) ||
-				_sde_core_perf_is_cwb(tmp_crtc) || (!fps ||
-				 fps > kms->perf.catalog->uidle_cfg.max_fps)) {
-				disable_uidle = true;
+				_sde_core_perf_is_cwb(tmp_crtc) || !fps) {
+				uidle_status = UIDLE_STATE_DISABLE;
 				break;
 			}
+
+			/* Check if FAL1 only should be enabled */
+			if (fps <=  kms->perf.catalog->uidle_cfg.max_fps)
+				uidle_crtc_status = UIDLE_STATE_FAL1_FAL10;
+			else if (fps <= kms->perf.catalog->uidle_cfg.max_fal1_fps)
+				uidle_crtc_status = UIDLE_STATE_FAL1_ONLY;
+			else
+				uidle_crtc_status = UIDLE_STATE_DISABLE;
+
+			if (uidle_crtc_status < uidle_status)
+				uidle_status = uidle_crtc_status;
+
+			if (uidle_status == UIDLE_STATE_DISABLE)
+				break;
 		}
 	}
 
 	_sde_core_perf_enable_uidle(kms, crtc,
-		(enable && !disable_uidle) ? true : false);
+			enable ? uidle_status : UIDLE_STATE_DISABLE);
 
 	kms->perf.catalog->uidle_cfg.dirty = !enable;
 
@@ -646,8 +750,8 @@ exit:
 static void _sde_core_perf_crtc_update_bus(struct sde_kms *kms,
 		struct drm_crtc *crtc, u32 bus_id)
 {
-	u64 bw_sum_of_intfs = 0, bus_ab_quota, bus_ib_quota;
-	struct sde_core_perf_params perf = { { 0 } };
+	u64 bw_sum_of_intfs = 0, bus_ib_quota = 0, bus_ab_quota;
+	u64 max_per_pipe_ib = 0;
 	enum sde_crtc_client_type client_vote, curr_client_type
 					= sde_crtc_get_client_type(crtc);
 	struct drm_crtc *tmp_crtc;
@@ -655,7 +759,6 @@ static void _sde_core_perf_crtc_update_bus(struct sde_kms *kms,
 	struct msm_drm_private *priv = kms->dev->dev_private;
 	struct sde_crtc *sde_crtc;
 
-	u64 tmp_max_per_pipe_ib;
 	u64 tmp_bw_ctl;
 
 	drm_for_each_crtc(tmp_crtc, crtc->dev) {
@@ -665,27 +768,36 @@ static void _sde_core_perf_crtc_update_bus(struct sde_kms *kms,
 
 			/* use current perf, which are the values voted */
 			sde_crtc = to_sde_crtc(tmp_crtc);
-			tmp_max_per_pipe_ib =
-			  sde_crtc->cur_perf.max_per_pipe_ib[bus_id];
 			tmp_bw_ctl =
 			  sde_crtc->cur_perf.bw_ctl[bus_id];
 
-			perf.max_per_pipe_ib[bus_id] =
-				max(perf.max_per_pipe_ib[bus_id],
-				tmp_max_per_pipe_ib);
+			max_per_pipe_ib = max(max_per_pipe_ib,
+				sde_crtc->cur_perf.max_per_pipe_ib[bus_id]);
 
 			bw_sum_of_intfs += tmp_bw_ctl;
 
-			SDE_DEBUG("crtc=%d bus_id=%d bw=%llu perf_pipe:%llu\n",
+			SDE_DEBUG("crtc=%d bus_id=%d bw=%llu\n",
 				tmp_crtc->base.id, bus_id,
-				tmp_bw_ctl, tmp_max_per_pipe_ib);
+				tmp_bw_ctl);
 		}
 	}
 
 	bus_ab_quota = max(bw_sum_of_intfs, kms->perf.perf_tune.min_bus_vote);
 	bus_ab_quota = min(bus_ab_quota,
 			kms->catalog->perf.max_bw_high*1000ULL);
-	bus_ib_quota = perf.max_per_pipe_ib[bus_id];
+
+	if (kms->catalog->perf.num_ddr_channels && kms->catalog->perf.dram_efficiency) {
+		bus_ib_quota = div_u64(div_u64(bus_ab_quota,
+			kms->catalog->perf.num_ddr_channels) * 100,
+			kms->catalog->perf.dram_efficiency);
+	}
+
+	/*
+	 * The derived ib only scales the ab vote. Keep the per-pipe peak that
+	 * the composer sends in CRTC_PROP_CORE_IB as a floor, as the older
+	 * driver did, so downscaled video planes get their fetch bandwidth.
+	 */
+	bus_ib_quota = max(bus_ib_quota, max_per_pipe_ib);
 
 	if (kms->perf.perf_tune.mode == SDE_PERF_MODE_FIXED) {
 		bus_ab_quota = max(kms->perf.fix_core_ab_vote,
@@ -797,6 +909,36 @@ void sde_core_perf_crtc_release_bw(struct drm_crtc *crtc)
 	}
 }
 
+void sde_core_perf_crtc_reserve_res(struct drm_crtc *crtc, u64 reserve_rate)
+{
+	struct sde_crtc *sde_crtc;
+	struct sde_kms *kms;
+	struct msm_drm_private *priv;
+
+	if (!crtc) {
+		SDE_ERROR("invalid crtc\n");
+		return;
+	}
+
+	/* use current perf, which are the values voted */
+	sde_crtc = to_sde_crtc(crtc);
+	kms = _sde_crtc_get_kms(crtc);
+	if (!kms || !kms->dev) {
+		SDE_ERROR("invalid kms\n");
+		return;
+	}
+
+	priv = kms->dev->dev_private;
+
+	kms->perf.core_clk_reserve_rate = max(kms->perf.core_clk_reserve_rate, reserve_rate);
+	kms->perf.core_clk_reserve_rate = min(kms->perf.core_clk_reserve_rate,
+			kms->perf.max_core_clk_rate);
+	sde_power_clk_reserve_rate(&priv->phandle, kms->perf.clk_name,
+			kms->perf.core_clk_reserve_rate);
+
+	SDE_DEBUG("reserve clk:%llu\n", kms->perf.core_clk_reserve_rate);
+}
+
 static u64 _sde_core_perf_get_core_clk_rate(struct sde_kms *kms)
 {
 	u64 clk_rate = kms->perf.perf_tune.min_core_clk;
@@ -850,32 +992,16 @@ static void _sde_core_perf_crtc_update_check(struct drm_crtc *crtc,
 		if ((params_changed &&
 				(new->bw_ctl[i] > old->bw_ctl[i])) ||
 				(!params_changed &&
-				(new->bw_ctl[i] < old->bw_ctl[i]))) {
-
-			SDE_DEBUG(
-				"crtc=%d p=%d new_bw=%llu,old_bw=%llu\n",
-				crtc->base.id, params_changed,
-				new->bw_ctl[i], old->bw_ctl[i]);
-			old->bw_ctl[i] = new->bw_ctl[i];
+				(new->bw_ctl[i] < old->bw_ctl[i])))
 			*update_bus |= BIT(i);
-		}
 
 		if ((params_changed &&
 				(new->max_per_pipe_ib[i] >
 				 old->max_per_pipe_ib[i])) ||
 				(!params_changed &&
 				(new->max_per_pipe_ib[i] <
-				old->max_per_pipe_ib[i]))) {
-
-			SDE_DEBUG(
-				"crtc=%d p=%d new_ib=%llu,old_ib=%llu\n",
-				crtc->base.id, params_changed,
-				new->max_per_pipe_ib[i],
-				old->max_per_pipe_ib[i]);
-			old->max_per_pipe_ib[i] =
-					new->max_per_pipe_ib[i];
+				old->max_per_pipe_ib[i])))
 			*update_bus |= BIT(i);
-		}
 
 		/* display rsc override during solver mode */
 		if (kms->perf.bw_vote_mode == DISP_RSC_MODE &&
@@ -886,9 +1012,6 @@ static void _sde_core_perf_crtc_update_check(struct drm_crtc *crtc,
 					old->bw_ctl[i]) ||
 					(new->max_per_pipe_ib[i] !=
 					old->max_per_pipe_ib[i]))) {
-				old->bw_ctl[i] = new->bw_ctl[i];
-				old->max_per_pipe_ib[i] =
-						new->max_per_pipe_ib[i];
 				*update_bus |= BIT(i);
 			/*
 			 * reduce bw vote is not required in solver
@@ -897,6 +1020,15 @@ static void _sde_core_perf_crtc_update_check(struct drm_crtc *crtc,
 			} else if (!params_changed) {
 				*update_bus &= ~BIT(i);
 			}
+		}
+
+		if ((*update_bus) & BIT(i)) {
+			SDE_DEBUG(
+				"crtc=%d p=%d new_bw=%llu,old_bw=%llu new_ib=%llu old_ib=%llu\n",
+				crtc->base.id, params_changed, new->bw_ctl[i], old->bw_ctl[i],
+				new->max_per_pipe_ib[i], old->max_per_pipe_ib[i]);
+			old->bw_ctl[i] = new->bw_ctl[i];
+			old->max_per_pipe_ib[i] = new->max_per_pipe_ib[i];
 		}
 	}
 
@@ -958,6 +1090,15 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 	old = &sde_crtc->cur_perf;
 	new = &sde_crtc->new_perf;
 
+	/* avoid the voting in fence error case when there is decrease in BW vote */
+	if (!params_changed && !stop_req && sde_crtc->handle_fence_error_bw_update) {
+		new = &sde_crtc->cur_perf;
+		SDE_EVT32(kms->dev, params_changed, stop_req,
+			sde_crtc->handle_fence_error_bw_update);
+
+		sde_crtc->handle_fence_error_bw_update = false;
+	}
+
 	if (_sde_core_perf_crtc_is_power_on(crtc) && !stop_req) {
 		_sde_core_perf_crtc_update_check(crtc, params_changed,
 				&update_bus, &update_clk);
@@ -1000,7 +1141,7 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 		SDE_EVT32(kms->dev, stop_req, clk_rate, params_changed,
 			old->core_clk_rate, new->core_clk_rate);
 		ret = sde_power_clk_set_rate(&priv->phandle,
-				kms->perf.clk_name, clk_rate);
+				kms->perf.clk_name, clk_rate, 0);
 		if (ret) {
 			SDE_ERROR("failed to set %s clock rate %llu\n",
 					kms->perf.clk_name, clk_rate);
@@ -1015,7 +1156,7 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 
 }
 
-#ifdef CONFIG_DEBUG_FS
+#if IS_ENABLED(CONFIG_DEBUG_FS)
 
 static ssize_t _sde_core_perf_threshold_high_write(struct file *file,
 		    const char __user *user_buf, size_t count, loff_t *ppos)
@@ -1108,7 +1249,7 @@ static ssize_t _sde_core_perf_mode_write(struct file *file,
 				(u64) cfg->max_bw_high * 1000;
 
 		ret = sde_power_clk_set_rate(perf->phandle,
-				perf->clk_name, perf->max_core_clk_rate);
+			perf->clk_name, perf->max_core_clk_rate, 0);
 		if (ret) {
 			SDE_ERROR("failed to set %s clock rate %llu\n",
 					perf->clk_name,
@@ -1162,6 +1303,83 @@ static ssize_t _sde_core_perf_mode_read(struct file *file,
 	return len;
 }
 
+static ssize_t _sde_core_perf_mmrm_write(struct file *file,
+		    const char __user *user_buf, size_t count, loff_t *ppos)
+{
+	struct sde_core_perf *perf = file->private_data;
+	struct dss_module_power *mp = &perf->phandle->mp;
+	char buf[20];
+	int i, ret = 0;
+	unsigned long requested_clk;
+	struct dss_clk *clk = NULL;
+
+	if (!perf || !mp)
+		return -ENODEV;
+
+	if (count >= sizeof(buf))
+		return -EFAULT;
+
+	if (copy_from_user(buf, user_buf, count))
+		return -EFAULT;
+
+	buf[count] = 0;	/* end of string */
+
+	if (kstrtoul(buf, 0, &requested_clk))
+		return -EFAULT;
+
+	for (i = 0; i < mp->num_clk; i++) {
+		if (!strcmp(mp->clk_config[i].clk_name, perf->clk_name)) {
+			clk = &mp->clk_config[i];
+			break;
+		}
+	}
+	if (!clk) {
+		SDE_ERROR("Cannot find the clk %s\n", perf->clk_name);
+		goto exit;
+	}
+
+	requested_clk = clk_round_rate(clk->clk, requested_clk);
+	DRM_INFO("requesting limit rate:%lu for clk:%s\n",
+		requested_clk, clk->clk_name);
+
+	ret = sde_power_mmrm_set_clk_limit(clk,
+		perf->phandle, requested_clk);
+	if (ret)
+		SDE_ERROR("Failed to set %s clock rate %llu\n",
+			clk->clk_name, requested_clk);
+
+exit:
+	return count;
+}
+
+static ssize_t _sde_core_perf_mmrm_read(struct file *file,
+			char __user *buff, size_t count, loff_t *ppos)
+{
+	struct sde_core_perf *perf = file->private_data;
+	int len = 0;
+	char buf[128] = {'\0'};
+
+	if (!perf)
+		return -ENODEV;
+
+	if (*ppos)
+		return 0;	/* the end */
+
+	len = snprintf(buf, sizeof(buf),
+			"mmrm clk_limit:%lu clk:%s\n",
+			sde_power_mmrm_get_requested_clk(perf->phandle,
+			perf->clk_name), perf->clk_name);
+	if (len < 0 || len >= sizeof(buf))
+		return 0;
+
+	if ((count < sizeof(buf)) || copy_to_user(buff, buf, len))
+		return -EFAULT;
+
+	*ppos += len;   /* increase offset */
+
+	return len;
+}
+
 static const struct file_operations sde_core_perf_threshold_high_fops = {
 	.open = simple_open,
 	.read = _sde_core_perf_threshold_high_read,
@@ -1172,6 +1390,12 @@ static const struct file_operations sde_core_perf_mode_fops = {
 	.open = simple_open,
 	.read = _sde_core_perf_mode_read,
 	.write = _sde_core_perf_mode_write,
+};
+
+static const struct file_operations sde_core_perf_mmrm_fops = {
+	.open = simple_open,
+	.read = _sde_core_perf_mmrm_read,
+	.write = _sde_core_perf_mmrm_write,
 };
 
 static void sde_core_perf_debugfs_destroy(struct sde_core_perf *perf)
@@ -1217,6 +1441,8 @@ int sde_core_perf_debugfs_init(struct sde_core_perf *perf,
 			(u32 *)&catalog->perf.min_dram_ib);
 	debugfs_create_file("perf_mode", 0600, perf->debugfs_root,
 			(u32 *)perf, &sde_core_perf_mode_fops);
+	debugfs_create_file("mmrm_clk_cb", 0600, perf->debugfs_root,
+			(u32 *)perf, &sde_core_perf_mmrm_fops);
 	debugfs_create_u32("bw_vote_mode", 0600, perf->debugfs_root,
 			&perf->bw_vote_mode);
 	debugfs_create_bool("bw_vote_mode_updated", 0600, perf->debugfs_root,
@@ -1227,13 +1453,23 @@ int sde_core_perf_debugfs_init(struct sde_core_perf *perf,
 			&perf->fix_core_ib_vote);
 	debugfs_create_u64("fix_core_ab_vote", 0600, perf->debugfs_root,
 			&perf->fix_core_ab_vote);
-	debugfs_create_bool("idle_sys_cache_enable", 0600, perf->debugfs_root,
-			&perf->idle_sys_cache_enabled);
+	debugfs_create_u32("sys_cache_enable", 0600, perf->debugfs_root,
+			&perf->sys_cache_enabled);
 
 	debugfs_create_u32("uidle_perf_cnt", 0600, perf->debugfs_root,
 			&sde_kms->catalog->uidle_cfg.debugfs_perf);
+	debugfs_create_u32("uidle_fal10_target_idle_time_us", 0600, perf->debugfs_root,
+			&sde_kms->catalog->uidle_cfg.fal10_target_idle_time);
+	debugfs_create_u32("uidle_fal1_target_idle_time_us", 0600, perf->debugfs_root,
+			&sde_kms->catalog->uidle_cfg.fal1_target_idle_time);
+	debugfs_create_u32("uidle_fal10_threshold_us", 0600, perf->debugfs_root,
+			&sde_kms->catalog->uidle_cfg.fal10_threshold);
+	debugfs_create_u32("uidle_fal1_max_threshold", 0600, perf->debugfs_root,
+			&sde_kms->catalog->uidle_cfg.fal1_max_threshold);
 	debugfs_create_bool("uidle_enable", 0600, perf->debugfs_root,
 			&sde_kms->catalog->uidle_cfg.debugfs_ctrl);
+	debugfs_create_bool("uidle_status", 0400, perf->debugfs_root,
+			&sde_kms->perf.uidle_enabled);
 
 	return 0;
 }
@@ -1247,7 +1483,7 @@ int sde_core_perf_debugfs_init(struct sde_core_perf *perf,
 {
 	return 0;
 }
-#endif
+#endif /* CONFIG_DEBUG_FS */
 
 void sde_core_perf_destroy(struct sde_core_perf *perf)
 {
@@ -1298,7 +1534,7 @@ int sde_core_perf_init(struct sde_core_perf *perf,
 		SDE_DEBUG("optional max core clk rate, use default\n");
 		perf->max_core_clk_rate = SDE_PERF_DEFAULT_MAX_CORE_CLK_RATE;
 	}
-	perf->idle_sys_cache_enabled = true;
+	perf->sys_cache_enabled = 0xffffffff;
 
 	return 0;
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.*/
+/* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries. */
 
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
@@ -63,9 +63,9 @@ struct msm_msi {
 	phys_addr_t msi_addr;
 	u32 msi_addr_size;
 	enum msi_type type;
-	bool msi_mask_disable;
 	spinlock_t cfg_lock; /* lock for configuring Synopsys MSI registers */
 	bool cfg_access; /* control access to MSI registers */
+	bool msi_mask_disable; /* never mask/unmask in the endpoint */
 	void __iomem *pcie_cfg;
 
 	void (*mask_irq)(struct irq_data *data);
@@ -233,7 +233,7 @@ static int msm_msi_domain_prepare(struct irq_domain *domain, struct device *dev,
 	struct msm_msi *msi = domain->parent->host_data;
 	struct msm_msi_client *client;
 
-	client = devm_kzalloc(msi->dev, sizeof(*client), GFP_KERNEL);
+	client = kzalloc(sizeof(*client), GFP_KERNEL);
 	if (!client)
 		return -ENOMEM;
 
@@ -252,6 +252,7 @@ static int msm_msi_domain_prepare(struct irq_domain *domain, struct device *dev,
 		if (dma_mapping_error(client->dev, client->msi_addr)) {
 			dev_err(msi->dev, "MSI: failed to map msi address\n");
 			client->msi_addr = 0;
+			kfree(client);
 			return -ENOMEM;
 		}
 	}
@@ -266,42 +267,8 @@ static int msm_msi_domain_prepare(struct irq_domain *domain, struct device *dev,
 	return 0;
 }
 
-static void msm_msi_domain_finish(msi_alloc_info_t *arg, int retval)
-{
-	struct device *dev = arg->desc->dev;
-	struct irq_domain *domain = dev_get_msi_domain(dev);
-	struct msm_msi *msi = domain->parent->host_data;
-
-	/* if prepare or alloc fails, then clean up */
-	if (retval) {
-		struct msm_msi_client *tmp, *client = NULL;
-
-		mutex_lock(&msi->mutex);
-		list_for_each_entry(tmp, &msi->clients, node) {
-			if (tmp->dev == dev) {
-				client = tmp;
-				list_del(&client->node);
-				break;
-			}
-		}
-		mutex_unlock(&msi->mutex);
-
-		if (!client)
-			return;
-
-		if ((msi->type == MSM_MSI_TYPE_QCOM) && client->msi_addr)
-			dma_unmap_resource(client->dev, client->msi_addr,
-					PAGE_SIZE, DMA_FROM_DEVICE, 0);
-
-		devm_kfree(msi->dev, client);
-
-		return;
-	}
-}
-
 static struct msi_domain_ops msm_msi_domain_ops = {
 	.msi_prepare = msm_msi_domain_prepare,
-	.msi_finish = msm_msi_domain_finish,
 };
 
 static struct msi_domain_info msm_msi_domain_info = {
@@ -429,7 +396,7 @@ static void msm_msi_irq_domain_free(struct irq_domain *domain,
 			dma_unmap_resource(client->dev, client->msi_addr,
 					PAGE_SIZE, DMA_FROM_DEVICE, 0);
 		list_del(&client->node);
-		devm_kfree(msi->dev, client);
+		kfree(client);
 	}
 
 	mutex_unlock(&msi->mutex);
@@ -622,6 +589,100 @@ void msm_msi_config(struct irq_domain *domain)
 }
 EXPORT_SYMBOL(msm_msi_config);
 
+void msm_msi_unconfig(struct irq_domain *domain)
+{
+	struct msm_msi *msi;
+	int i;
+
+	if (!domain || !domain->parent || !domain->parent->host_data)
+		return;
+
+	msi = domain->parent->host_data;
+
+	/* Disable MSI configuration access */
+	msm_msi_config_access(domain, false);
+
+	if (msi->type == MSM_MSI_TYPE_QCOM)
+		return;
+
+	/* Disable and mask all interrupts for each group (Synopsys only) */
+	for (i = 0; i < msi->nr_grps; i++) {
+		struct msm_msi_grp *msi_grp = &msi->grps[i];
+
+		/* Disable all interrupts */
+		writel_relaxed(0, msi_grp->int_en_reg);
+		/* Mask all interrupts */
+		writel_relaxed(~0, msi_grp->int_mask_reg);
+	}
+}
+
+void msm_msi_deinit(struct device *dev)
+{
+	struct device_node *of_node;
+	struct irq_domain *domain;
+	struct msm_msi *msi;
+	unsigned int irq;
+	u32 index, grp;
+	int i;
+
+	if (!dev || !dev->of_node)
+		return;
+
+	domain = dev_get_msi_domain(dev);
+	if (!domain || !domain->parent || !domain->parent->host_data)
+		return;
+
+	msi = domain->parent->host_data;
+	of_node = msi->of_node;
+
+	msm_msi_unconfig(msi->msi_domain);
+
+	if (msi->type == MSM_MSI_TYPE_SNPS) {
+		/* SNPS: nr_hwirqs == nr_grps */
+		for (i = 0; i < msi->nr_hwirqs; i++) {
+			irq = msi->grps[i].irqs[0].hwirq;
+			if (irq) {
+				irq_set_chained_handler_and_data(irq, NULL, NULL);
+				disable_irq_wake(irq);
+				irq_dispose_mapping(irq);
+			}
+		}
+	} else {
+		/* QGIC */
+		for (i = 0; i < msi->nr_hwirqs; i++) {
+			grp = i / MSI_IRQ_PER_GRP;
+			index = i % MSI_IRQ_PER_GRP;
+			irq = msi->grps[grp].irqs[index].hwirq;
+			if (irq) {
+				irq_set_chained_handler_and_data(irq, NULL, NULL);
+				disable_irq_wake(irq);
+				irq_dispose_mapping(irq);
+			}
+		}
+	}
+
+	if (msi->msi_domain) {
+		irq_domain_remove(msi->msi_domain);
+		msi->msi_domain = NULL;
+	}
+
+	if (msi->inner_domain) {
+		irq_domain_remove(msi->inner_domain);
+		msi->inner_domain = NULL;
+	}
+
+	if (msi->type == MSM_MSI_TYPE_SNPS && msi->pcie_cfg) {
+		iounmap(msi->pcie_cfg);
+		msi->pcie_cfg = NULL;
+	}
+
+	if (of_node) {
+		of_node_put(of_node);
+		msi->of_node = NULL;
+	}
+}
+EXPORT_SYMBOL_GPL(msm_msi_deinit);
+
 int msm_msi_init(struct device *dev)
 {
 	int ret;
@@ -655,7 +716,7 @@ int msm_msi_init(struct device *dev)
 		goto err;
 	}
 
-	msi = devm_kzalloc(dev, sizeof(*msi), GFP_KERNEL);
+	msi = kzalloc(sizeof(*msi), GFP_KERNEL);
 	if (!msi) {
 		ret = -ENOMEM;
 		goto err;
@@ -666,12 +727,16 @@ int msm_msi_init(struct device *dev)
 	mutex_init(&msi->mutex);
 	spin_lock_init(&msi->cfg_lock);
 	INIT_LIST_HEAD(&msi->clients);
-	msi->msi_mask_disable = of_property_read_bool(dev->of_node,
-						"qcom,msi_mask_disable");
 
+	/*
+	 * Mask MSIs only at the interrupt controller: an endpoint mask/unmask
+	 * is a config write to the device, and one issued while the link is
+	 * in or leaving L1.2 (DRV hand-back) wedges the root port.
+	 */
+	msi->msi_mask_disable = of_property_read_bool(dev->of_node,
+						      "qcom,msi_mask_disable");
 	if (msi->msi_mask_disable)
-		pr_warn("MSI interrupts mask disabled:%d\n",
-				msi->msi_mask_disable);
+		dev_info(dev, "MSI: endpoint mask/unmask disabled\n");
 
 	prop_val = of_get_address(msi->of_node, 0, NULL, NULL);
 	if (!prop_val) {
@@ -717,11 +782,10 @@ int msm_msi_init(struct device *dev)
 			goto err;
 		}
 
-		msi->pcie_cfg = devm_ioremap(msi->dev, res->start,
-						resource_size(res));
+		msi->pcie_cfg = ioremap(res->start, resource_size(res));
 		if (!msi->pcie_cfg) {
 			ret = -ENOMEM;
-			goto err;
+			goto free_msi;
 		}
 
 		msi->nr_virqs = msi->nr_hwirqs * MSI_IRQ_PER_GRP;
@@ -737,24 +801,23 @@ int msm_msi_init(struct device *dev)
 		msi_irq_setup = msm_msi_qgic_irq_setup;
 	}
 
-	msi->grps = devm_kcalloc(msi->dev, msi->nr_grps,
-				sizeof(*msi->grps), GFP_KERNEL);
+	msi->grps = kcalloc(msi->nr_grps, sizeof(*msi->grps), GFP_KERNEL);
 	if (!msi->grps) {
 		ret = -ENOMEM;
-		goto err;
+		goto unmap_cfg;
 	}
 
-	msi->bitmap = devm_kcalloc(msi->dev, BITS_TO_LONGS(msi->nr_virqs),
-				   sizeof(*msi->bitmap), GFP_KERNEL);
+	msi->bitmap = kcalloc(BITS_TO_LONGS(msi->nr_virqs),
+			      sizeof(*msi->bitmap), GFP_KERNEL);
 	if (!msi->bitmap) {
 		ret = -ENOMEM;
-		goto err;
+		goto free_grps;
 	}
 
 	ret = msm_msi_alloc_domains(msi);
 	if (ret) {
 		dev_err(msi->dev, "MSI: failed to allocate MSI domains\n");
-		goto err;
+		goto free_bitmap;
 	}
 
 	ret = msi_irq_setup(msi);
@@ -768,6 +831,14 @@ int msm_msi_init(struct device *dev)
 remove_domains:
 	irq_domain_remove(msi->msi_domain);
 	irq_domain_remove(msi->inner_domain);
+free_bitmap:
+	kfree(msi->bitmap);
+free_grps:
+	kfree(msi->grps);
+unmap_cfg:
+	iounmap(msi->pcie_cfg);
+free_msi:
+	kfree(msi);
 err:
 	of_node_put(of_node);
 

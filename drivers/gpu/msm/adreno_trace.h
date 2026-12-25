@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #if !defined(_ADRENO_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
@@ -16,6 +17,9 @@
 #include <linux/tracepoint.h>
 #include "adreno_a3xx.h"
 #include "adreno_a5xx.h"
+#include "adreno_gen7.h"
+#include "adreno_gen8.h"
+#include "adreno_hfi.h"
 
 #define ADRENO_FT_TYPES \
 	{ BIT(KGSL_FT_OFF), "off" }, \
@@ -51,6 +55,130 @@ TRACE_EVENT(adreno_cmdbatch_queued,
 			__entry->flags ? __print_flags(__entry->flags, "|",
 						KGSL_DRAWOBJ_FLAGS) : "none"
 	)
+);
+
+TRACE_EVENT(adreno_hw_fence_query,
+	TP_PROTO(u64 context, u64 seqno, u32 flags, const char *name, const char *val),
+	TP_ARGS(context, seqno, flags, name, val),
+	TP_STRUCT__entry(
+		__field(u64, context)
+		__field(u64, seqno)
+		__field(u32, flags)
+		__string(fence_name, name)
+		__string(val, val)
+	),
+	TP_fast_assign(
+		__entry->context = context;
+		__entry->seqno = seqno;
+		__entry->flags = flags;
+		__assign_str(fence_name);
+		__assign_str(val);
+	),
+	TP_printk(
+		"id=%lld seqno=%lld sw_status=%s name=%s val=%s",
+			__entry->context, __entry->seqno,
+			__entry->flags ? __print_flags(__entry->flags, "|",
+				{ ADRENO_HW_FENCE_SW_STATUS_PENDING, "PENDING" },
+				{ ADRENO_HW_FENCE_SW_STATUS_SIGNALED, "SIGNALED" }) : "none",
+			__get_str(fence_name),
+			__get_str(val))
+);
+
+TRACE_EVENT(adreno_input_hw_fence,
+	TP_PROTO(u32 id, u64 context, u64 seqno, u64 flags, const char *name),
+	TP_ARGS(id, context, seqno, flags, name),
+	TP_STRUCT__entry(
+		__field(u32, id)
+		__field(u64, context)
+		__field(u64, seqno)
+		__field(u64, flags)
+		__string(fence_name, name)
+	),
+	TP_fast_assign(
+		__entry->id = id;
+		__entry->context = context;
+		__entry->seqno = seqno;
+		__entry->flags = flags;
+		__assign_str(fence_name);
+	),
+	TP_printk(
+		"ctx=%u id=%lld seqno=%lld flags=%s name=%s",
+			__entry->id,  __entry->context, __entry->seqno,
+			__entry->flags ? __print_flags(__entry->flags, "|",
+				GMU_SYNCOBJ_FLAGS) : "none",
+			__get_str(fence_name))
+);
+
+TRACE_EVENT(adreno_syncobj_query_reply,
+	TP_PROTO(u32 id, u32 timestamp, uint64_t ticks),
+	TP_ARGS(id, timestamp, ticks),
+	TP_STRUCT__entry(
+		__field(u32, id)
+		__field(u32, timestamp)
+		__field(uint64_t, ticks)
+	),
+	TP_fast_assign(
+		__entry->id = id;
+		__entry->timestamp = timestamp;
+		__entry->ticks = ticks;
+	),
+	TP_printk(
+		"ctx=%u ts=%u ticks=%lld",
+			__entry->id, __entry->timestamp, __entry->ticks)
+);
+
+TRACE_EVENT(adreno_syncobj_query,
+	TP_PROTO(u32 id, u32 timestamp, uint64_t ticks),
+	TP_ARGS(id, timestamp, ticks),
+	TP_STRUCT__entry(
+		__field(u32, id)
+		__field(u32, timestamp)
+		__field(uint64_t, ticks)
+	),
+	TP_fast_assign(
+		__entry->id = id;
+		__entry->timestamp = timestamp;
+		__entry->ticks = ticks;
+	),
+	TP_printk(
+		"ctx=%u ts=%u ticks=%lld",
+			__entry->id, __entry->timestamp, __entry->ticks)
+);
+
+TRACE_EVENT(adreno_syncobj_submitted,
+	TP_PROTO(u32 id, u32 timestamp, u32 num_syncobj,
+		uint64_t ticks),
+	TP_ARGS(id, timestamp, num_syncobj, ticks),
+	TP_STRUCT__entry(
+		__field(u32, id)
+		__field(u32, timestamp)
+		__field(u32, num_syncobj)
+		__field(uint64_t, ticks)
+	),
+	TP_fast_assign(
+		__entry->id = id;
+		__entry->timestamp = timestamp;
+		__entry->num_syncobj = num_syncobj;
+		__entry->ticks = ticks;
+	),
+	TP_printk(
+		"ctx=%u ts=%u num_sync=%u ticks=%lld",
+			__entry->id, __entry->timestamp, __entry->num_syncobj, __entry->ticks)
+);
+
+TRACE_EVENT(adreno_syncobj_retired,
+	TP_PROTO(u32 id, u32 timestamp),
+	TP_ARGS(id, timestamp),
+	TP_STRUCT__entry(
+		__field(u32, id)
+		__field(u32, timestamp)
+	),
+	TP_fast_assign(
+		__entry->id = id;
+		__entry->timestamp = timestamp;
+	),
+	TP_printk(
+		"ctx=%u ts=%u", __entry->id, __entry->timestamp)
 );
 
 TRACE_EVENT(adreno_cmdbatch_submitted,
@@ -122,6 +250,7 @@ TRACE_EVENT(adreno_cmdbatch_retired,
 		__field(unsigned int, dispatch_queue)
 		__field(uint64_t, submitted_to_rb)
 		__field(uint64_t, retired_on_gmu)
+		__field(uint64_t, active)
 		),
 	TP_fast_assign(
 		__entry->id = context->id;
@@ -139,10 +268,11 @@ TRACE_EVENT(adreno_cmdbatch_retired,
 		__entry->dispatch_queue = info->gmu_dispatch_queue;
 		__entry->submitted_to_rb = info->submitted_to_rb;
 		__entry->retired_on_gmu = info->retired_on_gmu;
+		__entry->active = info->active;
 		),
 
 	TP_printk(
-		"ctx=%u ctx_prio=%d ts=%u inflight=%d recovery=%s flags=%s start=%llu retire=%llu rb_id=%d, r/w=%x/%x, q_inflight=%d, dq_id=%u, submitted_to_rb=%llu retired_on_gmu=%llu",
+		"ctx=%u ctx_prio=%d ts=%u inflight=%d recovery=%s flags=%s start=%llu retire=%llu rb_id=%d, r/w=%x/%x, q_inflight=%d, dq_id=%u, submitted_to_rb=%llu retired_on_gmu=%llu active=%llu",
 			__entry->id, __entry->prio, __entry->timestamp,
 			__entry->inflight,
 			__entry->recovery ?
@@ -155,7 +285,8 @@ TRACE_EVENT(adreno_cmdbatch_retired,
 			__entry->rb_id, __entry->rptr, __entry->wptr,
 			__entry->q_inflight,
 			__entry->dispatch_queue,
-			__entry->submitted_to_rb, __entry->retired_on_gmu
+			__entry->submitted_to_rb, __entry->retired_on_gmu,
+			__entry->active
 	 )
 );
 
@@ -189,7 +320,7 @@ TRACE_EVENT(gmu_event,
 		__entry->data2 = event_info[3];
 	),
 	TP_printk(
-		"event=%08u ticks=%08u data1=%08x data2=%08x",
+		"event=%08u ticks=%08u data1=0x%08x data2=0x%08x",
 		__entry->event, __entry->ticks, __entry->data1, __entry->data2
 	)
 );
@@ -214,6 +345,49 @@ TRACE_EVENT(adreno_cmdbatch_sync,
 		"ctx=%u ctx_prio=%d ts=%u ticks=%lld",
 			__entry->id, __entry->prio, __entry->timestamp,
 			__entry->ticks
+	)
+);
+
+TRACE_EVENT(adreno_cmdbatch_ready,
+	TP_PROTO(unsigned int ctx_id, unsigned int ctx_prio,
+		unsigned int timestamp, unsigned int requeue_cnt),
+	TP_ARGS(ctx_id, ctx_prio, timestamp, requeue_cnt),
+	TP_STRUCT__entry(
+		__field(unsigned int, id)
+		__field(int, prio)
+		__field(unsigned int, timestamp)
+		__field(unsigned int, requeue_cnt)
+	),
+	TP_fast_assign(
+		__entry->id = ctx_id;
+		__entry->prio = ctx_prio;
+		__entry->timestamp = timestamp;
+		__entry->requeue_cnt = requeue_cnt;
+	),
+	TP_printk(
+		"ctx=%u ctx_prio=%d ts=%u requeue_cnt=%u",
+			__entry->id, __entry->prio, __entry->timestamp,
+			__entry->requeue_cnt
+	)
+);
+
+TRACE_EVENT(adreno_cmdbatch_done,
+	TP_PROTO(unsigned int ctx_id, unsigned int ctx_prio,
+		unsigned int timestamp),
+	TP_ARGS(ctx_id, ctx_prio, timestamp),
+	TP_STRUCT__entry(
+		__field(unsigned int, id)
+		__field(unsigned int, prio)
+		__field(unsigned int, timestamp)
+	),
+	TP_fast_assign(
+		__entry->id = ctx_id;
+		__entry->prio = ctx_prio;
+		__entry->timestamp = timestamp;
+	),
+	TP_printk(
+		"ctx=%u ctx_prio=%u ts=%u",
+			__entry->id, __entry->prio, __entry->timestamp
 	)
 );
 
@@ -361,8 +535,8 @@ TRACE_EVENT(adreno_drawctxt_switch,
 TRACE_EVENT(adreno_gpu_fault,
 	TP_PROTO(unsigned int ctx, unsigned int ts,
 		unsigned int status, unsigned int rptr, unsigned int wptr,
-		unsigned int ib1base, unsigned int ib1size,
-		unsigned int ib2base, unsigned int ib2size, int rb_id),
+		u64 ib1base, unsigned int ib1size,
+		u64 ib2base, unsigned int ib2size, int rb_id),
 	TP_ARGS(ctx, ts, status, rptr, wptr, ib1base, ib1size, ib2base,
 		ib2size, rb_id),
 	TP_STRUCT__entry(
@@ -371,9 +545,9 @@ TRACE_EVENT(adreno_gpu_fault,
 		__field(unsigned int, status)
 		__field(unsigned int, rptr)
 		__field(unsigned int, wptr)
-		__field(unsigned int, ib1base)
+		__field(u64, ib1base)
 		__field(unsigned int, ib1size)
-		__field(unsigned int, ib2base)
+		__field(u64, ib2base)
 		__field(unsigned int, ib2size)
 		__field(int, rb_id)
 	),
@@ -390,7 +564,7 @@ TRACE_EVENT(adreno_gpu_fault,
 		__entry->rb_id = rb_id;
 	),
 	TP_printk(
-		"ctx=%d ts=%d rb_id=%d status=%X RB=%X/%X IB1=%X/%X IB2=%X/%X",
+		"ctx=%d ts=%d rb_id=%d status=%X RB=%X/%X IB1=%llX/%X IB2=%llX/%X",
 		__entry->ctx, __entry->ts, __entry->rb_id, __entry->status,
 		__entry->wptr, __entry->rptr, __entry->ib1base,
 		__entry->ib1size, __entry->ib2base, __entry->ib2size)
@@ -430,7 +604,7 @@ TRACE_EVENT(kgsl_a3xx_irq_status,
 	),
 
 	TP_fast_assign(
-		__assign_str(device_name, adreno_dev->dev.name);
+		__assign_str(device_name);
 		__entry->status = status;
 	),
 
@@ -488,7 +662,7 @@ TRACE_EVENT(kgsl_a5xx_irq_status,
 	),
 
 	TP_fast_assign(
-		__assign_str(device_name, adreno_dev->dev.name);
+		__assign_str(device_name);
 		__entry->status = status;
 	),
 
@@ -539,6 +713,135 @@ TRACE_EVENT(kgsl_a5xx_irq_status,
 			{ BIT(A5XX_INT_GPMU_FIRMWARE), "GPMU_FIRMWARE" },
 			{ BIT(A5XX_INT_ISDB_CPU_IRQ), "ISDB_CPU_IRQ" },
 			{ BIT(A5XX_INT_ISDB_UNDER_DEBUG), "ISDB_UNDER_DEBUG" })
+			: "None"
+	)
+);
+
+/*
+ * Tracepoint for gen7 irq. Includes status info
+ */
+TRACE_EVENT(kgsl_gen7_irq_status,
+
+	TP_PROTO(struct adreno_device *adreno_dev, unsigned int status),
+
+	TP_ARGS(adreno_dev, status),
+
+	TP_STRUCT__entry(
+		__string(device_name, adreno_dev->dev.name)
+		__field(unsigned int, status)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name);
+		__entry->status = status;
+	),
+
+	TP_printk(
+		"d_name=%s status=%s",
+		__get_str(device_name),
+		__entry->status ? __print_flags(__entry->status, "|",
+			{ BIT(GEN7_INT_GPUIDLE), "GPUIDLE" },
+			{ BIT(GEN7_INT_AHBERROR), "AHBERROR" },
+			{ BIT(GEN7_INT_CPIPCINT0), "CPIPCINT0" },
+			{ BIT(GEN7_INT_CPIPCINT1), "CPIPCINT1" },
+			{ BIT(GEN7_INT_ATBASYNCFIFOOVERFLOW),
+				"ATBASYNCFIFOOVERFLOW" },
+			{ BIT(GEN7_INT_GPCERROR), "GPCERROR" },
+			{ BIT(GEN7_INT_SWINTERRUPT), "SWINTERRUPT" },
+			{ BIT(GEN7_INT_HWERROR), "HWERROR" },
+			{ BIT(GEN7_INT_CCU_CLEAN_DEPTH_TS),
+				"CCU_CLEAN_DEPTH_TS" },
+			{ BIT(GEN7_INT_CCU_CLEAN_COLOR_TS),
+				"CCU_CLEAN_COLOR_TS" },
+			{ BIT(GEN7_INT_CCU_RESOLVE_CLEAN_TS),
+				"CCU_RESOLVE_CLEAN_TS" },
+			{ BIT(GEN7_INT_PM4CPINTERRUPT), "PM4CPINTERRUPT" },
+			{ BIT(GEN7_INT_PM4CPINTERRUPTLPAC),
+				"PM4CPINTERRUPTLPAC" },
+			{ BIT(GEN7_INT_RB_DONE_TS), "RB_DONE_TS" },
+			{ BIT(GEN7_INT_CACHE_CLEAN_TS), "CACHE_CLEAN_TS" },
+			{ BIT(GEN7_INT_CACHE_CLEAN_TS_LPAC),
+				"CACHE_CLEAN_TS_LPAC" },
+			{ BIT(GEN7_INT_ATBBUSOVERFLOW), "ATBBUSOVERFLOW" },
+			{ BIT(GEN7_INT_HANGDETECTINTERRUPT),
+				"HANGDETECTINTERRUPT" },
+			{ BIT(GEN7_INT_OUTOFBOUNDACCESS),
+				"OUTOFBOUNDACCESS" },
+			{ BIT(GEN7_INT_UCHETRAPINTERRUPT),
+				"UCHETRAPINTERRUPT" },
+			{ BIT(GEN7_INT_DEBUGBUSINTERRUPT0),
+				"DEBUGBUSINTERRUPT0" },
+			{ BIT(GEN7_INT_DEBUGBUSINTERRUPT1),
+				"DEBUGBUSINTERRUPT1" },
+			{ BIT(GEN7_INT_TSBWRITEERROR), "TSBWRITEERROR" },
+			{ BIT(GEN7_INT_SWFUSEVIOLATION), "SWFUSEVIOLATION" },
+			{ BIT(GEN7_INT_ISDBCPUIRQ), "ISDBCPUIRQ" },
+			{ BIT(GEN7_INT_ISDBUNDERDEBUG), "ISDBUNDERDEBUG" },
+			{ BIT(GEN7_INT_ISDBUNDERDEBUG), "ISDBUNDERDEBUG" })
+			: "None"
+	)
+);
+
+/*
+ * Tracepoint for gen8 irq. Includes status info
+ */
+TRACE_EVENT(kgsl_gen8_irq_status,
+
+	TP_PROTO(struct adreno_device *adreno_dev, u32 status),
+
+	TP_ARGS(adreno_dev, status),
+
+	TP_STRUCT__entry(
+		__string(device_name, adreno_dev->dev.name)
+		__field(u32, status)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name);
+		__entry->status = status;
+	),
+
+	TP_printk(
+		"d_name=%s status=%s",
+		__get_str(device_name),
+		__entry->status ? __print_flags(__entry->status, "|",
+			{ BIT(GEN8_INT_GPUIDLE), "GPUIDLE" },
+			{ BIT(GEN8_INT_AHBERROR), "AHBERROR" },
+			{ BIT(GEN8_INT_CPIPCINT0), "CPIPCINT0" },
+			{ BIT(GEN8_INT_CPIPCINT1), "CPIPCINT1" },
+			{ BIT(GEN8_INT_ATBASYNCFIFOOVERFLOW),
+				"ATBASYNCFIFOOVERFLOW" },
+			{ BIT(GEN8_INT_GPCERROR), "GPCERROR" },
+			{ BIT(GEN8_INT_SWINTERRUPT), "SWINTERRUPT" },
+			{ BIT(GEN8_INT_HWERROR), "HWERROR" },
+			{ BIT(GEN8_INT_CCU_CLEAN_DEPTH_TS),
+				"CCU_CLEAN_DEPTH_TS" },
+			{ BIT(GEN8_INT_CCU_CLEAN_COLOR_TS),
+				"CCU_CLEAN_COLOR_TS" },
+			{ BIT(GEN8_INT_CCU_RESOLVE_CLEAN_TS),
+				"CCU_RESOLVE_CLEAN_TS" },
+			{ BIT(GEN8_INT_PM4CPINTERRUPT), "PM4CPINTERRUPT" },
+			{ BIT(GEN8_INT_PM4CPINTERRUPTLPAC),
+				"PM4CPINTERRUPTLPAC" },
+			{ BIT(GEN8_INT_RB_DONE_TS), "RB_DONE_TS" },
+			{ BIT(GEN8_INT_CACHE_CLEAN_TS), "CACHE_CLEAN_TS" },
+			{ BIT(GEN8_INT_CACHE_CLEAN_TS_LPAC),
+				"CACHE_CLEAN_TS_LPAC" },
+			{ BIT(GEN8_INT_ATBBUSOVERFLOW), "ATBBUSOVERFLOW" },
+			{ BIT(GEN8_INT_HANGDETECTINTERRUPT),
+				"HANGDETECTINTERRUPT" },
+			{ BIT(GEN8_INT_OUTOFBOUNDACCESS),
+				"OUTOFBOUNDACCESS" },
+			{ BIT(GEN8_INT_UCHETRAPINTERRUPT),
+				"UCHETRAPINTERRUPT" },
+			{ BIT(GEN8_INT_DEBUGBUSINTERRUPT0),
+				"DEBUGBUSINTERRUPT0" },
+			{ BIT(GEN8_INT_DEBUGBUSINTERRUPT1),
+				"DEBUGBUSINTERRUPT1" },
+			{ BIT(GEN8_INT_TSBWRITEERROR), "TSBWRITEERROR" },
+			{ BIT(GEN8_INT_SWFUSEVIOLATION), "SWFUSEVIOLATION" },
+			{ BIT(GEN8_INT_ISDBCPUIRQ), "ISDBCPUIRQ" },
+			{ BIT(GEN8_INT_ISDBUNDERDEBUG), "ISDBUNDERDEBUG" })
 			: "None"
 	)
 );
@@ -666,40 +969,44 @@ TRACE_EVENT(adreno_hw_preempt_token_submit,
 );
 
 TRACE_EVENT(adreno_preempt_trigger,
-	TP_PROTO(struct adreno_ringbuffer *cur, struct adreno_ringbuffer *next,
-		unsigned int cntl),
-	TP_ARGS(cur, next, cntl),
+	TP_PROTO(u32 cur_rb_id, u32 next_rb_id,
+		u32 cntl, u64 gmu_ticks),
+	TP_ARGS(cur_rb_id, next_rb_id, cntl, gmu_ticks),
 	TP_STRUCT__entry(
-		__field(unsigned int, cur)
-		__field(unsigned int, next)
-		__field(unsigned int, cntl)
+		__field(u32, cur)
+		__field(u32, next)
+		__field(u32, cntl)
+		__field(u64, ticks)
 	),
 	TP_fast_assign(
-		__entry->cur = cur->id;
-		__entry->next = next->id;
+		__entry->cur = cur_rb_id;
+		__entry->next = next_rb_id;
 		__entry->cntl = cntl;
+		__entry->ticks = gmu_ticks;
 	),
-	TP_printk("trigger from id=%d to id=%d cntl=%x",
-		__entry->cur, __entry->next, __entry->cntl
+	TP_printk("trigger from id=%d to id=%d cntl=%x ticks=%llu",
+		__entry->cur, __entry->next, __entry->cntl, __entry->ticks
 	)
 );
 
 TRACE_EVENT(adreno_preempt_done,
-	TP_PROTO(struct adreno_ringbuffer *cur, struct adreno_ringbuffer *next,
-		unsigned int level),
-	TP_ARGS(cur, next, level),
+	TP_PROTO(u32 cur_rb_id, u32 next_rb_id,
+		u32 level, u64 gmu_ticks),
+	TP_ARGS(cur_rb_id, next_rb_id, level, gmu_ticks),
 	TP_STRUCT__entry(
-		__field(unsigned int, cur)
-		__field(unsigned int, next)
-		__field(unsigned int, level)
+		__field(u32, cur)
+		__field(u32, next)
+		__field(u32, level)
+		__field(u64, ticks)
 	),
 	TP_fast_assign(
-		__entry->cur = cur->id;
-		__entry->next = next->id;
+		__entry->cur = cur_rb_id;
+		__entry->next = next_rb_id;
 		__entry->level = level;
+		__entry->ticks = gmu_ticks;
 	),
-	TP_printk("done switch to id=%d from id=%d level=%x",
-		__entry->next, __entry->cur, __entry->level
+	TP_printk("done switch to id=%d from id=%d level=%x ticks=%llu",
+		__entry->next, __entry->cur, __entry->level, __entry->ticks
 	)
 );
 
@@ -713,6 +1020,25 @@ TRACE_EVENT(adreno_ifpc_count,
 		__entry->ifpc_count = ifpc_count;
 	),
 	TP_printk("total times GMU entered IFPC = %d", __entry->ifpc_count)
+);
+
+TRACE_EVENT(adreno_dcvs_tuning,
+	TP_PROTO(u32 param, u32 mingap, u32 penalty, u32 numbusy),
+	TP_ARGS(param, mingap, penalty, numbusy),
+	TP_STRUCT__entry(
+		__field(u32, param)
+		__field(u32, mingap)
+		__field(u32, penalty)
+		__field(u32, numbusy)
+	),
+	TP_fast_assign(
+		__entry->param = param;
+		__entry->mingap = mingap;
+		__entry->penalty = penalty;
+		__entry->numbusy = numbusy;
+	),
+	TP_printk("param=%u mingap=%u penalty=%u numbusy=%u",
+		__entry->param, __entry->mingap, __entry->penalty, __entry->numbusy)
 );
 
 #endif /* _ADRENO_TRACE_H */

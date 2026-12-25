@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef __UAPI_CAM_SENSOR_H__
@@ -8,7 +9,7 @@
 
 #include <linux/types.h>
 #include <linux/ioctl.h>
-#include <camera/media/cam_defs.h>
+#include <media/cam_defs.h>
 
 #define CAM_SENSOR_PROBE_CMD   (CAM_COMMON_OPCODE_MAX + 1)
 #define CAM_FLASH_MAX_LED_TRIGGERS 2
@@ -108,25 +109,16 @@ struct cam_cmd_i2c_info {
 /**
  * struct cam_ois_opcode - Contains OIS opcode
  *
- * @prog             :    OIS FW prog register address
- * @coeff            :    OIS FW coeff register address
- * @pheripheral      :    OIS pheripheral
- * @memory           :    OIS memory
- * @fw_addr_type     :    OIS FW addr type
- * @is_addr_increase :    OIS FW addr increase
- * others            :    OIS FW Upgrade related.
+ * @prog            :    OIS FW prog register address
+ * @coeff           :    OIS FW coeff register address
+ * @pheripheral     :    OIS pheripheral
+ * @memory          :    OIS memory
  */
 struct cam_ois_opcode {
 	__u32 prog;
 	__u32 coeff;
 	__u32 pheripheral;
 	__u32 memory;
-	__u8 fw_addr_type;
-	__u8 is_addr_increase;
-	__u8 is_addr_indata;
-	__u8 fwversion;
-	__u32 fwchecksumsize;
-	__u32 fwchecksum;
 } __attribute__((packed));
 
 /**
@@ -139,7 +131,6 @@ struct cam_ois_opcode {
  * @is_ois_calib          :    indicates the calibration data is available
  * @ois_name              :    OIS name
  * @opcode                :    opcode
- * @is_ois_pre_init       :    indicates the pre initialize data is available
  */
 struct cam_cmd_ois_info {
 	__u32                 slave_addr;
@@ -147,9 +138,15 @@ struct cam_cmd_ois_info {
 	__u8                  cmd_type;
 	__u8                  ois_fw_flag;
 	__u8                  is_ois_calib;
+	__u8                  ois_preprog_flag;
+	__u8                  ois_precoeff_flag;
+	__u8                  ois_postcalib_flag;
+	__u8                  ois_fw_txn_data_sz;
+	__u8                  ois_fw_inc_addr;
+	__u8                  ois_fw_addr_type;
+	__u8                  ois_fw_data_type;
 	char                  ois_name[MAX_OIS_NAME_SIZE];
 	struct cam_ois_opcode opcode;
-	uint8_t               is_ois_pre_init; //xiaomi add
 } __attribute__((packed));
 
 /**
@@ -176,6 +173,28 @@ struct cam_cmd_probe {
 	__u32    data_mask;
 	__u16    camera_id;
 	__u16    reserved;
+#ifdef CONFIG_CAMERA_SUB_DEVICE_PROBE
+	__u8   probe_sub_device;
+	__u32  sub_device_addr;
+	__u8   sub_device_data_type;
+	__u8   sub_device_addr_type;
+	__u32  sub_device_id_addr;
+	__u32  expected_sub_device_id;
+#endif
+#ifdef CONFIG_CAMERA_CCI_MASTER_CHANGE
+	__u8   sub_device_cci_master;
+	__u8   sub_device_cci_device;
+	__u8   sub_device_i2c_freq_mode;
+#endif
+#ifdef CONFIG_CAMERA_CCI_ADDR_SWITCH
+	__u8     i2c_addr_switch;
+	__u32    second_i2c_address;
+	__u8     i2c_switch_reg_addr_Type;
+	__u8     i2c_switch_reg_data_Type;
+	__u32    i2c_switch_reg_addr;
+	__u32    i2c_switch_reg_data;
+	__u32    i2c_switch_reg_delayMs;
+#endif
 } __attribute__((packed));
 
 /**
@@ -496,6 +515,7 @@ struct cam_flash_query_cap_info {
 	__u32    max_duration_flash[CAM_FLASH_MAX_LED_TRIGGERS];
 	__u32    max_current_torch[CAM_FLASH_MAX_LED_TRIGGERS];
 	__u32    flash_type;
+	__u32    flash_supplier;
 } __attribute__ ((packed));
 
 #endif

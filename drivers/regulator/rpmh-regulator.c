@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2016-2021, The Linux Foundation. All rights reserved. */
+/* Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved. */
 
 #define pr_fmt(fmt) "%s: " fmt, __func__
 
 #include <linux/bitops.h>
+#include <linux/of_platform.h>
 #include <linux/err.h>
+#include <linux/ipc_logging.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -12,6 +15,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/regulator/debug-regulator.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
@@ -32,11 +36,16 @@
  *				type PMIC regulators.
  * %RPMH_REGULATOR_TYPE_XOB:	RPMh XOB accelerator which supports voting on
  *				the enable state of PMIC regulators.
+ * %RPMH_REGULATOR_TYPE_PBS:	RPMh PBS accelerator which supports voting on
+ *				the enable state of PBS resources, which are
+ *				used to trigger PBS sequences for HW controlled
+ *				regulator enable states.
  */
 enum rpmh_regulator_type {
 	RPMH_REGULATOR_TYPE_VRM,
 	RPMH_REGULATOR_TYPE_ARC,
 	RPMH_REGULATOR_TYPE_XOB,
+	RPMH_REGULATOR_TYPE_PBS,
 };
 
 /**
@@ -53,6 +62,10 @@ enum rpmh_regulator_hw_type {
 	RPMH_REGULATOR_HW_TYPE_PMIC5_HFSMPS,
 	RPMH_REGULATOR_HW_TYPE_PMIC5_FTSMPS,
 	RPMH_REGULATOR_HW_TYPE_PMIC5_BOB,
+	RPMH_REGULATOR_HW_TYPE_PMIC7_LDO,
+	RPMH_REGULATOR_HW_TYPE_PMIC7_HFSMPS,
+	RPMH_REGULATOR_HW_TYPE_PMIC7_FTSMPS,
+	RPMH_REGULATOR_HW_TYPE_PMIC7_BOB,
 	RPMH_REGULATOR_HW_TYPE_MAX,
 };
 
@@ -60,6 +73,7 @@ enum rpmh_regulator_hw_type {
  * enum rpmh_regulator_reg_index - RPMh accelerator register indices
  * %RPMH_REGULATOR_REG_VRM_VOLTAGE:	VRM voltage voting register index
  * %RPMH_REGULATOR_REG_ARC_LEVEL:	ARC voltage level voting register index
+ * %RPMH_REGULATOR_REG_PBS_ENABLE:	PBS enable voting register index
  * %RPMH_REGULATOR_REG_VRM_ENABLE:	VRM enable voltage voting register index
  * %RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE: Place-holder for enable aggregation.
  *					ARC does not have a specific register
@@ -72,6 +86,8 @@ enum rpmh_regulator_hw_type {
  * %RPMH_REGULATOR_REG_VRM_MODE:	VRM regulator mode voting register index
  * %RPMH_REGULATOR_REG_VRM_HEADROOM:	VRM headroom voltage voting register
  *					index
+ * %RPMH_REGULATOR_REG_PBS_MAX:		Exclusive upper limit of PBS register
+ *					indices
  * %RPMH_REGULATOR_REG_ARC_REAL_MAX:	Upper limit of real existent ARC
  *					register indices
  * %RPMH_REGULATOR_REG_ARC_MAX:		Exclusive upper limit of ARC register
@@ -88,12 +104,14 @@ enum rpmh_regulator_hw_type {
 enum rpmh_regulator_reg_index {
 	RPMH_REGULATOR_REG_VRM_VOLTAGE		= 0,
 	RPMH_REGULATOR_REG_ARC_LEVEL		= 0,
+	RPMH_REGULATOR_REG_PBS_ENABLE		= 0,
 	RPMH_REGULATOR_REG_VRM_ENABLE		= 1,
 	RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE	= RPMH_REGULATOR_REG_VRM_ENABLE,
 	RPMH_REGULATOR_REG_XOB_ENABLE		= RPMH_REGULATOR_REG_VRM_ENABLE,
 	RPMH_REGULATOR_REG_ENABLE		= RPMH_REGULATOR_REG_VRM_ENABLE,
 	RPMH_REGULATOR_REG_VRM_MODE		= 2,
 	RPMH_REGULATOR_REG_VRM_HEADROOM		= 3,
+	RPMH_REGULATOR_REG_PBS_MAX		= 1,
 	RPMH_REGULATOR_REG_ARC_REAL_MAX		= 1,
 	RPMH_REGULATOR_REG_ARC_MAX		= 2,
 	RPMH_REGULATOR_REG_XOB_MAX		= 2,
@@ -125,8 +143,19 @@ enum rpmh_regulator_reg_index {
 #define RPMH_VRM_MODE_MIN		0
 #define RPMH_VRM_MODE_MAX		7
 
-/* XOB voting registers are found in the VRM hardware module */
+/* XOB and PBS voting registers are found in the VRM hardware module */
 #define CMD_DB_HW_XOB			CMD_DB_HW_VRM
+#define CMD_DB_HW_PBS			CMD_DB_HW_VRM
+
+#define IPC_LOG_PAGES			10
+
+#define rpmh_reg_dbg(fmt, ...) \
+	do { \
+		ipc_log_string(rpmh_reg_ipc_log, fmt, ##__VA_ARGS__); \
+		pr_debug(fmt, ##__VA_ARGS__); \
+	} while (0)
+
+static void *rpmh_reg_ipc_log;
 
 /**
  * struct rpmh_regulator_request - rpmh request data
@@ -203,6 +232,8 @@ struct rpmh_vreg;
  * @mode:			An array of modes supported by an RPMh VRM
  *				regulator resource.
  * @mode_count:			The number of entries in the mode array.
+ * @disable_pmic_mode:		PMIC mode optionally set when aggregated regulator resource
+ *				gets disabled, overriding existing aggregated mode.
  * @aggr_req_active:		Aggregated active set RPMh accelerator register
  *				request
  * @aggr_req_sleep:		Aggregated sleep set RPMh accelerator register
@@ -224,6 +255,7 @@ struct rpmh_aggr_vreg {
 	int				vreg_count;
 	struct rpmh_regulator_mode	*mode;
 	int				mode_count;
+	int				disable_pmic_mode;
 	struct rpmh_regulator_request	aggr_req_active;
 	struct rpmh_regulator_request	aggr_req_sleep;
 };
@@ -293,6 +325,11 @@ struct rpmh_vreg {
 #define RPMH_REGULATOR_MODE_PMIC5_BOB_PFM	4
 #define RPMH_REGULATOR_MODE_PMIC5_BOB_AUTO	6
 #define RPMH_REGULATOR_MODE_PMIC5_BOB_PWM	7
+
+#define RPMH_REGULATOR_MODE_PMIC7_LDO_RM	3
+#define RPMH_REGULATOR_MODE_PMIC7_LDO_LPM	4
+#define RPMH_REGULATOR_MODE_PMIC7_LDO_OPM	5
+#define RPMH_REGULATOR_MODE_PMIC7_LDO_HPM	7
 
 /*
  * Mappings from RPMh generic modes to VRM accelerator modes and regulator
@@ -422,6 +459,27 @@ rpmh_regulator_mode_map_pmic5_bob[RPMH_REGULATOR_MODE_COUNT] = {
 	},
 };
 
+/* For PMIC7, only LDOs have a mode control delta vs PMIC5 (i.e. OPM added). */
+static const struct rpmh_regulator_mode
+rpmh_regulator_mode_map_pmic7_ldo[RPMH_REGULATOR_MODE_COUNT] = {
+	[RPMH_REGULATOR_MODE_RET] = {
+		.pmic_mode = RPMH_REGULATOR_MODE_PMIC7_LDO_RM,
+		.framework_mode = REGULATOR_MODE_STANDBY,
+	},
+	[RPMH_REGULATOR_MODE_LPM] = {
+		.pmic_mode = RPMH_REGULATOR_MODE_PMIC7_LDO_LPM,
+		.framework_mode = REGULATOR_MODE_IDLE,
+	},
+	[RPMH_REGULATOR_MODE_AUTO] = {
+		.pmic_mode = RPMH_REGULATOR_MODE_PMIC7_LDO_OPM,
+		.framework_mode = REGULATOR_MODE_NORMAL,
+	},
+	[RPMH_REGULATOR_MODE_HPM] = {
+		.pmic_mode = RPMH_REGULATOR_MODE_PMIC7_LDO_HPM,
+		.framework_mode = REGULATOR_MODE_FAST,
+	},
+};
+
 static const struct rpmh_regulator_mode * const
 rpmh_regulator_mode_map[RPMH_REGULATOR_HW_TYPE_MAX] = {
 	[RPMH_REGULATOR_HW_TYPE_PMIC4_LDO]
@@ -439,6 +497,14 @@ rpmh_regulator_mode_map[RPMH_REGULATOR_HW_TYPE_MAX] = {
 	[RPMH_REGULATOR_HW_TYPE_PMIC5_FTSMPS]
 		= rpmh_regulator_mode_map_pmic5_ftsmps,
 	[RPMH_REGULATOR_HW_TYPE_PMIC5_BOB]
+		= rpmh_regulator_mode_map_pmic5_bob,
+	[RPMH_REGULATOR_HW_TYPE_PMIC7_LDO]
+		= rpmh_regulator_mode_map_pmic7_ldo,
+	[RPMH_REGULATOR_HW_TYPE_PMIC7_HFSMPS]
+		= rpmh_regulator_mode_map_pmic5_hfsmps,
+	[RPMH_REGULATOR_HW_TYPE_PMIC7_FTSMPS]
+		= rpmh_regulator_mode_map_pmic5_ftsmps,
+	[RPMH_REGULATOR_HW_TYPE_PMIC7_BOB]
 		= rpmh_regulator_mode_map_pmic5_bob,
 };
 
@@ -485,10 +551,15 @@ static const char *const rpmh_regulator_xob_param_names[] = {
 	[RPMH_REGULATOR_REG_XOB_ENABLE]		= "en",
 };
 
+static const char *const rpmh_regulator_pbs_param_names[] = {
+	[RPMH_REGULATOR_REG_PBS_ENABLE]		= "en",
+};
+
 static const int max_reg_index_map[] = {
 	[RPMH_REGULATOR_TYPE_VRM] = RPMH_REGULATOR_REG_VRM_MAX,
 	[RPMH_REGULATOR_TYPE_ARC] = RPMH_REGULATOR_REG_ARC_MAX,
 	[RPMH_REGULATOR_TYPE_XOB] = RPMH_REGULATOR_REG_XOB_MAX,
+	[RPMH_REGULATOR_TYPE_PBS] = RPMH_REGULATOR_REG_PBS_MAX,
 };
 
 /**
@@ -545,6 +616,10 @@ static void rpmh_regulator_req(struct rpmh_vreg *vreg,
 		max_reg_index = RPMH_REGULATOR_REG_XOB_MAX;
 		param_name = rpmh_regulator_xob_param_names;
 		break;
+	case RPMH_REGULATOR_TYPE_PBS:
+		max_reg_index = RPMH_REGULATOR_REG_PBS_MAX;
+		param_name = rpmh_regulator_pbs_param_names;
+		break;
 	default:
 		return;
 	}
@@ -591,7 +666,7 @@ static void rpmh_regulator_req(struct rpmh_vreg *vreg,
 		}
 	}
 
-	pr_debug("%s\n", buf);
+	rpmh_reg_dbg("%s\n", buf);
 }
 
 /**
@@ -627,6 +702,20 @@ static void rpmh_regulator_handle_arc_enable(struct rpmh_aggr_vreg *aggr_vreg,
 	 * included in an RPMh command.
 	 */
 	req->valid &= ~BIT(RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE);
+}
+
+static void rpmh_regulator_handle_disable_mode(struct rpmh_aggr_vreg *aggr_vreg,
+					     struct rpmh_regulator_request *req)
+{
+	if (aggr_vreg->regulator_type != RPMH_REGULATOR_TYPE_VRM
+	   || aggr_vreg->disable_pmic_mode <= 0)
+		return;
+
+	if ((req->valid & BIT(RPMH_REGULATOR_REG_ENABLE))
+	   && !req->reg[RPMH_REGULATOR_REG_ENABLE]) {
+		req->reg[RPMH_REGULATOR_REG_VRM_MODE] = aggr_vreg->disable_pmic_mode;
+		req->valid |= RPMH_REGULATOR_REG_VRM_MODE;
+	}
 }
 
 /**
@@ -671,6 +760,65 @@ static void rpmh_regulator_aggregate_requests(struct rpmh_aggr_vreg *aggr_vreg,
 
 	rpmh_regulator_handle_arc_enable(aggr_vreg, req_active);
 	rpmh_regulator_handle_arc_enable(aggr_vreg, req_sleep);
+	rpmh_regulator_handle_disable_mode(aggr_vreg, req_active);
+	rpmh_regulator_handle_disable_mode(aggr_vreg, req_sleep);
+}
+
+static void swap_cmds(struct tcs_cmd *cmd1, struct tcs_cmd *cmd2)
+{
+	struct tcs_cmd cmd_temp;
+
+	if (cmd1 == cmd2)
+		return;
+
+	cmd_temp = *cmd1;
+	*cmd1 = *cmd2;
+	*cmd2 = cmd_temp;
+}
+
+/**
+ * rpmh_regulator_reorder_cmds() - reorder tcs commands to ensure safe regulator
+ *		state transitions
+ * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+ * @cmd:		TCS command array
+ * @len:		Number of elements in 'cmd' array
+ *
+ * LDO regulators can accidentally trigger over-current protection (OCP) when
+ * RPMh regulator requests are processed if the commands in the request are in
+ * an order that temporarily places the LDO in an incorrect state.  For example,
+ * if an LDO is disabled with mode=LPM, then executing the request
+ * [en=ON, mode=HPM] can trigger OCP after the first command is executed since
+ * it will result in the overall state: en=ON, mode=LPM.  This issue can be
+ * avoided by reordering the commands: [mode=HPM, en=ON].
+ *
+ * This function reorders the request command sequence to avoid invalid
+ * transient LDO states.
+ *
+ * Return: none
+ */
+static void rpmh_regulator_reorder_cmds(struct rpmh_aggr_vreg *aggr_vreg,
+					struct tcs_cmd *cmd, int len)
+{
+	enum rpmh_regulator_reg_index reg_index;
+	int i;
+
+	if (len == 1 || aggr_vreg->regulator_type != RPMH_REGULATOR_TYPE_VRM)
+		return;
+
+	for (i = 0; i < len; i++) {
+		reg_index = (cmd[i].addr - aggr_vreg->addr) >> 2;
+
+		if (reg_index == RPMH_REGULATOR_REG_VRM_ENABLE) {
+			if (cmd[i].data) {
+				/* Move enable command to end */
+				swap_cmds(&cmd[i], &cmd[len - 1]);
+			} else {
+				/* Move disable command to start */
+				swap_cmds(&cmd[i], &cmd[0]);
+			}
+			break;
+		}
+	}
 }
 
 /**
@@ -739,6 +887,7 @@ rpmh_regulator_send_aggregate_requests(struct rpmh_vreg *vreg)
 					!= req_sleep.reg[i])) {
 				cmd[j].addr = aggr_vreg->addr + i * 4;
 				cmd[j].data = req_sleep.reg[i];
+				cmd[j].wait = true;
 				j++;
 				sent_mask |= BIT(i);
 			}
@@ -746,6 +895,8 @@ rpmh_regulator_send_aggregate_requests(struct rpmh_vreg *vreg)
 
 		/* Send the rpmh command if any register values differ. */
 		if (j > 0) {
+			rpmh_regulator_reorder_cmds(aggr_vreg, cmd, j);
+
 			rc = rpmh_write_async(aggr_vreg->dev,
 					RPMH_SLEEP_STATE, cmd, j);
 			if (rc) {
@@ -775,7 +926,7 @@ rpmh_regulator_send_aggregate_requests(struct rpmh_vreg *vreg)
 				!= req_active.reg[i] || resend_active)) {
 			cmd[j].addr = aggr_vreg->addr + i * 4;
 			cmd[j].data = req_active.reg[i];
-			cmd[j].wait = sleep_set_differs;
+			cmd[j].wait = true;
 			j++;
 			sent_mask |= BIT(i);
 
@@ -791,6 +942,8 @@ rpmh_regulator_send_aggregate_requests(struct rpmh_vreg *vreg)
 
 	/* Send the rpmh command if any register values differ. */
 	if (j > 0) {
+		rpmh_regulator_reorder_cmds(aggr_vreg, cmd, j);
+
 		if (sleep_set_differs) {
 			state = RPMH_WAKE_ONLY_STATE;
 			rc = rpmh_write_async(aggr_vreg->dev, state, cmd, j);
@@ -801,8 +954,6 @@ rpmh_regulator_send_aggregate_requests(struct rpmh_vreg *vreg)
 			}
 			rpmh_regulator_req(vreg, &req_active,
 				&aggr_vreg->aggr_req_active, sent_mask, state);
-			for (i = 0; i < j; i++)
-				cmd[j].wait = false;
 		}
 
 		state = RPMH_ACTIVE_ONLY_STATE;
@@ -893,6 +1044,27 @@ static int rpmh_regulator_is_enabled(struct regulator_dev *rdev)
 }
 
 /**
+ * rpmh_regulator_pbs_is_enabled() - return the enable state of the PBS
+ *		RPMh regulator
+ * @rdev:		Regulator device pointer for the rpmh-regulator
+ *
+ * This function is passed as a callback function into the regulator ops that
+ * are registered for each rpmh-regulator device.
+ *
+ * Note that for PBS regulators, the enable offset is different from that of
+ * other regulators, so it has a different set of enablement-related callbacks.
+ *
+ * Return: true if regulator is enabled, false if regulator is disabled
+ */
+
+static int rpmh_regulator_pbs_is_enabled(struct regulator_dev *rdev)
+{
+	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+
+	return !!vreg->req.reg[RPMH_REGULATOR_REG_PBS_ENABLE];
+}
+
+/**
  * rpmh_regulator_enable() - enable the RPMh regulator
  * @rdev:		Regulator device pointer for the rpmh-regulator
  *
@@ -920,6 +1092,29 @@ static int rpmh_regulator_enable(struct regulator_dev *rdev)
 	if (rc) {
 		vreg_err(vreg, "enable failed, rc=%d\n", rc);
 		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ENABLE,
+					prev_enable);
+	}
+
+	mutex_unlock(&vreg->aggr_vreg->lock);
+
+	return rc;
+}
+
+static int rpmh_regulator_pbs_enable(struct regulator_dev *rdev)
+{
+	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+	u32 prev_enable;
+	int rc;
+
+	mutex_lock(&vreg->aggr_vreg->lock);
+
+	prev_enable
+	       = rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_PBS_ENABLE, 1);
+
+	rc = rpmh_regulator_send_aggregate_requests(vreg);
+	if (rc) {
+		vreg_err(vreg, "enable failed, rc=%d\n", rc);
+		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_PBS_ENABLE,
 					prev_enable);
 	}
 
@@ -956,6 +1151,29 @@ static int rpmh_regulator_disable(struct regulator_dev *rdev)
 	if (rc) {
 		vreg_err(vreg, "disable failed, rc=%d\n", rc);
 		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ENABLE,
+					prev_enable);
+	}
+
+	mutex_unlock(&vreg->aggr_vreg->lock);
+
+	return rc;
+}
+
+static int rpmh_regulator_pbs_disable(struct regulator_dev *rdev)
+{
+	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+	u32 prev_enable;
+	int rc;
+
+	mutex_lock(&vreg->aggr_vreg->lock);
+
+	prev_enable
+	       = rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_PBS_ENABLE, 0);
+
+	rc = rpmh_regulator_send_aggregate_requests(vreg);
+	if (rc) {
+		vreg_err(vreg, "disable failed, rc=%d\n", rc);
+		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_PBS_ENABLE,
 					prev_enable);
 	}
 
@@ -1254,10 +1472,17 @@ static const struct regulator_ops rpmh_regulator_xob_ops = {
 	.is_enabled		= rpmh_regulator_is_enabled,
 };
 
+static const struct regulator_ops rpmh_regulator_pbs_ops = {
+	.enable			= rpmh_regulator_pbs_enable,
+	.disable		= rpmh_regulator_pbs_disable,
+	.is_enabled		= rpmh_regulator_pbs_is_enabled,
+};
+
 static const struct regulator_ops *rpmh_regulator_ops[] = {
 	[RPMH_REGULATOR_TYPE_VRM]	= &rpmh_regulator_vrm_ops,
 	[RPMH_REGULATOR_TYPE_ARC]	= &rpmh_regulator_arc_ops,
 	[RPMH_REGULATOR_TYPE_XOB]	= &rpmh_regulator_xob_ops,
+	[RPMH_REGULATOR_TYPE_PBS]	= &rpmh_regulator_pbs_ops,
 };
 
 /**
@@ -1323,38 +1548,19 @@ rpmh_regulator_load_arc_level_mapping(struct rpmh_aggr_vreg *aggr_vreg)
 }
 
 /**
- * rpmh_regulator_parse_vrm_modes() - parse the supported mode configurations
- *		for a VRM RPMh resource from device tree
+ * rpmh_regulator_parse_hw_type() - parse the hardware type for a VRM RPMh
+ *		resource
  * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+ * @type:		String containing regulator type
  *
- * This function initializes the mode[] array of aggr_vreg based upon the values
- * of optional device tree properties.
+ * This function initializes the regulator_hw_type element of aggr_vreg based
+ * upon the value of a device tree property.
  *
  * Return: 0 on success, errno on failure
  */
-static int rpmh_regulator_parse_vrm_modes(struct rpmh_aggr_vreg *aggr_vreg)
+static int rpmh_regulator_parse_hw_type(struct rpmh_aggr_vreg *aggr_vreg,
+					const char *type)
 {
-	struct device_node *node = aggr_vreg->dev->of_node;
-	const char *type = "";
-	const struct rpmh_regulator_mode *map;
-	const char *prop;
-	int i, len, rc;
-	u32 *buf;
-
-	aggr_vreg->regulator_hw_type = RPMH_REGULATOR_HW_TYPE_UNKNOWN;
-
-	/* qcom,regulator-type is optional */
-	prop = "qcom,regulator-type";
-	if (!of_find_property(node, prop, &len))
-		return 0;
-
-	rc = of_property_read_string(node, prop, &type);
-	if (rc) {
-		aggr_vreg_err(aggr_vreg, "unable to read %s, rc=%d\n",
-				prop, rc);
-		return rc;
-	}
-
 	if (!strcmp(type, "pmic4-ldo")) {
 		aggr_vreg->regulator_hw_type
 			= RPMH_REGULATOR_HW_TYPE_PMIC4_LDO;
@@ -1379,13 +1585,83 @@ static int rpmh_regulator_parse_vrm_modes(struct rpmh_aggr_vreg *aggr_vreg)
 	} else if (!strcmp(type, "pmic5-bob")) {
 		aggr_vreg->regulator_hw_type
 			= RPMH_REGULATOR_HW_TYPE_PMIC5_BOB;
+	} else if (!strcmp(type, "pmic7-ldo")) {
+		aggr_vreg->regulator_hw_type
+			= RPMH_REGULATOR_HW_TYPE_PMIC7_LDO;
+	} else if (!strcmp(type, "pmic7-hfsmps")) {
+		aggr_vreg->regulator_hw_type
+			= RPMH_REGULATOR_HW_TYPE_PMIC7_HFSMPS;
+	} else if (!strcmp(type, "pmic7-ftsmps")) {
+		aggr_vreg->regulator_hw_type
+			= RPMH_REGULATOR_HW_TYPE_PMIC7_FTSMPS;
+	} else if (!strcmp(type, "pmic7-bob")) {
+		aggr_vreg->regulator_hw_type
+			= RPMH_REGULATOR_HW_TYPE_PMIC7_BOB;
 	} else {
-		aggr_vreg_err(aggr_vreg, "unknown %s = %s\n",
-				prop, type);
+		aggr_vreg_err(aggr_vreg, "unknown qcom,regulator-type = %s\n",
+				type);
 		return -EINVAL;
 	}
 
+	return 0;
+}
+
+/**
+ * rpmh_regulator_parse_vrm_modes() - parse the supported mode configurations
+ *		for a VRM RPMh resource from device tree
+ * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+ *
+ * This function initializes the mode[] array of aggr_vreg based upon the values
+ * of optional device tree properties.
+ *
+ * Return: 0 on success, errno on failure
+ */
+static int rpmh_regulator_parse_vrm_modes(struct rpmh_aggr_vreg *aggr_vreg)
+{
+	struct device_node *node = aggr_vreg->dev->of_node;
+	const char *type = "";
+	const struct rpmh_regulator_mode *map;
+	const char *prop;
+	int i, len, rc;
+	u32 *buf, disable_mode;
+
+	aggr_vreg->regulator_hw_type = RPMH_REGULATOR_HW_TYPE_UNKNOWN;
+	aggr_vreg->disable_pmic_mode = -EINVAL;
+
+	/* qcom,regulator-type is optional */
+	prop = "qcom,regulator-type";
+	if (!of_find_property(node, prop, &len))
+		return 0;
+
+	rc = of_property_read_string(node, prop, &type);
+	if (rc) {
+		aggr_vreg_err(aggr_vreg, "unable to read %s, rc=%d\n",
+				prop, rc);
+		return rc;
+	}
+
+	rc = rpmh_regulator_parse_hw_type(aggr_vreg, type);
+	if (rc)
+		return rc;
+
 	map = rpmh_regulator_mode_map[aggr_vreg->regulator_hw_type];
+
+	prop = "qcom,disable-mode";
+	if (!of_property_read_u32(node, prop, &disable_mode)) {
+		if (disable_mode >= RPMH_REGULATOR_MODE_COUNT) {
+			aggr_vreg_err(aggr_vreg, "qcom,disable-mode value %u is invalid\n",
+				disable_mode);
+			return -EINVAL;
+		}
+
+		if (!map[disable_mode].framework_mode) {
+			aggr_vreg_err(aggr_vreg, "qcom,disable-mode value %u is invalid for regulator type = %s\n",
+				disable_mode, type);
+			return -EINVAL;
+		}
+
+		aggr_vreg->disable_pmic_mode = map[disable_mode].pmic_mode;
+	}
 
 	/* qcom,supported-modes is optional */
 	prop = "qcom,supported-modes";
@@ -1637,6 +1913,13 @@ static int rpmh_regulator_load_default_parameters(struct rpmh_vreg *vreg)
 			rpmh_regulator_set_reg(vreg,
 						RPMH_REGULATOR_REG_XOB_ENABLE,
 						!!temp);
+	} else if (type == RPMH_REGULATOR_TYPE_PBS) {
+		prop = "qcom,init-enable";
+		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+		if (!rc)
+			rpmh_regulator_set_reg(vreg,
+						RPMH_REGULATOR_REG_PBS_ENABLE,
+						!!temp);
 	}
 
 	return 0;
@@ -1727,7 +2010,7 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg)
 		init_data->constraints.valid_ops_mask
 			|= REGULATOR_CHANGE_VOLTAGE;
 
-	if (type == RPMH_REGULATOR_TYPE_XOB
+	if ((type == RPMH_REGULATOR_TYPE_XOB || type == RPMH_REGULATOR_TYPE_PBS)
 	    && init_data->constraints.min_uV == init_data->constraints.max_uV)
 		vreg->rdesc.fixed_uV = init_data->constraints.min_uV;
 
@@ -1765,6 +2048,7 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg)
 		vreg->rdesc.n_voltages = vreg->aggr_vreg->level_count;
 		break;
 	case RPMH_REGULATOR_TYPE_XOB:
+	case RPMH_REGULATOR_TYPE_PBS:
 		vreg->rdesc.n_voltages = 1;
 		break;
 	default:
@@ -1815,6 +2099,11 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg)
 		vreg_err(vreg, "failed to register proxy consumer, rc=%d\n",
 			rc);
 
+	rc = devm_regulator_debug_register(dev, vreg->rdev);
+	if (rc)
+		vreg_err(vreg, "failed to register debug regulator, rc=%d\n",
+			rc);
+
 	vreg_debug(vreg, "successfully registered; set=%s\n",
 		vreg->set_active && vreg->set_sleep
 			? "active + sleep"
@@ -1835,6 +2124,10 @@ static const struct of_device_id rpmh_regulator_match_table[] = {
 	{
 		.compatible = "qcom,rpmh-xob-regulator",
 		.data = (void *)(uintptr_t)RPMH_REGULATOR_TYPE_XOB,
+	},
+	{
+		.compatible = "qcom,rpmh-pbs-regulator",
+		.data = (void *)(uintptr_t)RPMH_REGULATOR_TYPE_PBS,
 	},
 	{}
 };
@@ -1904,7 +2197,9 @@ static int rpmh_regulator_probe(struct platform_device *pdev)
 	    || (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_VRM
 			&& sid != CMD_DB_HW_VRM)
 	    || (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_XOB
-			&& sid != CMD_DB_HW_XOB)) {
+			&& sid != CMD_DB_HW_XOB)
+	    || (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_PBS
+			&& sid != CMD_DB_HW_PBS)) {
 		aggr_vreg_err(aggr_vreg, "RPMh slave ID mismatch; config=%d (%s) != cmd-db=%d\n",
 			aggr_vreg->regulator_type,
 			aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC
@@ -1989,11 +2284,14 @@ static struct platform_driver rpmh_regulator_driver = {
 
 static int rpmh_regulator_init(void)
 {
+	rpmh_reg_ipc_log = ipc_log_context_create(IPC_LOG_PAGES, "rpmh_regulator", 0);
 	return platform_driver_register(&rpmh_regulator_driver);
 }
 
 static void rpmh_regulator_exit(void)
 {
+	if (rpmh_reg_ipc_log)
+		ipc_log_context_destroy(rpmh_reg_ipc_log);
 	platform_driver_unregister(&rpmh_regulator_driver);
 }
 

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2023, 2025 Qualcomm Innovation Center, Inc. All rights reserved.
- * Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _DP_PANEL_H_
@@ -18,9 +18,6 @@
 #define DP_RECEIVER_DSC_CAP_SIZE    15
 #define DP_RECEIVER_FEC_STATUS_SIZE 3
 #define DP_RECEIVER_EXT_CAP_SIZE 4
-#define MAX_BL_LEVEL 4096
-#define MAX_BL_SCALE_LEVEL 1024
-#define MAX_SV_BL_SCALE_LEVEL 65535
 /*
  * A source initiated power down flag is set
  * when the DP is powered off while physical
@@ -37,6 +34,14 @@ enum dp_lane_count {
 	DP_LANE_COUNT_1	= 1,
 	DP_LANE_COUNT_2	= 2,
 	DP_LANE_COUNT_4	= 4,
+};
+
+enum dp_output_format {
+	DP_OUTPUT_FORMAT_RGB,
+	DP_OUTPUT_FORMAT_YCBCR420,
+	DP_OUTPUT_FORMAT_YCBCR422,
+	DP_OUTPUT_FORMAT_YCBCR444,
+	DP_OUTPUT_FORMAT_INVALID,
 };
 
 #define DP_MAX_DOWNSTREAM_PORTS 0x10
@@ -59,6 +64,8 @@ struct dp_panel_info {
 	bool widebus_en;
 	struct msm_compression_info comp_info;
 	s64 dsc_overhead_fp;
+	u32 pbn_no_overhead;
+	u32 pbn;
 };
 
 struct dp_display_mode {
@@ -66,6 +73,14 @@ struct dp_display_mode {
 	u32 capabilities;
 	s64 fec_overhead_fp;
 	s64 dsc_overhead_fp;
+	/**
+	 * @output_format:
+	 *
+	 * This is used to indicate DP output format.
+	 * The output format can be read from drm_mode.
+	 */
+	enum dp_output_format output_format;
+	u32 lm_count;
 };
 
 struct dp_panel;
@@ -78,8 +93,6 @@ struct dp_panel_in {
 	struct drm_connector *connector;
 	struct dp_panel *base_panel;
 	struct dp_parser *parser;
-	bool is_edp;
-	bool panel_notifier_support;
 };
 
 struct dp_dsc_caps {
@@ -88,22 +101,6 @@ struct dp_dsc_caps {
 	bool block_pred_en;
 	u8 color_depth;
 };
-
-struct dp_backlight_config {
-	u32 bl_min_level;
-	u32 bl_max_level;
-	u32 brightness_max_level;
-	u32 bl_level;
-	u32 bl_scale;
-	u32 bl_scale_sv;
-
-	int en_gpio;
-	/* PWM params */
-	struct pwm_device *pwm_bl;
-	bool pwm_enabled;
-	u32 pwm_period_usecs;
-};
-
 
 struct dp_audio;
 
@@ -117,11 +114,9 @@ struct dp_panel {
 	u8 fec_dpcd;
 	u8 fec_sts_dpcd[DP_RECEIVER_FEC_STATUS_SIZE + 1];
 
-	struct drm_panel drm_panel;
 	struct drm_dp_link link_info;
 	struct sde_edid_ctrl *edid_ctrl;
 	struct dp_panel_info pinfo;
-	struct dp_backlight_config bl_config;
 	bool video_test;
 	bool spd_enabled;
 
@@ -133,6 +128,7 @@ struct dp_panel {
 	u32 max_bw_code;
 	u32 lane_count;
 	u32 link_bw_code;
+	u32 max_supported_bpp;
 
 	/* By default, stream_id is assigned to DP_INVALID_STREAM.
 	 * Client sets the stream id value using set_stream_id interface.
@@ -144,7 +140,8 @@ struct dp_panel {
 	u32 channel_total_slots;
 	u32 pbn;
 
-	u32 tot_dsc_blks_in_use;
+	u32 dsc_blks_in_use;
+	u32 max_lm;
 	/* DRM connector assosiated with this panel */
 	struct drm_connector *connector;
 
@@ -159,28 +156,34 @@ struct dp_panel {
 	bool widebus_en;
 	bool dsc_continuous_pps;
 	bool mst_state;
+	bool pclk_on;
+
+	/* override debug option */
+	bool mst_hide;
+	bool mode_override;
+	int hdisplay;
+	int vdisplay;
+	int vrefresh;
+	int aspect_ratio;
 
 	s64 fec_overhead_fp;
 
-	int (*init)(struct dp_panel *dp_panel, bool skip_op);
+	int (*init)(struct dp_panel *dp_panel);
 	int (*deinit)(struct dp_panel *dp_panel, u32 flags);
 	int (*hw_cfg)(struct dp_panel *dp_panel, bool enable);
 	int (*read_sink_caps)(struct dp_panel *dp_panel,
 		struct drm_connector *connector, bool multi_func);
 	u32 (*get_mode_bpp)(struct dp_panel *dp_panel, u32 mode_max_bpp,
-			u32 mode_pclk_khz);
+			u32 mode_pclk_khz, bool dsc_en);
 	int (*get_modes)(struct dp_panel *dp_panel,
 		struct drm_connector *connector, struct dp_display_mode *mode);
 	void (*handle_sink_request)(struct dp_panel *dp_panel);
-	int (*set_edid)(struct dp_panel *dp_panel, u8 *edid, size_t edid_size);
-	int (*set_dpcd)(struct dp_panel *dp_panel, u8 *dpcd);
 	int (*setup_hdr)(struct dp_panel *dp_panel,
 		struct drm_msm_ext_hdr_metadata *hdr_meta,
 			bool dhdr_update, u64 core_clk_rate, bool flush);
 	int (*set_colorspace)(struct dp_panel *dp_panel,
 		u32 colorspace);
-	int (*set_backlight)(struct dp_panel *dp_panel, u32 bl_lvl);
-	void (*tpg_config)(struct dp_panel *dp_panel, bool enable);
+	void (*tpg_config)(struct dp_panel *dp_panel, u32 pattern);
 	int (*spd_config)(struct dp_panel *dp_panel);
 	bool (*hdr_supported)(struct dp_panel *dp_panel);
 
@@ -195,6 +198,10 @@ struct dp_panel {
 		const struct drm_display_mode *drm_mode,
 		struct dp_display_mode *dp_mode);
 	void (*update_pps)(struct dp_panel *dp_panel, char *pps_cmd);
+	int (*sink_crc_enable)(struct dp_panel *dp_panel, bool enable);
+	int (*get_src_crc)(struct dp_panel *dp_panel, u16 *crc);
+	int (*get_sink_crc)(struct dp_panel *dp_panel, u16 *crc);
+	bool (*get_panel_on)(struct dp_panel *dp_panel);
 };
 
 struct dp_tu_calc_input {

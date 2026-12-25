@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2002,2007-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002,2007-2021, The Linux Foundation. All rights reserved.
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __ADRENO_PM4TYPES_H
@@ -65,6 +65,9 @@
 
 /* reads register in chip and writes to memory */
 #define CP_REG_TO_MEM		0x3e
+
+/* reads memory and writes to register in chip */
+#define CP_MEM_TO_REG		0x42
 
 /* write N 32-bit words to memory */
 #define CP_MEM_WRITE		0x3d
@@ -160,6 +163,28 @@
 #define CP_LOADSTATE_NUMOFUNITS_SHIFT 0x00000016
 #define CP_LOADSTATE_STATETYPE_SHIFT 0x00000000
 #define CP_LOADSTATE_EXTSRCADDR_SHIFT 0x00000002
+
+/* This is a commonly used CP_EVENT_WRITE */
+#define CACHE_FLUSH_TS 4
+#define CACHE_CLEAN 0x31
+
+/* Controls which threads execute the PM4 commands the follow this packet */
+#define CP_THREAD_CONTROL 0x17
+
+#define CP_WAIT_TIMESTAMP 0x14
+
+#define CP_SET_THREAD_BR FIELD_PREP(GENMASK(1, 0), 1)
+#define CP_SET_THREAD_BV FIELD_PREP(GENMASK(1, 0), 2)
+#define CP_SET_THREAD_BOTH FIELD_PREP(GENMASK(1, 0), 3)
+#define CP_SYNC_THREADS BIT(31)
+#define CP_CONCURRENT_BIN_DISABLE BIT(27)
+
+#define CP_RESET_CONTEXT_STATE 0x1F
+
+#define CP_RESET_GLOBAL_LOCAL_TS BIT(3)
+#define CP_CLEAR_BV_BR_COUNTER BIT(2)
+#define CP_CLEAR_RESOURCE_TABLE BIT(1)
+#define CP_CLEAR_ON_CHIP_TS BIT(0)
 
 /* Used to define amble type in SET_AMBLE packet to execute during preemption */
 #define CP_KMD_AMBLE_TYPE 3

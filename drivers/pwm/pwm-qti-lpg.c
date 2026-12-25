@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt) "%s: " fmt, __func__
@@ -18,9 +19,11 @@
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/qpnp/qpnp-pbs.h>
+#include <linux/qpnp/qti-pwm.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 
 #define REG_SIZE_PER_LPG	0x100
@@ -44,6 +47,13 @@
 #define REG_LPG_HI_INDEX		0x56
 #define REG_LPG_LO_INDEX		0x57
 
+/* PWM module registers */
+#define REG_PWM_STATUS1			0x08
+#define FM_MODE_PRESENT			BIT(0)
+
+#define REG_PWM_FM_MODE			0x50
+#define FM_MODE_ENABLE			BIT(7)
+
 /* REG_LPG_PATTERN_CONFIG */
 #define LPG_PATTERN_EN_PAUSE_LO		BIT(0)
 #define LPG_PATTERN_EN_PAUSE_HI		BIT(1)
@@ -53,14 +63,18 @@
 
 /* REG_LPG_PERPH_SUBTYPE */
 #define SUBTYPE_PWM			0x0b
+#define SUBTYPE_HI_RES_PWM		0x0c
 #define SUBTYPE_LPG_LITE		0x11
 
 /* REG_LPG_PWM_SIZE_CLK */
 #define LPG_PWM_SIZE_LPG_MASK		BIT(4)
 #define LPG_PWM_SIZE_PWM_MASK		BIT(2)
+#define LPG_PWM_SIZE_PWM_HI_RES_MASK	GENMASK(6, 4)
 #define LPG_PWM_SIZE_LPG_SHIFT		4
 #define LPG_PWM_SIZE_PWM_SHIFT		2
+#define LPG_PWM_SIZE_PWM_HI_RES_SHIFT	4
 #define LPG_PWM_CLK_FREQ_SEL_MASK	GENMASK(1, 0)
+#define LPG_PWM_HI_RES_CLK_FREQ_SEL_MASK	GENMASK(2, 0)
 
 /* REG_LPG_PWM_FREQ_PREDIV_CLK */
 #define LPG_PWM_FREQ_PREDIV_MASK	GENMASK(6, 5)
@@ -75,6 +89,7 @@
 
 /* REG_LPG_PWM_VALUE_MSB */
 #define LPG_PWM_VALUE_MSB_MASK		BIT(0)
+#define LPG_PWM_HI_RES_VALUE_MSB_MASK	GENMASK(7, 0)
 
 /* REG_LPG_ENABLE_CONTROL */
 #define LPG_EN_LPG_OUT_BIT		BIT(7)
@@ -88,7 +103,9 @@
 #define LPG_PWM_VALUE_SYNC		BIT(0)
 
 #define NUM_PWM_SIZE			2
+#define NUM_PWM_HI_RES_SIZE		8
 #define NUM_PWM_CLK			3
+#define NUM_PWM_HI_RES_CLK		4
 #define NUM_CLK_PREDIV			4
 #define NUM_PWM_EXP			8
 
@@ -112,20 +129,17 @@
 #define SDAM_END_INDEX_OFFSET			0x3
 #define SDAM_START_INDEX_OFFSET			0x4
 #define SDAM_PBS_SCRATCH_LUT_COUNTER_OFFSET	0x6
+#define SDAM_PAUSE_START_MULTIPLIER_OFFSET		0x8
+#define SDAM_PAUSE_END_MULTIPLIER_OFFSET		0x9
 
 /* SDAM_REG_LUT_EN */
 #define SDAM_LUT_EN_BIT				BIT(0)
 
 /* SDAM_REG_PATTERN_CONFIG */
 #define SDAM_PATTERN_LOOP_ENABLE		BIT(3)
-#define SDAM_PATTERN_RAMP_TOGGLE		BIT(2)
-#define SDAM_PATTERN_EN_PAUSE_END		BIT(1)
-#define SDAM_PATTERN_EN_PAUSE_START		BIT(0)
-
-/* SDAM_REG_PAUSE_MULTIPLIER */
-#define SDAM_PAUSE_START_SHIFT			4
-#define SDAM_PAUSE_START_MASK			GENMASK(7, 4)
-#define SDAM_PAUSE_END_MASK			GENMASK(3, 0)
+#define SDAM_PATTERN_EN_PAUSE_START		BIT(1)
+#define SDAM_PATTERN_EN_PAUSE_END		BIT(0)
+#define SDAM_PAUSE_COUNT_MAX			(U8_MAX - 1)
 
 #define SDAM_LUT_COUNT_MAX			64
 
@@ -141,7 +155,12 @@ enum ppg_num_nvmems {
 };
 
 static const int pwm_size[NUM_PWM_SIZE] = {6, 9};
+static const int pwm_hi_res_size[NUM_PWM_HI_RES_SIZE] = {8, 9, 10, 11, 12, 13, 14, 15};
 static const int clk_freq_hz[NUM_PWM_CLK] = {1024, 32768, 19200000};
+static const int clk_freq_hz_hi_res[NUM_PWM_HI_RES_CLK] = {1024, 32768, 19200000, 76800000};
+/* clk_period_ns = NSEC_PER_SEC / clk_freq_hz */
+static const int clk_period_ns[NUM_PWM_CLK] = {976562, 30517, 52};
+static const int clk_period_ns_hi_res[NUM_PWM_HI_RES_CLK] = {976562, 30517, 52, 13};
 static const int clk_prediv[NUM_CLK_PREDIV] = {1, 3, 5, 6};
 static const int pwm_exponent[NUM_PWM_EXP] = {0, 1, 2, 3, 4, 5, 6, 7};
 
@@ -180,6 +199,7 @@ struct qpnp_lpg_channel {
 	struct qpnp_lpg_chip		*chip;
 	struct lpg_pwm_config		pwm_config;
 	struct lpg_ramp_config		ramp_config;
+	enum pwm_output_type		output_type;
 	u32				lpg_idx;
 	u32				reg_base;
 	u32				max_pattern_length;
@@ -187,12 +207,13 @@ struct qpnp_lpg_channel {
 	u8				src_sel;
 	u8				subtype;
 	bool				lut_written;
+	bool				enable_pfm;
 	u64				current_period_ns;
 	u64				current_duty_ns;
 };
 
 struct qpnp_lpg_chip {
-	struct pwm_chip		pwm_chip;
+	struct pwm_chip		*pwm_chip;
 	struct regmap		*regmap;
 	struct device		*dev;
 	struct qpnp_lpg_channel	*lpgs;
@@ -373,8 +394,7 @@ static struct qpnp_lpg_channel *pwm_dev_to_qpnp_lpg(struct pwm_chip *pwm_chip,
 				struct pwm_device *pwm)
 {
 
-	struct qpnp_lpg_chip *chip = container_of(pwm_chip,
-			struct qpnp_lpg_chip, pwm_chip);
+	struct qpnp_lpg_chip *chip = pwmchip_get_drvdata(pwm_chip);
 	u32 hw_idx = pwm->hwpwm;
 
 	if (hw_idx >= chip->num_lpgs) {
@@ -418,10 +438,18 @@ static int qpnp_lpg_set_pwm_config(struct qpnp_lpg_channel *lpg)
 	u8 val, mask, shift;
 	int pwm_size_idx, pwm_clk_idx, prediv_idx, clk_exp_idx;
 
-	pwm_size_idx = __find_index_in_array(lpg->pwm_config.pwm_size,
-			pwm_size, ARRAY_SIZE(pwm_size));
-	pwm_clk_idx = __find_index_in_array(lpg->pwm_config.pwm_clk,
-			clk_freq_hz, ARRAY_SIZE(clk_freq_hz));
+	if (lpg->subtype == SUBTYPE_HI_RES_PWM) {
+		pwm_size_idx = __find_index_in_array(lpg->pwm_config.pwm_size,
+				pwm_hi_res_size, ARRAY_SIZE(pwm_hi_res_size));
+		pwm_clk_idx = __find_index_in_array(lpg->pwm_config.pwm_clk,
+				clk_freq_hz_hi_res, ARRAY_SIZE(clk_freq_hz_hi_res));
+	} else {
+		pwm_size_idx = __find_index_in_array(lpg->pwm_config.pwm_size,
+				pwm_size, ARRAY_SIZE(pwm_size));
+		pwm_clk_idx = __find_index_in_array(lpg->pwm_config.pwm_clk,
+				clk_freq_hz, ARRAY_SIZE(clk_freq_hz));
+	}
+
 	prediv_idx = __find_index_in_array(lpg->pwm_config.prediv,
 			clk_prediv, ARRAY_SIZE(clk_prediv));
 	clk_exp_idx = __find_index_in_array(lpg->pwm_config.clk_exp,
@@ -435,14 +463,16 @@ static int qpnp_lpg_set_pwm_config(struct qpnp_lpg_channel *lpg)
 	pwm_clk_idx += 1;
 	if (lpg->subtype == SUBTYPE_PWM) {
 		shift = LPG_PWM_SIZE_PWM_SHIFT;
-		mask = LPG_PWM_SIZE_PWM_MASK;
+		mask = LPG_PWM_SIZE_PWM_MASK | LPG_PWM_CLK_FREQ_SEL_MASK;
+	} else if (lpg->subtype == SUBTYPE_HI_RES_PWM) {
+		shift = LPG_PWM_SIZE_PWM_HI_RES_SHIFT;
+		mask = LPG_PWM_SIZE_PWM_HI_RES_MASK | LPG_PWM_HI_RES_CLK_FREQ_SEL_MASK;
 	} else {
 		shift = LPG_PWM_SIZE_LPG_SHIFT;
-		mask = LPG_PWM_SIZE_LPG_MASK;
+		mask = LPG_PWM_SIZE_LPG_MASK | LPG_PWM_CLK_FREQ_SEL_MASK;
 	}
 
 	val = pwm_size_idx << shift | pwm_clk_idx;
-	mask |= LPG_PWM_CLK_FREQ_SEL_MASK;
 	rc = qpnp_lpg_masked_write(lpg, REG_LPG_PWM_SIZE_CLK, mask, val);
 	if (rc < 0) {
 		dev_err(lpg->chip->dev, "Write LPG_PWM_SIZE_CLK failed, rc=%d\n",
@@ -463,7 +493,10 @@ static int qpnp_lpg_set_pwm_config(struct qpnp_lpg_channel *lpg)
 		return 0;
 
 	val = lpg->pwm_config.pwm_value >> 8;
-	mask = LPG_PWM_VALUE_MSB_MASK;
+	if (lpg->subtype == SUBTYPE_HI_RES_PWM)
+		mask = LPG_PWM_HI_RES_VALUE_MSB_MASK;
+	else
+		mask = LPG_PWM_VALUE_MSB_MASK;
 	rc = qpnp_lpg_masked_write(lpg, REG_LPG_PWM_VALUE_MSB, mask, val);
 	if (rc < 0) {
 		dev_err(lpg->chip->dev, "Write LPG_PWM_VALUE_MSB failed, rc=%d\n",
@@ -476,6 +509,70 @@ static int qpnp_lpg_set_pwm_config(struct qpnp_lpg_channel *lpg)
 	if (rc < 0) {
 		dev_err(lpg->chip->dev, "Write LPG_PWM_VALUE_LSB failed, rc=%d\n",
 							rc);
+		return rc;
+	}
+
+	val = LPG_PWM_VALUE_SYNC;
+	rc = qpnp_lpg_write(lpg, REG_LPG_PWM_SYNC, val);
+	if (rc < 0) {
+		dev_err(lpg->chip->dev, "Write LPG_PWM_SYNC failed, rc=%d\n",
+							rc);
+		return rc;
+	}
+
+	return rc;
+}
+
+static int qpnp_lpg_set_pfm_config(struct qpnp_lpg_channel *lpg)
+{
+	int rc;
+	u8 val, mask;
+	int pwm_clk_idx, clk_exp_idx;
+
+	if (lpg->subtype == SUBTYPE_HI_RES_PWM)
+		pwm_clk_idx = __find_index_in_array(lpg->pwm_config.pwm_clk,
+				clk_freq_hz_hi_res, ARRAY_SIZE(clk_freq_hz_hi_res));
+	else
+		pwm_clk_idx = __find_index_in_array(lpg->pwm_config.pwm_clk,
+				clk_freq_hz, ARRAY_SIZE(clk_freq_hz));
+
+	clk_exp_idx = __find_index_in_array(lpg->pwm_config.clk_exp,
+			pwm_exponent, ARRAY_SIZE(pwm_exponent));
+
+	if (pwm_clk_idx < 0 || clk_exp_idx < 0)
+		return -EINVAL;
+
+	/* pwm_clk_idx is 1 bit lower than the register value */
+	pwm_clk_idx += 1;
+
+	val = pwm_clk_idx;
+	if (lpg->subtype == SUBTYPE_HI_RES_PWM)
+		mask = LPG_PWM_HI_RES_CLK_FREQ_SEL_MASK;
+	else
+		mask = LPG_PWM_CLK_FREQ_SEL_MASK;
+
+	rc = qpnp_lpg_masked_write(lpg, REG_LPG_PWM_SIZE_CLK, mask, val);
+	if (rc < 0) {
+		dev_err(lpg->chip->dev, "Write LPG_PWM_SIZE_CLK failed, rc=%d\n",
+			rc);
+		return rc;
+	}
+
+	val = clk_exp_idx;
+	mask = LPG_PWM_FREQ_EXPONENT_MASK;
+	rc = qpnp_lpg_masked_write(lpg, REG_LPG_PWM_FREQ_PREDIV_CLK, mask, val);
+	if (rc < 0) {
+		dev_err(lpg->chip->dev, "Write LPG_PWM_FREQ_PREDIV_CLK failed, rc=%d\n",
+			rc);
+		return rc;
+	}
+
+	val = lpg->pwm_config.pwm_value;
+	rc = qpnp_lpg_masked_write(lpg, REG_LPG_PWM_VALUE_LSB,
+				   LPG_PWM_VALUE_LSB_MASK, val);
+	if (rc < 0) {
+		dev_err(lpg->chip->dev, "Write LPG_PWM_VALUE_LSB failed, rc=%d\n",
+			rc);
 		return rc;
 	}
 
@@ -586,11 +683,36 @@ static int qpnp_lpg_set_sdam_ramp_config(struct qpnp_lpg_channel *lpg)
 	val = 0;
 	if (ramp->pattern_repeat)
 		val |= SDAM_PATTERN_LOOP_ENABLE;
+	if (ramp->pause_hi_count) {
+		val |= SDAM_PATTERN_EN_PAUSE_START;
+		mask |= SDAM_PATTERN_EN_PAUSE_START;
+	}
+	if (ramp->pause_lo_count) {
+		val |= SDAM_PATTERN_EN_PAUSE_END;
+		mask |= SDAM_PATTERN_EN_PAUSE_END;
+	}
 
 	rc = qpnp_lpg_sdam_masked_write(lpg, addr, mask, val);
 	if (rc < 0) {
 		dev_err(lpg->chip->dev, "Write SDAM_REG_PATTERN_CONFIG failed, rc=%d\n",
 					rc);
+		return rc;
+	}
+
+	/* Set PAUSE HI and LO */
+	rc = qpnp_lpg_sdam_write(lpg, SDAM_PAUSE_START_MULTIPLIER_OFFSET,
+				 ramp->pause_hi_count);
+	if (rc < 0) {
+		dev_err(lpg->chip->dev, "Write SDAM_REG_PAUSE_START_MULTIPLIER failed, rc=%d\n",
+			rc);
+		return rc;
+	}
+
+	rc = qpnp_lpg_sdam_write(lpg, SDAM_PAUSE_END_MULTIPLIER_OFFSET,
+				 ramp->pause_lo_count);
+	if (rc < 0) {
+		dev_err(lpg->chip->dev, "Write SDAM_REG_PAUSE_END_MULTIPLIER failed, rc=%d\n",
+			rc);
 		return rc;
 	}
 
@@ -742,18 +864,19 @@ static int qpnp_lpg_set_ramp_config(struct qpnp_lpg_channel *lpg)
 	return rc;
 }
 
-static void __qpnp_lpg_calc_pwm_period(u64 period_ns,
+static int __qpnp_lpg_calc_pwm_period(u64 period_ns,
 			struct lpg_pwm_config *pwm_config)
 {
 	struct qpnp_lpg_channel *lpg = container_of(pwm_config,
 			struct qpnp_lpg_channel, pwm_config);
-	struct lpg_pwm_config configs[NUM_PWM_SIZE];
+	struct lpg_pwm_config configs[NUM_PWM_HI_RES_SIZE];
 	int i, j, m, n;
 	u64 tmp1, tmp2;
 	u64 clk_period_ns = 0, pwm_clk_period_ns;
 	u64 clk_delta_ns = U64_MAX, min_clk_delta_ns = U64_MAX;
 	u64 pwm_period_delta = U64_MAX, min_pwm_period_delta = U64_MAX;
-	int pwm_size_step;
+	int pwm_size_step, clk_len, pwm_size_len;
+	const int *pwm_size_arr, *clk_freq_hz_arr;
 
 	/*
 	 *              (2^pwm_size) * (2^pwm_exp) * prediv * NSEC_PER_SEC
@@ -762,20 +885,34 @@ static void __qpnp_lpg_calc_pwm_period(u64 period_ns,
 	 *
 	 * Searching the closest settings for the requested PWM period.
 	 */
-	if (lpg->chip->use_sdam)
+	if (lpg->subtype == SUBTYPE_HI_RES_PWM) {
+		pwm_size_arr = pwm_hi_res_size;
+		pwm_size_len = NUM_PWM_HI_RES_SIZE;
+		clk_freq_hz_arr = clk_freq_hz_hi_res;
+		clk_len = NUM_PWM_HI_RES_CLK;
+	} else {
+		pwm_size_arr = pwm_size;
+		pwm_size_len = NUM_PWM_SIZE;
+		clk_freq_hz_arr = clk_freq_hz;
+		clk_len = NUM_PWM_CLK;
+	}
+
+	if (lpg->chip->use_sdam) {
 		/* SDAM pattern control can only use 9 bit resolution */
 		n = 1;
+		pwm_size_len = 2;
+	}
 	else
 		n = 0;
-	for (; n < ARRAY_SIZE(pwm_size); n++) {
-		pwm_clk_period_ns = period_ns >> pwm_size[n];
-		for (i = ARRAY_SIZE(clk_freq_hz) - 1; i >= 0; i--) {
-			for (j = 0; j < ARRAY_SIZE(clk_prediv); j++) {
+	for (; n < pwm_size_len; n++) {
+		pwm_clk_period_ns = period_ns >> pwm_size_arr[n];
+		for (i = clk_len - 1; i >= 0; i--) {
+			for (j = 0; j < clk_len; j++) {
 				for (m = 0; m < ARRAY_SIZE(pwm_exponent); m++) {
 					tmp1 = 1 << pwm_exponent[m];
 					tmp1 *= clk_prediv[j];
 					tmp2 = NSEC_PER_SEC;
-					do_div(tmp2, clk_freq_hz[i]);
+					do_div(tmp2, clk_freq_hz_arr[i]);
 
 					clk_period_ns = tmp1 * tmp2;
 
@@ -789,13 +926,13 @@ static void __qpnp_lpg_calc_pwm_period(u64 period_ns,
 						min_clk_delta_ns
 							= clk_delta_ns;
 						configs[n].pwm_clk
-							= clk_freq_hz[i];
+							= clk_freq_hz_arr[i];
 						configs[n].prediv
 							= clk_prediv[j];
 						configs[n].clk_exp
 							= pwm_exponent[m];
 						configs[n].pwm_size
-							= pwm_size[n];
+							= pwm_size_arr[n];
 						configs[n].best_period_ns
 							= clk_period_ns;
 					}
@@ -803,9 +940,9 @@ static void __qpnp_lpg_calc_pwm_period(u64 period_ns,
 			}
 		}
 
-		configs[n].best_period_ns *= 1 << pwm_size[n];
+		configs[n].best_period_ns *= 1 << pwm_size_arr[n];
 		/* Find the closest setting for PWM period */
-		pwm_period_delta = min_clk_delta_ns << pwm_size[n];
+		pwm_period_delta = min_clk_delta_ns << pwm_size_arr[n];
 		if (pwm_period_delta < min_pwm_period_delta) {
 			min_pwm_period_delta = pwm_period_delta;
 			memcpy(pwm_config, &configs[n],
@@ -814,12 +951,12 @@ static void __qpnp_lpg_calc_pwm_period(u64 period_ns,
 	}
 
 	/* Larger PWM size can achieve better resolution for PWM duty */
-	for (n = ARRAY_SIZE(pwm_size) - 1; n > 0; n--) {
-		if (pwm_config->pwm_size >= pwm_size[n])
+	for (n = pwm_size_len - 1; n > 0; n--) {
+		if (pwm_config->pwm_size >= pwm_size_arr[n])
 			break;
-		pwm_size_step = pwm_size[n] - pwm_config->pwm_size;
+		pwm_size_step = pwm_size_arr[n] - pwm_config->pwm_size;
 		if (pwm_config->clk_exp >= pwm_size_step) {
-			pwm_config->pwm_size = pwm_size[n];
+			pwm_config->pwm_size = pwm_size_arr[n];
 			pwm_config->clk_exp -= pwm_size_step;
 		}
 	}
@@ -827,6 +964,8 @@ static void __qpnp_lpg_calc_pwm_period(u64 period_ns,
 			period_ns, pwm_config->pwm_clk, pwm_config->prediv,
 			pwm_config->clk_exp, pwm_config->pwm_size);
 	pr_debug("Actual period: %lluns\n", pwm_config->best_period_ns);
+
+	return 0;
 }
 
 static void __qpnp_lpg_calc_pwm_duty(u64 period_ns, u64 duty_ns,
@@ -844,6 +983,90 @@ static void __qpnp_lpg_calc_pwm_duty(u64 period_ns, u64 duty_ns,
 	pwm_config->pwm_value = pwm_value;
 }
 
+static int __qpnp_lpg_calc_pfm_period(u64 period_ns,
+				       struct lpg_pwm_config *pwm_config)
+{
+	struct qpnp_lpg_channel *lpg = container_of(pwm_config,
+			struct qpnp_lpg_channel, pwm_config);
+	int clk, exp, lsb, clk_len;
+	int best_clk = 0, best_exp = 0, best_lsb = -EINVAL;
+	u64 lsb_tmp, period_tmp, curr_p_err, last_p_err = 0;
+	u64 min_p_err = U64_MAX;
+	const int *clk_freq_hz_arr, *clk_period_ns_arr;
+
+	/*
+	 *               2 * (pwm_value_lsb + 1) * (2^pwm_exp) * NSEC_PER_SEC
+	 * pwm_period = ---------------------------------------------------
+	 *                               clk_freq_hz
+	 *
+	 * For each (clk, exp) solve above equation for pwm_value_lsb, and then
+	 * use this pwm_lsb to calculate pwm_period and compare with desired
+	 * period. Store the triplet values that yield the closest value to
+	 * desired period.
+	 */
+
+	if (lpg->subtype == SUBTYPE_HI_RES_PWM) {
+		clk_freq_hz_arr = clk_freq_hz_hi_res;
+		clk_period_ns_arr = clk_period_ns_hi_res;
+		clk_len = NUM_PWM_HI_RES_CLK;
+	} else {
+		clk_freq_hz_arr = clk_freq_hz;
+		clk_period_ns_arr = clk_period_ns;
+		clk_len = NUM_PWM_CLK;
+	}
+
+	for (clk = 0; clk < clk_len; clk++) {
+		last_p_err = U64_MAX;
+		for (exp = 0; exp < NUM_PWM_EXP; exp++) {
+			lsb_tmp = div_u64(period_ns, clk_period_ns_arr[clk]);
+			lsb_tmp >>= (exp + 1);
+			lsb = lsb_tmp - 1;
+			if (lsb >= 0 && lsb <= U8_MAX) {
+				period_tmp = (lsb + 1);
+				period_tmp <<= (exp + 1);
+				period_tmp *= clk_period_ns_arr[clk];
+				curr_p_err = abs(period_ns - period_tmp);
+
+				if (curr_p_err < min_p_err) {
+					min_p_err = curr_p_err;
+
+					/* Closest settings found! Save them. */
+					best_clk = clk;
+					best_exp = exp;
+					best_lsb = lsb;
+					/*
+					 * No need to set pwm_size or prediv in
+					 * `struct pwm_config` as they are
+					 * no-ops in PFM mode.
+					 */
+					pwm_config->best_period_ns = period_tmp;
+				}
+
+				if (curr_p_err > last_p_err)
+					/* No need to iterate further */
+					break;
+				last_p_err = curr_p_err;
+			}
+		}
+	}
+
+	if (best_lsb < 0) {
+		pr_err("Cannot generate %llu ns\n", period_ns);
+		return -EINVAL;
+	}
+
+	pwm_config->pwm_clk = clk_freq_hz_arr[best_clk];
+	pwm_config->clk_exp = pwm_exponent[best_exp];
+	pwm_config->pwm_value = best_lsb;
+
+	pr_debug("PFM setting for period_ns %llu: pwm_clk = %d Hz, exponent = %d, pwm_val_lsb = %d\n",
+			period_ns, pwm_config->pwm_clk,
+			pwm_config->clk_exp, pwm_config->pwm_value);
+	pr_debug("Actual PFM period: %llu ns\n", pwm_config->best_period_ns);
+
+	return 0;
+}
+
 static int qpnp_lpg_config(struct qpnp_lpg_channel *lpg,
 		u64 duty_ns, u64 period_ns)
 {
@@ -856,30 +1079,45 @@ static int qpnp_lpg_config(struct qpnp_lpg_channel *lpg,
 	}
 
 	if (period_ns != lpg->current_period_ns) {
-		__qpnp_lpg_calc_pwm_period(period_ns, &lpg->pwm_config);
+		if (lpg->enable_pfm) {
+			rc = __qpnp_lpg_calc_pfm_period(period_ns,
+							&lpg->pwm_config);
+			if (rc)
+				return rc;
+		} else {
+			rc = __qpnp_lpg_calc_pwm_period(period_ns,
+							&lpg->pwm_config);
+			if (rc)
+				return rc;
 
-		/* program LUT if PWM period is changed */
-		if (lpg->src_sel == LUT_PATTERN) {
-			rc = qpnp_lpg_set_lut_pattern(lpg,
+			/* program LUT if PWM period is changed */
+			if (lpg->src_sel == LUT_PATTERN) {
+				rc = qpnp_lpg_set_lut_pattern(lpg,
 					lpg->ramp_config.pattern,
 					lpg->ramp_config.pattern_length);
-			if (rc < 0) {
-				dev_err(lpg->chip->dev, "set LUT pattern failed for LPG%d, rc=%d\n",
-						lpg->lpg_idx, rc);
-				return rc;
+				if (rc < 0) {
+					dev_err(lpg->chip->dev, "set LUT pattern failed for LPG%d, rc=%d\n",
+							lpg->lpg_idx, rc);
+					return rc;
+				}
+				lpg->lut_written = true;
 			}
-			lpg->lut_written = true;
 		}
 	}
 
-	if (period_ns != lpg->current_period_ns ||
-			duty_ns != lpg->current_duty_ns)
+	/* Don't calculate duty cycle for PFM as it is fixed at 50% */
+	if ((period_ns != lpg->current_period_ns ||
+		duty_ns != lpg->current_duty_ns) && !lpg->enable_pfm)
 		__qpnp_lpg_calc_pwm_duty(period_ns, duty_ns, &lpg->pwm_config);
 
-	rc = qpnp_lpg_set_pwm_config(lpg);
+	if (lpg->enable_pfm)
+		rc = qpnp_lpg_set_pfm_config(lpg);
+	else
+		rc = qpnp_lpg_set_pwm_config(lpg);
+
 	if (rc < 0) {
-		dev_err(lpg->chip->dev, "Config PWM failed for channel %d, rc=%d\n",
-						lpg->lpg_idx, rc);
+		dev_err(lpg->chip->dev, "Config %s failed for channel %d, rc=%d\n",
+			lpg->enable_pfm ? "PFM" : "PWM", lpg->lpg_idx, rc);
 		return rc;
 	}
 
@@ -896,7 +1134,7 @@ static int qpnp_lpg_pwm_config(struct pwm_chip *pwm_chip,
 
 	lpg = pwm_dev_to_qpnp_lpg(pwm_chip, pwm);
 	if (lpg == NULL) {
-		dev_err(pwm_chip->dev, "lpg not found\n");
+		dev_err(pwmchip_parent(pwm_chip), "lpg not found\n");
 		return -ENODEV;
 	}
 
@@ -1038,8 +1276,8 @@ static int qpnp_lpg_pwm_src_enable(struct qpnp_lpg_channel *lpg, bool en)
 			if (chip->lpg_group[i] == 0)
 				break;
 			lpg_idx = chip->lpg_group[i] - 1;
-			pwm = &chip->pwm_chip.pwms[lpg_idx];
-			if ((pwm_get_output_type(pwm) == PWM_OUTPUT_MODULATED)
+			pwm = &chip->pwm_chip->pwms[lpg_idx];
+			if ((lpg->output_type == PWM_OUTPUT_MODULATED)
 						&& pwm_is_enabled(pwm)) {
 				rc = qpnp_lpg_masked_write(&chip->lpgs[lpg_idx],
 						REG_LPG_ENABLE_CONTROL,
@@ -1066,17 +1304,22 @@ static int qpnp_lpg_pwm_src_enable(struct qpnp_lpg_channel *lpg, bool en)
 	return rc;
 }
 
-static int qpnp_lpg_pwm_set_output_type(struct pwm_chip *pwm_chip,
-		struct pwm_device *pwm, enum pwm_output_type output_type)
+int qpnp_lpg_pwm_set_output_type(struct pwm_device *pwm,
+				enum pwm_output_type output_type)
 {
 	struct qpnp_lpg_channel *lpg;
 	enum lpg_src src_sel;
 	int rc;
 	bool is_enabled;
 
-	lpg = pwm_dev_to_qpnp_lpg(pwm_chip, pwm);
+	if (!pwm) {
+		pr_err("pwm cannot be NULL\n");
+		return -ENODEV;
+	}
+
+	lpg = pwm_dev_to_qpnp_lpg(pwm->chip, pwm);
 	if (lpg == NULL) {
-		dev_err(pwm_chip->dev, "lpg not found\n");
+		dev_err(pwmchip_parent(pwm->chip), "lpg not found\n");
 		return -ENODEV;
 	}
 
@@ -1084,6 +1327,9 @@ static int qpnp_lpg_pwm_set_output_type(struct pwm_chip *pwm_chip,
 		pr_debug("lpg%d only support PWM mode\n", lpg->lpg_idx);
 		return 0;
 	}
+
+	if (output_type == lpg->output_type)
+		return 0;
 
 	src_sel = (output_type == PWM_OUTPUT_MODULATED) ?
 				LUT_PATTERN : PWM_VALUE;
@@ -1101,7 +1347,7 @@ static int qpnp_lpg_pwm_set_output_type(struct pwm_chip *pwm_chip,
 		 */
 		rc = qpnp_lpg_pwm_src_enable(lpg, false);
 		if (rc < 0) {
-			dev_err(pwm_chip->dev, "Enable PWM output failed for channel %d, rc=%d\n",
+			dev_err(pwmchip_parent(pwm->chip), "Enable PWM output failed for channel %d, rc=%d\n",
 					lpg->lpg_idx, rc);
 			return rc;
 		}
@@ -1123,7 +1369,7 @@ static int qpnp_lpg_pwm_set_output_type(struct pwm_chip *pwm_chip,
 
 		rc = qpnp_lpg_set_ramp_config(lpg);
 		if (rc < 0) {
-			dev_err(pwm_chip->dev, "Config LPG%d ramping failed, rc=%d\n",
+			dev_err(pwmchip_parent(pwm->chip), "Config LPG%d ramping failed, rc=%d\n",
 					lpg->lpg_idx, rc);
 			return rc;
 		}
@@ -1134,21 +1380,47 @@ static int qpnp_lpg_pwm_set_output_type(struct pwm_chip *pwm_chip,
 	if (is_enabled) {
 		rc = qpnp_lpg_set_pwm_config(lpg);
 		if (rc < 0) {
-			dev_err(pwm_chip->dev, "Config PWM failed for channel %d, rc=%d\n",
+			dev_err(pwmchip_parent(pwm->chip), "Config PWM failed for channel %d, rc=%d\n",
 							lpg->lpg_idx, rc);
 			return rc;
 		}
 
 		rc = qpnp_lpg_pwm_src_enable(lpg, true);
 		if (rc < 0) {
-			dev_err(pwm_chip->dev, "Enable PWM output failed for channel %d, rc=%d\n",
+			dev_err(pwmchip_parent(pwm->chip), "Enable PWM output failed for channel %d, rc=%d\n",
 					lpg->lpg_idx, rc);
 			return rc;
 		}
 	}
 
+	lpg->output_type = output_type;
+
 	return 0;
 }
+EXPORT_SYMBOL(qpnp_lpg_pwm_set_output_type);
+
+int qpnp_lpg_pwm_get_output_types_supported(struct pwm_device *pwm)
+{
+	enum pwm_output_type type = PWM_OUTPUT_FIXED;
+	struct qpnp_lpg_channel *lpg;
+
+	if (!pwm) {
+		pr_err("pwm cannot be NULL\n");
+		return -ENODEV;
+	}
+
+	lpg = pwm_dev_to_qpnp_lpg(pwm->chip, pwm);
+	if (lpg == NULL) {
+		dev_err(pwmchip_parent(pwm->chip), "lpg not found\n");
+		return -ENODEV;
+	}
+
+	if (lpg->chip->lut != NULL)
+		type |= PWM_OUTPUT_MODULATED;
+
+	return type;
+}
+EXPORT_SYMBOL(qpnp_lpg_pwm_get_output_types_supported);
 
 static int qpnp_lpg_pwm_enable(struct pwm_chip *pwm_chip,
 				struct pwm_device *pwm)
@@ -1158,7 +1430,7 @@ static int qpnp_lpg_pwm_enable(struct pwm_chip *pwm_chip,
 
 	lpg = pwm_dev_to_qpnp_lpg(pwm_chip, pwm);
 	if (lpg == NULL) {
-		dev_err(pwm_chip->dev, "lpg not found\n");
+		dev_err(pwmchip_parent(pwm_chip), "lpg not found\n");
 		return -ENODEV;
 	}
 
@@ -1184,7 +1456,7 @@ static int qpnp_lpg_pwm_enable(struct pwm_chip *pwm_chip,
 
 	rc = qpnp_lpg_pwm_src_enable(lpg, true);
 	if (rc < 0)
-		dev_err(pwm_chip->dev, "Enable PWM output failed for channel %d, rc=%d\n",
+		dev_err(pwmchip_parent(pwm_chip), "Enable PWM output failed for channel %d, rc=%d\n",
 						lpg->lpg_idx, rc);
 
 	return rc;
@@ -1198,13 +1470,13 @@ static void qpnp_lpg_pwm_disable(struct pwm_chip *pwm_chip,
 
 	lpg = pwm_dev_to_qpnp_lpg(pwm_chip, pwm);
 	if (lpg == NULL) {
-		dev_err(pwm_chip->dev, "lpg not found\n");
+		dev_err(pwmchip_parent(pwm_chip), "lpg not found\n");
 		return;
 	}
 
 	rc = qpnp_lpg_pwm_src_enable(lpg, false);
 	if (rc < 0) {
-		dev_err(pwm_chip->dev, "Disable PWM output failed for channel %d, rc=%d\n",
+		dev_err(pwmchip_parent(pwm_chip), "Disable PWM output failed for channel %d, rc=%d\n",
 						lpg->lpg_idx, rc);
 		return;
 	}
@@ -1215,37 +1487,10 @@ static void qpnp_lpg_pwm_disable(struct pwm_chip *pwm_chip,
 							rc);
 }
 
-static int qpnp_lpg_pwm_output_types_supported(struct pwm_chip *pwm_chip,
-				struct pwm_device *pwm)
-{
-	enum pwm_output_type type = PWM_OUTPUT_FIXED;
-	struct qpnp_lpg_channel *lpg;
-
-	lpg = pwm_dev_to_qpnp_lpg(pwm_chip, pwm);
-	if (lpg == NULL) {
-		dev_err(pwm_chip->dev, "lpg not found\n");
-		return type;
-	}
-
-	if (lpg->chip->lut != NULL)
-		type |= PWM_OUTPUT_MODULATED;
-
-	return type;
-}
-
 static int qpnp_lpg_pwm_apply(struct pwm_chip *pwm_chip, struct pwm_device *pwm,
 		     const struct pwm_state *state)
 {
 	int rc;
-
-	if (state->output_type != pwm->state.output_type) {
-		rc = qpnp_lpg_pwm_set_output_type(pwm->chip, pwm,
-				state->output_type);
-		if (rc < 0)
-			return rc;
-
-		pwm->state.output_type = state->output_type;
-	}
 
 	if (state->period != pwm->state.period ||
 			state->duty_cycle != pwm->state.duty_cycle) {
@@ -1275,8 +1520,6 @@ static int qpnp_lpg_pwm_apply(struct pwm_chip *pwm_chip, struct pwm_device *pwm,
 
 static const struct pwm_ops qpnp_lpg_pwm_ops = {
 	.apply = qpnp_lpg_pwm_apply,
-	.get_output_type_supported = qpnp_lpg_pwm_output_types_supported,
-	.owner = THIS_MODULE,
 };
 
 static int qpnp_get_lpg_channels(struct qpnp_lpg_chip *chip, u32 *base)
@@ -1305,6 +1548,94 @@ static int qpnp_get_lpg_channels(struct qpnp_lpg_chip *chip, u32 *base)
 	}
 
 	return 0;
+}
+
+static int qpnp_lpg_parse_ramp_props_dt(struct device_node *node,
+					struct qpnp_lpg_chip *chip,
+					u32 lpg_chan_id, u32 max_count)
+{
+	int rc;
+	u32 tmp;
+	struct qpnp_lpg_channel *lpg;
+	struct lpg_ramp_config *ramp;
+
+	/* lpg channel id is indexed from 1 in hardware */
+	lpg = &chip->lpgs[lpg_chan_id - 1];
+	ramp = &lpg->ramp_config;
+
+	rc = of_property_read_u32(node, "qcom,ramp-step-ms", &tmp);
+	if (rc < 0) {
+		dev_err(chip->dev, "get qcom,ramp-step-ms failed for lpg%d, rc=%d\n",
+				lpg_chan_id, rc);
+		return rc;
+	}
+	ramp->step_ms = (u16)tmp;
+
+	rc = of_property_read_u32(node, "qcom,ramp-low-index", &tmp);
+	if (rc < 0) {
+		dev_err(chip->dev, "get qcom,ramp-low-index failed for lpg%d, rc=%d\n",
+				lpg_chan_id, rc);
+		return rc;
+	}
+	ramp->lo_idx = (u8)tmp;
+	if (ramp->lo_idx >= max_count) {
+		dev_err(chip->dev, "qcom,ramp-low-index should less than max %d\n",
+				max_count);
+		return -EINVAL;
+	}
+
+	rc = of_property_read_u32(node, "qcom,ramp-high-index", &tmp);
+	if (rc < 0) {
+		dev_err(chip->dev, "get qcom,ramp-high-index failed for lpg%d, rc=%d\n",
+				lpg_chan_id, rc);
+		return rc;
+	}
+	ramp->hi_idx = (u8)tmp;
+
+	if (ramp->hi_idx > max_count) {
+		dev_err(chip->dev, "qcom,ramp-high-index shouldn't exceed max %d\n",
+				max_count);
+		return -EINVAL;
+	}
+
+	if (chip->use_sdam && ramp->hi_idx <= ramp->lo_idx) {
+		dev_err(chip->dev, "high-index(%d) should be larger than low-index(%d) when SDAM used\n",
+				ramp->hi_idx, ramp->lo_idx);
+		return -EINVAL;
+	}
+
+	ramp->pattern_length = ramp->hi_idx - ramp->lo_idx + 1;
+	ramp->pattern = &chip->lut->pattern[ramp->lo_idx];
+	lpg->max_pattern_length = ramp->pattern_length;
+
+	ramp->pattern_repeat = of_property_read_bool(node,
+			"qcom,ramp-pattern-repeat");
+
+	ramp->pause_hi_count = 0;
+	rc = of_property_read_u32(node, "qcom,ramp-pause-hi-count", &tmp);
+	if (!rc) {
+		if (chip->use_sdam && tmp > SDAM_PAUSE_COUNT_MAX)
+			return -EINVAL;
+		ramp->pause_hi_count = (u8)tmp;
+	}
+
+	ramp->pause_lo_count = 0;
+	rc = of_property_read_u32(node, "qcom,ramp-pause-lo-count", &tmp);
+	if (!rc) {
+		if (chip->use_sdam && tmp > SDAM_PAUSE_COUNT_MAX)
+			return -EINVAL;
+		ramp->pause_lo_count = (u8)tmp;
+	}
+
+	if (chip->use_sdam)
+		return 0;
+
+	ramp->ramp_dir_low_to_hi = of_property_read_bool(node,
+			"qcom,ramp-from-low-to-high");
+
+	ramp->toggle =  of_property_read_bool(node, "qcom,ramp-toggle");
+
+	return rc;
 }
 
 static int qpnp_lpg_parse_pattern_dt(struct qpnp_lpg_chip *chip,
@@ -1367,6 +1698,12 @@ static int qpnp_lpg_parse_pattern_dt(struct qpnp_lpg_chip *chip,
 			return -EINVAL;
 		}
 
+		if (chip->lpgs[lpg_chan_id - 1].enable_pfm) {
+			dev_err(chip->dev, "Cannot configure ramp for PFM-enabled channel %d\n",
+					lpg_chan_id);
+			return -EINVAL;
+		}
+
 		if (chip->use_sdam) {
 			rc = of_property_read_u32(child,
 					"qcom,lpg-sdam-base",
@@ -1379,80 +1716,13 @@ static int qpnp_lpg_parse_pattern_dt(struct qpnp_lpg_chip *chip,
 			chip->lpgs[lpg_chan_id - 1].lpg_sdam_base = tmp;
 		}
 
-		/* lpg channel id is indexed from 1 in hardware */
-		lpg = &chip->lpgs[lpg_chan_id - 1];
-		ramp = &lpg->ramp_config;
-
-		rc = of_property_read_u32(child, "qcom,ramp-step-ms", &tmp);
-		if (rc < 0) {
-			dev_err(chip->dev, "get qcom,ramp-step-ms failed for lpg%d, rc=%d\n",
-					lpg_chan_id, rc);
+		rc = qpnp_lpg_parse_ramp_props_dt(child, chip, lpg_chan_id,
+						  max_count);
+		if (rc) {
+			dev_err(chip->dev, "Parsing ramp props failed for lpg%d, rc=%d\n",
+				lpg_chan_id, rc);
 			return rc;
 		}
-		ramp->step_ms = (u16)tmp;
-
-		rc = of_property_read_u32(child, "qcom,ramp-low-index", &tmp);
-		if (rc < 0) {
-			dev_err(chip->dev, "get qcom,ramp-low-index failed for lpg%d, rc=%d\n",
-						lpg_chan_id, rc);
-			return rc;
-		}
-		ramp->lo_idx = (u8)tmp;
-		if (ramp->lo_idx >= max_count) {
-			dev_err(chip->dev, "qcom,ramp-low-index should less than max %d\n",
-						max_count);
-			return -EINVAL;
-		}
-
-		rc = of_property_read_u32(child, "qcom,ramp-high-index", &tmp);
-		if (rc < 0) {
-			dev_err(chip->dev, "get qcom,ramp-high-index failed for lpg%d, rc=%d\n",
-						lpg_chan_id, rc);
-			return rc;
-		}
-		ramp->hi_idx = (u8)tmp;
-
-		if (ramp->hi_idx > max_count) {
-			dev_err(chip->dev, "qcom,ramp-high-index shouldn't exceed max %d\n",
-						max_count);
-			return -EINVAL;
-		}
-
-		if (chip->use_sdam && ramp->hi_idx <= ramp->lo_idx) {
-			dev_err(chip->dev, "high-index(%d) should be larger than low-index(%d) when SDAM used\n",
-						ramp->hi_idx, ramp->lo_idx);
-			return -EINVAL;
-		}
-
-		ramp->pattern_length = ramp->hi_idx - ramp->lo_idx + 1;
-		ramp->pattern = &chip->lut->pattern[ramp->lo_idx];
-		lpg->max_pattern_length = ramp->pattern_length;
-
-		ramp->pattern_repeat = of_property_read_bool(child,
-				"qcom,ramp-pattern-repeat");
-
-		if (chip->use_sdam)
-			continue;
-
-		rc = of_property_read_u32(child,
-				"qcom,ramp-pause-hi-count", &tmp);
-		if (rc < 0)
-			ramp->pause_hi_count = 0;
-		else
-			ramp->pause_hi_count = (u8)tmp;
-
-		rc = of_property_read_u32(child,
-				"qcom,ramp-pause-lo-count", &tmp);
-		if (rc < 0)
-			ramp->pause_lo_count = 0;
-		else
-			ramp->pause_lo_count = (u8)tmp;
-
-		ramp->ramp_dir_low_to_hi = of_property_read_bool(child,
-				"qcom,ramp-from-low-to-high");
-
-		ramp->toggle =  of_property_read_bool(child,
-				"qcom,ramp-toggle");
 	}
 
 	rc = of_property_count_elems_of_size(chip->dev->of_node,
@@ -1492,7 +1762,7 @@ static int qpnp_lpg_parse_pattern_dt(struct qpnp_lpg_chip *chip,
 	/*
 	 * The LPG channel in the same group should have the same ramping
 	 * configuration, so force to use the ramping configuration of the
-	 * 1st LPG channel in the group for sychronization.
+	 * 1st LPG channel in the group for synchronization.
 	 */
 	lpg = &chip->lpgs[chip->lpg_group[0] - 1];
 	ramp = &lpg->ramp_config;
@@ -1550,6 +1820,61 @@ err:
 	return rc;
 }
 
+static int qpnp_lpg_parse_pfm_support(struct qpnp_lpg_chip *chip)
+{
+	u32 chan_idx;
+	u32 num_pfm_channels;
+	u8 val;
+	int i, rc;
+
+	rc = of_property_count_elems_of_size(chip->dev->of_node,
+					     "qcom,pfm-chan-ids",
+					     sizeof(u32));
+	if (rc < 0)
+		return rc;
+
+	if (rc == 0 || rc > chip->num_lpgs)
+		return -EINVAL;
+
+	num_pfm_channels = rc;
+
+	for (i = 0; i < num_pfm_channels; i++) {
+		rc = of_property_read_u32_index(chip->dev->of_node,
+				"qcom,pfm-chan-ids", i, &chan_idx);
+		if (rc) {
+			dev_err(chip->dev, "Read pfm channel %d failed, rc=%d\n",
+					i, rc);
+			return -EINVAL;
+		}
+
+		if (chan_idx < 1 || chan_idx > chip->num_lpgs) {
+			dev_err(chip->dev, "pfm chan id %u is out of range 1~%d\n",
+					chan_idx, chip->num_lpgs);
+			return -EINVAL;
+		}
+
+		chan_idx--; /* zero-based indexing */
+
+		if (chip->lpgs[chan_idx].subtype == SUBTYPE_PWM ||
+			chip->lpgs[chan_idx].subtype == SUBTYPE_HI_RES_PWM) {
+			rc = qpnp_lpg_read(&chip->lpgs[chan_idx],
+					   REG_PWM_STATUS1, &val);
+			if (rc < 0) {
+				dev_err(chip->dev, "Read status1 failed, rc=%d\n",
+					rc);
+				return rc;
+			}
+
+			if (val & FM_MODE_PRESENT)
+				chip->lpgs[chan_idx].enable_pfm = true;
+			else
+				return -EOPNOTSUPP;
+		}
+	}
+
+	return rc;
+}
+
 #define DEFAULT_TICK_DURATION_US	7800
 static int qpnp_lpg_parse_dt(struct qpnp_lpg_chip *chip)
 {
@@ -1575,6 +1900,15 @@ static int qpnp_lpg_parse_dt(struct qpnp_lpg_chip *chip)
 				&chip->lpgs[i].subtype);
 		if (rc < 0) {
 			dev_err(chip->dev, "Read subtype failed, rc=%d\n", rc);
+			return rc;
+		}
+	}
+
+	if (of_find_property(chip->dev->of_node,
+				"qcom,pfm-chan-ids", NULL)) {
+		rc = qpnp_lpg_parse_pfm_support(chip);
+		if (rc < 0) {
+			dev_err(chip->dev, "PFM channels specified incorrectly\n");
 			return rc;
 		}
 	}
@@ -1611,7 +1945,7 @@ static int qpnp_lpg_parse_dt(struct qpnp_lpg_chip *chip)
 		}
 
 		chip->lut->ramp_step_tick_us = DEFAULT_TICK_DURATION_US;
-		of_property_read_u32(chip->dev->of_node, "qcom,tick-period-us",
+		of_property_read_u32(chip->dev->of_node, "qcom,tick-duration-us",
 				&chip->lut->ramp_step_tick_us);
 
 		rc = qpnp_lpg_parse_pattern_dt(chip, SDAM_LUT_COUNT_MAX);
@@ -1669,8 +2003,9 @@ static int qpnp_lpg_sdam_hw_init(struct qpnp_lpg_chip *chip)
 
 static int qpnp_lpg_probe(struct platform_device *pdev)
 {
-	int rc;
+	int rc, i;
 	struct qpnp_lpg_chip *chip;
+	struct qpnp_lpg_channel *lpg;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
 	if (!chip)
@@ -1699,13 +2034,38 @@ static int qpnp_lpg_probe(struct platform_device *pdev)
 		goto err_out;
 	}
 
-	dev_set_drvdata(chip->dev, chip);
-	chip->pwm_chip.dev = chip->dev;
-	chip->pwm_chip.base = -1;
-	chip->pwm_chip.npwm = chip->num_lpgs;
-	chip->pwm_chip.ops = &qpnp_lpg_pwm_ops;
+	for (i = 0; i < chip->num_lpgs; i++) {
+		lpg = &chip->lpgs[i];
+		lpg->output_type = PWM_OUTPUT_FIXED;
 
-	rc = pwmchip_add(&chip->pwm_chip);
+		if (chip->lut != NULL) {
+			rc = qpnp_lpg_pwm_src_enable(lpg, false);
+			if (rc < 0) {
+				dev_err(chip->dev, "Disable PWM output failed for channel %d, rc=%d\n",
+					lpg->lpg_idx, rc);
+				return rc;
+			}
+		}
+
+		if (lpg->enable_pfm) {
+			rc = qpnp_lpg_write(lpg, REG_PWM_FM_MODE,
+					FM_MODE_ENABLE);
+			if (rc < 0) {
+				dev_err(chip->dev, "Write fm_mode_enable failed, rc=%d\n",
+					rc);
+				return rc;
+			}
+		}
+	}
+
+	dev_set_drvdata(chip->dev, chip);
+	chip->pwm_chip = devm_pwmchip_alloc(chip->dev, chip->num_lpgs, 0);
+	if (IS_ERR(chip->pwm_chip))
+		return PTR_ERR(chip->pwm_chip);
+	pwmchip_set_drvdata(chip->pwm_chip, chip);
+	chip->pwm_chip->ops = &qpnp_lpg_pwm_ops;
+
+	rc = pwmchip_add(chip->pwm_chip);
 	if (rc < 0) {
 		dev_err(chip->dev, "Add pwmchip failed, rc=%d\n", rc);
 		goto err_out;
@@ -1717,21 +2077,83 @@ err_out:
 	return rc;
 }
 
-static int qpnp_lpg_remove(struct platform_device *pdev)
+static void qpnp_lpg_remove(struct platform_device *pdev)
 {
 	struct qpnp_lpg_chip *chip = dev_get_drvdata(&pdev->dev);
-	int rc = 0;
 
 	of_node_put(chip->pbs_dev_node);
-	rc = pwmchip_remove(&chip->pwm_chip);
-	if (rc < 0)
-		dev_err(chip->dev, "Remove pwmchip failed, rc=%d\n", rc);
-
+	pwmchip_remove(chip->pwm_chip);
 	mutex_destroy(&chip->bus_lock);
 	dev_set_drvdata(chip->dev, NULL);
-
-	return rc;
 }
+
+static int pwm_restore(struct device *dev)
+{
+	struct qpnp_lpg_chip *chip = dev_get_drvdata(dev);
+	struct qpnp_lpg_channel *lpg;
+	struct pwm_device *pwm = chip->pwm_chip->pwms;
+	int rc = 0, i;
+
+	pr_debug("Restoring from hibernation via pwm restore\n");
+	rc = qpnp_lpg_pwm_apply(chip->pwm_chip, pwm,
+				&pwm->state);
+	if (rc < 0)
+		return rc;
+
+	rc = qpnp_lpg_sdam_hw_init(chip);
+	if (rc < 0) {
+		dev_err(chip->dev, "SDAM HW init failed, rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	for (i = 0; i < chip->num_lpgs; i++) {
+		lpg = &chip->lpgs[i];
+		lpg->output_type = PWM_OUTPUT_FIXED;
+		if (lpg->enable_pfm) {
+			rc = qpnp_lpg_write(lpg, REG_PWM_FM_MODE,
+					FM_MODE_ENABLE);
+			if (rc < 0) {
+				dev_err(chip->dev, "Write fm_mode_enable failed, rc=%d\n",
+					rc);
+				return rc;
+			}
+		}
+	}
+
+	return 0;
+
+}
+static int pwm_freeze(struct device *dev)
+{
+	pr_debug("Entering hibernation via pwm freeze\n");
+	return 0;
+}
+
+static int pwm_suspend(struct device *dev)
+{
+	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
+		pr_debug("Entering Deepsleep via pwm suspend\n");
+		return pwm_freeze(dev);
+	}
+	return 0;
+}
+
+static int pwm_resume(struct device *dev)
+{
+	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
+		pr_debug("Resuming from Deepsleep via pwm resume\n");
+		return pwm_restore(dev);
+	}
+	return 0;
+}
+
+static const struct dev_pm_ops pwm_pm_ops = {
+	.freeze	= pwm_freeze,
+	.restore	= pwm_restore,
+	.suspend	= pwm_suspend,
+	.resume	= pwm_resume,
+};
 
 static const struct of_device_id qpnp_lpg_of_match[] = {
 	{ .compatible = "qcom,pwm-lpg",},
@@ -1742,6 +2164,7 @@ static struct platform_driver qpnp_lpg_driver = {
 	.driver		= {
 		.name		= "qcom,pwm-lpg",
 		.of_match_table	= qpnp_lpg_of_match,
+		.pm		= &pwm_pm_ops,
 	},
 	.probe		= qpnp_lpg_probe,
 	.remove		= qpnp_lpg_remove,

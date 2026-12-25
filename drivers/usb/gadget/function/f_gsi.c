@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/module.h>
@@ -19,11 +20,13 @@ static struct gsi_inst_status {
 	struct gsi_opts *opts;
 } inst_status[IPA_USB_MAX_TETH_PROT_SIZE];
 
-#define MAX_CDEV_INSTANCES		4
+#define MAX_CDEV_INSTANCES		3
 
 static int major;
 static struct class *gsi_class;
 static DEFINE_IDA(gsi_ida);
+static DECLARE_COMPLETION(wait_for_ipa_ready);
+struct ipa_usb_ops ipa_ops;
 
 /* Deregister misc device and free instance structures */
 static void gsi_inst_clean(struct gsi_opts *opts);
@@ -32,17 +35,40 @@ static int gsi_ctrl_send_notification(struct f_gsi *gsi);
 static struct gsi_ctrl_pkt *gsi_ctrl_pkt_alloc(unsigned int len, gfp_t flags);
 static void gsi_ctrl_pkt_free(struct gsi_ctrl_pkt *pkt);
 
+static int handle_reset_function(struct f_gsi *gsi, struct usb_request *req);
+static int handle_send_encapsulated_command(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length);
+static int handle_get_encapsulated_response(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length);
+static int handle_set_control_line_state(struct f_gsi *gsi, u16 w_value);
+static int handle_set_packet_filter(struct f_gsi *gsi, u16 w_value, u16 w_index, u16 w_length);
+static int handle_get_ntb_parameters(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length);
+static int handle_get_ntb_input_size(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length);
+static int handle_set_ntb_input_size(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length);
+static int handle_get_ntb_format(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length);
+static int handle_set_ntb_format(struct f_gsi *gsi, u16 w_value, u16 w_index, u16 w_length);
+static int handle_get_crc_mode(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length);
+static int handle_set_crc_mode(struct f_gsi *gsi, u16 w_value, u16 w_index, u16 w_length);
+static int gsi_complete_bind(struct f_gsi *gsi, struct usb_composite_dev *cdev,
+			struct gsi_function_bind_info *info);
+static int gsi_setup_notify_ep(struct f_gsi *gsi, struct usb_function *f,
+				struct usb_composite_dev *cdev);
+static int gsi_handle_data_alt(struct f_gsi *gsi, struct usb_function *f,
+				struct usb_composite_dev *cdev, unsigned int *alt);
+
+
 static inline bool usb_gsi_remote_wakeup_allowed(struct usb_function *f)
 {
-	bool remote_wakeup_allowed = false;
+	bool remote_wakeup_allowed = true;
 	struct f_gsi *gsi = func_to_gsi(f);
 
 	if (f->config->cdev->gadget->speed >= USB_SPEED_SUPER)
-		remote_wakeup_allowed =
-			 gsi->func_is_suspended ? gsi->func_wakeup_allowed : false;
-	else
-		remote_wakeup_allowed =
-			usb_get_remote_wakeup_status(f->config->cdev->gadget);
+		remote_wakeup_allowed = gsi->func_wakeup_allowed;
 
 	log_event_dbg("%s: remote_wakeup_allowed:%s", __func__,
 			(remote_wakeup_allowed ? "true" : "false"));
@@ -149,8 +175,6 @@ static int gsi_wakeup_host(struct f_gsi *gsi)
 		return -ENODEV;
 	}
 
-	gsi->rwake_inprogress = true;
-
 	/*
 	 * In Super-Speed mode, remote wakeup is not allowed for suspended
 	 * functions which have been disallowed by the host to issue Function
@@ -161,10 +185,11 @@ static int gsi_wakeup_host(struct f_gsi *gsi)
 	 * fully USB 3.0 compatible hosts.
 	 */
 	if ((gadget->speed >= USB_SPEED_SUPER) && (gsi->func_is_suspended)) {
+		ret = -EOPNOTSUPP;
+#if IS_ENABLED(CONFIG_USB_FUNC_WAKEUP_SUPPORTED)
 		log_event_dbg("%s: Calling usb_func_wakeup", __func__);
 		ret = usb_func_wakeup(func);
-		if (ret == -EAGAIN)
-			gsi->func_wakeup_pending = true;
+#endif
 	} else {
 		log_event_dbg("%s: Calling usb_gadget_wakeup", __func__);
 		ret = usb_gadget_wakeup(gadget);
@@ -175,15 +200,12 @@ static int gsi_wakeup_host(struct f_gsi *gsi)
 	else if (ret)
 		log_event_err("wakeup failed. ret=%d.", ret);
 
-	if (ret)
-		gsi->rwake_inprogress = false;
-
 	return ret;
 }
 
 static void gsi_rw_timer_func(struct timer_list *t)
 {
-	struct f_gsi *gsi = from_timer(gsi, t, gsi_rw_timer);
+	struct f_gsi *gsi = timer_container_of(gsi, t, gsi_rw_timer);
 
 	if (!atomic_read(&gsi->connected)) {
 		log_event_dbg("%s: gsi not connected.. bail-out\n", __func__);
@@ -204,29 +226,40 @@ static void gsi_rw_timer_func(struct timer_list *t)
 static struct f_gsi *get_connected_gsi(void)
 {
 	struct f_gsi *connected_gsi;
+	bool gsi_connected = false;
 	int i;
 
 	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++) {
-		if (inst_status[i].opts) {
+		if (inst_status[i].opts)
 			connected_gsi = inst_status[i].opts->gsi;
-			if (connected_gsi && atomic_read(&connected_gsi->connected))
-				return connected_gsi;
+		else
+			continue;
+
+		if (connected_gsi && atomic_read(&connected_gsi->connected)) {
+			gsi_connected = true;
+			break;
 		}
 	}
 
-	return NULL;
+	if (!gsi_connected)
+		connected_gsi = NULL;
+
+	return connected_gsi;
 }
 
 #define DEFAULT_RW_TIMER_INTERVAL 500 /* in ms */
 static ssize_t usb_gsi_rw_write(struct file *file,
 			const char __user *ubuf, size_t count, loff_t *ppos)
 {
-	struct f_gsi *gsi = NULL;
-	struct usb_function *func;
-	struct usb_gadget *gadget;
+	struct f_gsi *gsi;
 	u8 input;
-	int i;
 	int ret;
+
+	gsi = get_connected_gsi();
+	if (!gsi) {
+		log_event_dbg("%s: gsi not connected\n", __func__);
+		goto err;
+	}
 
 	if (ubuf == NULL) {
 		log_event_dbg("%s: buffer is Null.\n", __func__);
@@ -239,35 +272,23 @@ static ssize_t usb_gsi_rw_write(struct file *file,
 		goto err;
 	}
 
-	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++) {
-		gsi = NULL;
-		if (inst_status[i].opts)
-			gsi = inst_status[i].opts->gsi;
+	if (gsi->debugfs_rw_timer_enable == !!input) {
+		if (!!input)
+			log_event_dbg("%s: RW already enabled\n", __func__);
+		else
+			log_event_dbg("%s: RW already disabled\n", __func__);
+		goto err;
+	}
 
-		if (gsi && atomic_read(&gsi->connected)) {
-			func = &gsi->function;
-			gadget = func->config->cdev->gadget;
-			gsi->debugfs_rw_timer_enable = !!input;
-			if (gadget->speed >= USB_SPEED_SUPER &&
-					!gsi->func_is_suspended) {
-				gsi->debugfs_rw_timer_enable = 0;
-				del_timer_sync(&gsi->gsi_rw_timer);
-				continue;
-			}
+	gsi->debugfs_rw_timer_enable = !!input;
 
-			if (gsi->debugfs_rw_timer_enable) {
-				mod_timer(&gsi->gsi_rw_timer, jiffies +
-				  msecs_to_jiffies(gsi->gsi_rw_timer_interval));
-				log_event_dbg("%s: timer initialized\n",
-								__func__);
-			} else {
-				del_timer_sync(&gsi->gsi_rw_timer);
-				log_event_dbg("%s: timer deleted\n", __func__);
-			}
-
-			if (gadget->speed < USB_SPEED_SUPER)
-				break;
-		}
+	if (gsi->debugfs_rw_timer_enable) {
+		mod_timer(&gsi->gsi_rw_timer, jiffies +
+			  msecs_to_jiffies(gsi->gsi_rw_timer_interval));
+		log_event_dbg("%s: timer initialized\n", __func__);
+	} else {
+		timer_delete_sync(&gsi->gsi_rw_timer);
+		log_event_dbg("%s: timer deleted\n", __func__);
 	}
 
 err:
@@ -278,19 +299,14 @@ static int usb_gsi_rw_show(struct seq_file *s, void *unused)
 {
 
 	struct f_gsi *gsi;
-	int i;
-	u8 enable = 0;
 
-	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++) {
-		gsi = NULL;
-		if (inst_status[i].opts)
-			gsi = inst_status[i].opts->gsi;
-
-		if (gsi && atomic_read(&gsi->connected))
-			enable |= gsi->debugfs_rw_timer_enable;
+	gsi = get_connected_gsi();
+	if (!gsi) {
+		log_event_dbg("%s: gsi not connected\n", __func__);
+		return 0;
 	}
 
-	seq_printf(s, "%d\n", enable);
+	seq_printf(s, "%d\n", gsi->debugfs_rw_timer_enable);
 
 	return 0;
 }
@@ -312,10 +328,15 @@ static const struct file_operations fops_usb_gsi_rw = {
 static ssize_t usb_gsi_rw_timer_write(struct file *file,
 			const char __user *ubuf, size_t count, loff_t *ppos)
 {
-	struct f_gsi *gsi = NULL;
+	struct f_gsi *gsi;
 	u16 timer_val;
-	int i;
 	int ret;
+
+	gsi = get_connected_gsi();
+	if (!gsi) {
+		log_event_dbg("%s: gsi not connected\n", __func__);
+		goto err;
+	}
 
 	if (ubuf == NULL) {
 		log_event_dbg("%s: buffer is NULL.\n", __func__);
@@ -333,15 +354,7 @@ static ssize_t usb_gsi_rw_timer_write(struct file *file,
 		goto err;
 	}
 
-	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++) {
-		gsi = NULL;
-		if (inst_status[i].opts)
-			gsi = inst_status[i].opts->gsi;
-
-		if (gsi && atomic_read(&gsi->connected))
-			gsi->gsi_rw_timer_interval = timer_val;
-	}
-
+	gsi->gsi_rw_timer_interval = timer_val;
 err:
 	return count;
 }
@@ -399,9 +412,137 @@ static void usb_gsi_debugfs_exit(void)
 	debugfs_remove_recursive(debugfs.debugfs_root);
 }
 
+enum gsi_ncm_notify_state {
+	GSI_NCM_NOTIFY_NONE,		/* don't notify */
+	GSI_NCM_NOTIFY_CONNECT,		/* issue CONNECT next */
+	GSI_NCM_NOTIFY_SPEED,		/* issue SPEED_CHANGE next */
+};
+
+static inline unsigned int gsi_ncm_bitrate(struct usb_gadget *g)
+{
+	if (!g)
+		return 0;
+	else if (gadget_is_superspeed(g) && g->speed >= USB_SPEED_SUPER_PLUS)
+		return 4250000000U;
+	else if (gadget_is_superspeed(g) && g->speed == USB_SPEED_SUPER)
+		return 3750000000U;
+	else if (gadget_is_dualspeed(g) && g->speed == USB_SPEED_HIGH)
+		return 13 * 512 * 8 * 1000 * 8;
+	else
+		return 19 *  64 * 1 * 1000 * 8;
+}
+
+static void gsi_ncm_do_notify(struct f_gsi *gsi)
+{
+	struct usb_request		*req = gsi->ncm_notify_req;
+	struct usb_cdc_notification	*event;
+	struct usb_composite_dev	*cdev = gsi->function.config->cdev;
+	__le32				*data;
+	int				status;
+
+	/* notification already in flight? */
+	if (atomic_read(&gsi->ncm_notify_count))
+		return;
+
+	log_event_dbg("%s: notify state: %d", __func__, gsi->ncm_notify_state);
+	event = req->buf;
+	switch (gsi->ncm_notify_state) {
+	case GSI_NCM_NOTIFY_NONE:
+		return;
+
+	case GSI_NCM_NOTIFY_CONNECT:
+		event->bNotificationType = USB_CDC_NOTIFY_NETWORK_CONNECTION;
+		event->wValue = cpu_to_le16(1);
+		event->wLength = 0;
+		req->length = sizeof(*event);
+
+		gsi->ncm_notify_state = GSI_NCM_NOTIFY_NONE;
+		break;
+
+	case GSI_NCM_NOTIFY_SPEED:
+		event->bNotificationType = USB_CDC_NOTIFY_SPEED_CHANGE;
+		event->wValue = cpu_to_le16(0);
+		event->wLength = cpu_to_le16(8);
+		req->length = 16;
+
+		/* SPEED_CHANGE data is up/down speeds in bits/sec */
+		data = req->buf + sizeof(*event);
+		data[0] = cpu_to_le32(gsi_ncm_bitrate(cdev->gadget));
+		data[1] = data[0];
+
+		log_event_dbg("notify speed %u\n", gsi_ncm_bitrate(cdev->gadget));
+		gsi->ncm_notify_state = GSI_NCM_NOTIFY_CONNECT;
+		break;
+	}
+	event->bmRequestType = 0xA1;
+	event->wIndex = cpu_to_le16(gsi->ctrl_id);
+
+	atomic_inc(&gsi->ncm_notify_count);
+
+	/*
+	 * In double buffering if there is a space in FIFO,
+	 * completion callback can be called right after the call,
+	 * so unlocking
+	 */
+	spin_unlock(&gsi->c_port.lock);
+	status = usb_ep_queue(gsi->c_port.notify, req, GFP_ATOMIC);
+	spin_lock(&gsi->c_port.lock);
+	if (status < 0) {
+		atomic_dec(&gsi->ncm_notify_count);
+		log_event_err("%s: notify --> %d\n", __func__, status);
+	}
+}
+
 /*
- * Callback for when when network interface is up
- * and userspace is ready to answer DHCP requests,  or remote wakeup
+ * Context: ncm->lock held
+ */
+static void gsi_ncm_notify(struct f_gsi *gsi)
+{
+	/*
+	 * NOTE on most versions of Linux, host side cdc-ethernet
+	 * won't listen for notifications until its netdevice opens.
+	 * The first notification then sits in the FIFO for a long
+	 * time, and the second one is queued.
+	 *
+	 * If ncm_notify() is called before the second (CONNECT)
+	 * notification is sent, then it will reset to send the SPEED
+	 * notificaion again (and again, and again), but it's not a problem
+	 */
+	gsi->ncm_notify_state = GSI_NCM_NOTIFY_SPEED;
+	gsi_ncm_do_notify(gsi);
+}
+
+static void gsi_ncm_notify_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_gsi			*gsi = req->context;
+	struct usb_composite_dev	*cdev = gsi->function.config->cdev;
+	struct usb_cdc_notification	*event = req->buf;
+
+	spin_lock(&gsi->c_port.lock);
+	switch (req->status) {
+	case 0:
+		ERROR(cdev, "Notification %02x sent\n",
+		     event->bNotificationType);
+		atomic_dec(&gsi->ncm_notify_count);
+		break;
+	case -ECONNRESET:
+	case -ESHUTDOWN:
+		atomic_set(&gsi->ncm_notify_count, 0);
+		gsi->ncm_notify_state = GSI_NCM_NOTIFY_NONE;
+		break;
+	default:
+		ERROR(cdev, "event %02x --> %d\n",
+			event->bNotificationType, req->status);
+		atomic_dec(&gsi->ncm_notify_count);
+		break;
+	}
+	gsi_ncm_do_notify(gsi);
+	spin_unlock(&gsi->c_port.lock);
+}
+
+/*
+ * Callback for when network interface is up and userspace is ready
+ * to answer DHCP requests or remote wakeup.
  */
 static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 	void *driver_data)
@@ -457,6 +598,10 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 					&gsi->c_port.cpkt_resp_q);
 			spin_unlock(&gsi->c_port.lock);
 			gsi_ctrl_send_notification(gsi);
+		} else if (gsi->prot_id == IPA_USB_NCM) {
+			spin_lock(&gsi->c_port.lock);
+			gsi_ncm_notify(gsi);
+			spin_unlock(&gsi->c_port.lock);
 		}
 
 		/*
@@ -471,8 +616,7 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 		break;
 
 	case IPA_USB_REMOTE_WAKEUP:
-		if (!gsi->rwake_inprogress)
-			gsi_wakeup_host(gsi);
+		gsi_wakeup_host(gsi);
 		break;
 
 	case IPA_USB_SUSPEND_COMPLETED:
@@ -501,12 +645,8 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 	struct ipa_req_chan_out_params ipa_in_channel_out_params;
 	struct ipa_req_chan_out_params ipa_out_channel_out_params;
 
-	if (gsi->prot_id == IPA_USB_RMNET) {
-		d_port->in_request.use_tcm_mem = gsi->rmnet_use_tcm_mem;
-		/* override needed for moving from LLCC TCM to DDR memory */
-		d_port->in_request.buf_len = GSI_IN_RMNET_BUFF_SIZE;
-		d_port->in_request.num_bufs = GSI_NUM_IN_RMNET_BUFFERS;
-	}
+	log_event_dbg("IN: num_bufs:=%zu, buf_len=%zu\n",
+		d_port->in_request.num_bufs, d_port->in_request.buf_len);
 
 	ret = usb_gsi_ep_op(d_port->in_ep, &d_port->in_request,
 			GSI_EP_OP_PREPARE_TRBS);
@@ -515,9 +655,6 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 				__func__, ret);
 		return ret;
 	}
-
-	log_event_dbg("IN: num_bufs:=%zu, buf_len=%zu\n",
-		d_port->in_request.num_bufs, d_port->in_request.buf_len);
 
 	ret = usb_gsi_ep_op(d_port->in_ep, &d_port->in_request,
 			GSI_EP_OP_STARTXFER);
@@ -536,16 +673,12 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 			GSI_EP_OP_GET_CH_INFO);
 
 	log_event_dbg("%s: USB GSI IN OPS Completed", __func__);
-	in_params->client =
-		(gsi->prot_id != IPA_USB_DIAG) ? IPA_CLIENT_USB_CONS :
-						IPA_CLIENT_USB_DPL_CONS;
-	in_params->ipa_ep_cfg.mode.mode = IPA_BASIC;
 	in_params->teth_prot = gsi->prot_id;
 	in_params->gevntcount_low_addr =
 		gsi_channel_info.gevntcount_low_addr;
 	in_params->gevntcount_hi_addr =
 		gsi_channel_info.gevntcount_hi_addr;
-	in_params->dir = GSI_CHAN_DIR_FROM_GSI;
+	in_params->dir = CHAN_DIR_FROM_GSI;
 	in_params->xfer_ring_len = gsi_channel_info.xfer_ring_len;
 	in_params->xfer_scratch.last_trb_addr_iova =
 					gsi_channel_info.last_trb_addr;
@@ -593,14 +726,12 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 		usb_gsi_ep_op(d_port->out_ep, (void *)&gsi_channel_info,
 				GSI_EP_OP_GET_CH_INFO);
 		log_event_dbg("%s: USB GSI OUT OPS Completed", __func__);
-		out_params->client = IPA_CLIENT_USB_PROD;
-		out_params->ipa_ep_cfg.mode.mode = IPA_BASIC;
 		out_params->teth_prot = gsi->prot_id;
 		out_params->gevntcount_low_addr =
 			gsi_channel_info.gevntcount_low_addr;
 		out_params->gevntcount_hi_addr =
 			gsi_channel_info.gevntcount_hi_addr;
-		out_params->dir = GSI_CHAN_DIR_TO_GSI;
+		out_params->dir = CHAN_DIR_TO_GSI;
 		out_params->xfer_ring_len =
 			gsi_channel_info.xfer_ring_len;
 		out_params->xfer_ring_base_addr_iova =
@@ -654,7 +785,7 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 				sizeof(ipa_out_channel_out_params));
 
 	log_event_dbg("%s: Calling xdci_connect", __func__);
-	ret = ipa_usb_xdci_connect(out_params, in_params,
+	ret = d_port->ipa_ops->xdci_connect(out_params, in_params,
 					&ipa_out_channel_out_params,
 					&ipa_in_channel_out_params,
 					conn_params);
@@ -725,10 +856,10 @@ static void ipa_data_path_enable(struct gsi_data_port *d_port)
 		usb_gsi_ep_op(gsi->d_port.out_ep,
 				&gsi->d_port.out_request,
 				GSI_EP_OP_STORE_DBL_INFO);
-	}
 
-	usb_gsi_ep_op(gsi->d_port.in_ep, &gsi->d_port.in_request,
+		usb_gsi_ep_op(gsi->d_port.out_ep, &gsi->d_port.out_request,
 				GSI_EP_OP_ENABLE_GSI);
+	}
 
 	/* Unblock doorbell to GSI */
 	usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
@@ -769,7 +900,7 @@ static void ipa_disconnect_channel(struct gsi_data_port *d_port)
 
 	log_event_dbg("%s: Calling xdci_disconnect", __func__);
 
-	ret = ipa_usb_xdci_disconnect(gsi->d_port.out_channel_handle,
+	ret = d_port->ipa_ops->xdci_disconnect(gsi->d_port.out_channel_handle,
 			gsi->d_port.in_channel_handle, gsi->prot_id);
 	if (ret)
 		log_event_err("%s: IPA disconnect failed %d",
@@ -781,13 +912,17 @@ static void ipa_disconnect_channel(struct gsi_data_port *d_port)
 	gsi->d_port.in_channel_handle = -EINVAL;
 	gsi->d_port.out_channel_handle = -EINVAL;
 
-	if (gsi->d_port.in_ep)
+	if (gsi->d_port.in_ep) {
 		usb_gsi_ep_op(gsi->d_port.in_ep, &gsi->d_port.in_request,
 							GSI_EP_OP_FREE_TRBS);
+		msm_ep_set_mode(gsi->d_port.in_ep, USB_EP_NONE);
+	}
 
-	if (gsi->d_port.out_ep)
+	if (gsi->d_port.out_ep) {
 		usb_gsi_ep_op(gsi->d_port.out_ep, &gsi->d_port.out_request,
 							GSI_EP_OP_FREE_TRBS);
+		msm_ep_set_mode(gsi->d_port.out_ep, USB_EP_NONE);
+	}
 }
 
 static int ipa_suspend_work_handler(struct gsi_data_port *d_port)
@@ -809,15 +944,8 @@ static int ipa_suspend_work_handler(struct gsi_data_port *d_port)
 		goto done;
 	}
 
-	/*
-	 * Ensure that the DBL is blocked before suspend.
-	 */
-	block_db = true;
-	usb_gsi_ep_op(gsi->d_port.in_ep, (void *)&block_db,
-					GSI_EP_OP_SET_CLR_BLOCK_DBL);
-
 	log_event_dbg("%s: Calling xdci_suspend", __func__);
-	ret = ipa_usb_xdci_suspend(gsi->d_port.out_channel_handle,
+	ret = d_port->ipa_ops->xdci_suspend(gsi->d_port.out_channel_handle,
 				gsi->d_port.in_channel_handle, gsi->prot_id,
 				usb_gsi_remote_wakeup_allowed(f));
 	if (!ret) {
@@ -850,7 +978,7 @@ static void ipa_resume_work_handler(struct gsi_data_port *d_port)
 
 	log_event_dbg("%s: Calling xdci_resume", __func__);
 
-	ret = ipa_usb_xdci_resume(gsi->d_port.out_channel_handle,
+	ret = d_port->ipa_ops->xdci_resume(gsi->d_port.out_channel_handle,
 					gsi->d_port.in_channel_handle,
 					gsi->prot_id);
 	if (ret)
@@ -1306,7 +1434,7 @@ static int gsi_ctrl_dev_open(struct inode *ip, struct file *fp)
 
 	if (c_port->is_open) {
 		mutex_unlock(&inst_cur->gsi_lock);
-		log_event_err("%s: Already opened\n", __func__);
+		log_event_dbg("%s: Already opened\n", __func__);
 		return -EBUSY;
 	}
 
@@ -1476,7 +1604,7 @@ static ssize_t gsi_ctrl_dev_write(struct file *fp, const char __user *buf,
 	if (gsi->func_is_suspended && !gsi->func_wakeup_allowed) {
 		c_port->cpkt_drop_cnt++;
 		log_event_err("drop ctrl pkt of len %zu", count);
-		return -ENOTSUPP;
+		return -EOPNOTSUPP;
 	}
 
 	cpkt = gsi_ctrl_pkt_alloc(count, GFP_KERNEL);
@@ -1515,7 +1643,7 @@ static long gsi_ctrl_dev_ioctl(struct file *fp, unsigned int cmd,
 	struct gsi_ctrl_port *c_port;
 	struct f_gsi *gsi;
 	struct gsi_ctrl_pkt *cpkt;
-	struct ep_info info = { {0}, {0} };
+	struct ep_info info;
 	struct data_buf_info data_info = {0};
 	enum ipa_usb_teth_prot prot_id =
 		*(enum ipa_usb_teth_prot *)(fp->private_data);
@@ -1570,7 +1698,6 @@ static long gsi_ctrl_dev_ioctl(struct file *fp, unsigned int cmd,
 		atomic_set(&c_port->ctrl_online, 1);
 		break;
 	case QTI_CTRL_GET_LINE_STATE:
-	case GSI_MBIM_GPS_USB_STATUS:
 		val = atomic_read(&gsi->connected);
 		if (gsi->prot_id == IPA_USB_RMNET)
 			val = gsi->rmnet_dtr_status;
@@ -1593,35 +1720,26 @@ static long gsi_ctrl_dev_ioctl(struct file *fp, unsigned int cmd,
 			break;
 		}
 
-		if (gsi->prot_id != IPA_USB_GPS) {
-			if (gsi->d_port.in_channel_handle == -EINVAL &&
-				gsi->d_port.out_channel_handle == -EINVAL) {
-				ret = -EAGAIN;
-				break;
-			}
-			info.ph_ep_info.ep_type = GSI_MBIM_DATA_EP_TYPE_HSUSB;
-			info.ph_ep_info.peripheral_iface_id = gsi->data_id;
-		} else {
-			info.ph_ep_info.ep_type = GSI_MBIM_DATA_EP_TYPE_HSUSB;
-			info.ph_ep_info.peripheral_iface_id = gsi->ctrl_id;
+		if (gsi->d_port.in_channel_handle == -EINVAL &&
+			gsi->d_port.out_channel_handle == -EINVAL) {
+			ret = -EAGAIN;
+			break;
 		}
+
+		info.ph_ep_info.ep_type = GSI_MBIM_DATA_EP_TYPE_HSUSB;
+		info.ph_ep_info.peripheral_iface_id = gsi->data_id;
+		info.ipa_ep_pair.cons_pipe_num =
+		(gsi->prot_id == IPA_USB_DIAG) ? -1 :
+				gsi->d_port.out_channel_handle;
+		info.ipa_ep_pair.prod_pipe_num = gsi->d_port.in_channel_handle;
 
 		log_event_dbg("%s: prot id :%d ep_type:%d intf:%d",
 				__func__, gsi->prot_id, info.ph_ep_info.ep_type,
 				info.ph_ep_info.peripheral_iface_id);
-		if (gsi->prot_id != IPA_USB_GPS) {
-			info.ipa_ep_pair.cons_pipe_num =
-			(gsi->prot_id == IPA_USB_DIAG) ? -1 :
-					gsi->d_port.out_channel_handle;
-			info.ipa_ep_pair.prod_pipe_num =
-					gsi->d_port.in_channel_handle;
 
-
-			log_event_dbg("%s: ipa_cons_idx:%d ipa_prod_idx:%d",
-					__func__,
-					info.ipa_ep_pair.cons_pipe_num,
-					info.ipa_ep_pair.prod_pipe_num);
-		}
+		log_event_dbg("%s: ipa_cons_idx:%d ipa_prod_idx:%d",
+				__func__, info.ipa_ep_pair.cons_pipe_num,
+				info.ipa_ep_pair.prod_pipe_num);
 
 		ret = copy_to_user((void __user *)arg, &info,
 			sizeof(info));
@@ -1757,15 +1875,6 @@ static unsigned int gsi_xfer_bitrate(struct usb_gadget *g)
 		return 19 * 64 * 1 * 1000 * 8;
 }
 
-static void gsi_uevent_work(struct work_struct *w)
-{
-	struct gsi_ctrl_port *c_port =
-			container_of(w, struct gsi_ctrl_port, uevent_work);
-
-	if (c_port->dev)
-		kobject_uevent(&c_port->dev->kobj, KOBJ_CHANGE);
-}
-
 static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 {
 	int ret;
@@ -1785,9 +1894,6 @@ static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 	spin_lock_init(&gsi->c_port.lock);
 
 	init_waitqueue_head(&gsi->c_port.read_wq);
-	INIT_WORK(&gsi->c_port.uevent_work, gsi_uevent_work);
-	gsi->c_port.dev = NULL;
-	gsi->c_port.uevent_wq = NULL;
 
 	if (gsi->prot_id == IPA_USB_RMNET)
 		strlcat(gsi->c_port.name, GSI_RMNET_CTRL_NAME, sz);
@@ -1795,19 +1901,13 @@ static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 		strlcat(gsi->c_port.name, GSI_MBIM_CTRL_NAME, sz);
 	else if (gsi->prot_id == IPA_USB_DIAG)
 		strlcat(gsi->c_port.name, GSI_DPL_CTRL_NAME, sz);
-	else if (gsi->prot_id == IPA_USB_GPS)
-		strlcat(gsi->c_port.name, GSI_GPS_CTRL_NAME, sz);
 	else
 		ctrl_dev_create = false;
 
 	if (!ctrl_dev_create)
 		return 0;
 
-	gsi->c_port.uevent_wq = alloc_workqueue(gsi->c_port.name,
-						WQ_UNBOUND | WQ_MEM_RECLAIM |
-						WQ_FREEZABLE, 1);
-
-	minor = ida_simple_get(&gsi_ida, 0, MAX_CDEV_INSTANCES, GFP_KERNEL);
+	minor = ida_alloc_max(&gsi_ida, (MAX_CDEV_INSTANCES) - 1, GFP_KERNEL);
 	if (minor < 0) {
 		pr_err("%s: No more minor numbers left! rc:%d\n", __func__,
 				minor);
@@ -1822,7 +1922,7 @@ static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 		goto err_cdev_add;
 	}
 
-	dev = device_create(gsi_class, NULL, MKDEV(major, minor), &gsi->c_port,
+	dev = device_create(gsi_class, NULL, MKDEV(major, minor), NULL,
 			gsi->c_port.name);
 	if (IS_ERR(dev)) {
 		log_event_err("%s: device_create failed for (%s)\n", __func__,
@@ -1831,14 +1931,12 @@ static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 		goto err_create_dev;
 	}
 
-	gsi->c_port.dev = dev;
-
 	return 0;
 
 err_create_dev:
 	cdev_del(&gsi->c_port.cdev);
 err_cdev_add:
-	ida_simple_remove(&gsi_ida, minor);
+	ida_free(&gsi_ida, minor);
 	return ret;
 }
 
@@ -1861,8 +1959,6 @@ static struct net_device *gsi_rndis_get_netdev(const char *netname)
 static void gsi_rndis_open(struct f_gsi *gsi)
 {
 	struct usb_composite_dev *cdev = gsi->function.config->cdev;
-
-	log_event_dbg("%s", __func__);
 
 	rndis_set_param_medium(gsi->params, RNDIS_MEDIUM_802_3,
 				gsi_xfer_bitrate(cdev->gadget) / 100);
@@ -1912,44 +2008,19 @@ static int queue_notification_request(struct f_gsi *gsi)
 {
 	int ret;
 	unsigned long flags;
-	struct usb_function *func = &gsi->function;
-	struct usb_request *req = gsi->c_port.notify_req;
-	struct usb_ep *ep = gsi->c_port.notify;
-	struct usb_gadget *gadget = func->config->cdev->gadget;
 
-	if (gsi->c_port.is_suspended) {
-		/*For remote wakeup, queue the req from gsi_resume*/
-		spin_lock_irqsave(&gsi->c_port.lock, flags);
-		gsi->c_port.notify_req_queued = false;
-		spin_unlock_irqrestore(&gsi->c_port.lock, flags);
-
-		if (gsi->rwake_inprogress) {
-			log_event_dbg("%s remote-wakeup in progress\n",
-							__func__);
-			return -EBUSY;
-		}
-
-		if (!usb_gsi_remote_wakeup_allowed(func)) {
-			log_event_dbg("%s remote-wakeup not capable\n",
-							__func__);
-			return -EOPNOTSUPP;
-		}
-
-		log_event_dbg("%s wakeup host\n", __func__);
-		if (gadget->speed >= USB_SPEED_SUPER
-		    && gsi->func_is_suspended) {
-			ret = usb_func_wakeup(func);
-			if (ret == -EAGAIN)
-				gsi->func_wakeup_pending = true;
-		} else
-			ret = usb_gadget_wakeup(gadget);
-
-		gsi->rwake_inprogress = true;
-		return ret;
+	if (!gsi->func_is_suspended) {
+		ret = usb_ep_queue(gsi->c_port.notify,
+				   gsi->c_port.notify_req, GFP_ATOMIC);
+	} else {
+		ret = -EOPNOTSUPP;
+#if IS_ENABLED(CONFIG_USB_FUNC_WAKEUP_SUPPORTED)
+		if (gsi->func_wakeup_allowed)
+			ret = usb_func_wakeup(&gsi->function);
+#endif
 	}
 
-	ret = usb_ep_queue(ep, req, GFP_ATOMIC);
-	if (ret < 0) {
+	if (ret < 0 || gsi->func_is_suspended) {
 		spin_lock_irqsave(&gsi->c_port.lock, flags);
 		gsi->c_port.notify_req_queued = false;
 		spin_unlock_irqrestore(&gsi->c_port.lock, flags);
@@ -2096,7 +2167,7 @@ static void gsi_ctrl_notify_resp_complete(struct usb_ep *ep,
 	default:
 		log_event_err("Unknown event %02x --> %d",
 			event->bNotificationType, req->status);
-		/* FALLTHROUGH */
+		fallthrough;
 	case 0:
 		break;
 	}
@@ -2176,6 +2247,7 @@ gsi_ctrl_set_ntb_cmd_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	/* now for SET_NTB_INPUT_SIZE only */
 	unsigned int in_size = 0;
+	__le32 check_size = 0;
 	struct f_gsi *gsi = req->context;
 	struct gsi_ntb_info *ntb = NULL;
 
@@ -2187,10 +2259,15 @@ gsi_ctrl_set_ntb_cmd_complete(struct usb_ep *ep, struct usb_request *req)
 		goto invalid;
 	}
 
+	if (gsi->prot_id == IPA_USB_NCM)
+		check_size = ncm_ntb_parameters.dwNtbInMaxSize;
+	else
+		check_size = mbim_gsi_ntb_parameters.dwNtbInMaxSize;
+
 	if (req->length == 4) {
 		in_size = get_unaligned_le32(req->buf);
 		if (in_size < USB_CDC_NCM_NTB_MIN_IN_SIZE ||
-		in_size > le32_to_cpu(mbim_gsi_ntb_parameters.dwNtbInMaxSize))
+		in_size > le32_to_cpu(check_size))
 			goto invalid;
 	} else if (req->length == 8) {
 		ntb = (struct gsi_ntb_info *)req->buf;
@@ -2246,200 +2323,73 @@ gsi_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
 	struct f_gsi *gsi = func_to_gsi(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
 	struct usb_request *req = cdev->req;
-	int id, value = -EOPNOTSUPP;
-	u16 w_index = le16_to_cpu(ctrl->wIndex);
-	u16 w_value = le16_to_cpu(ctrl->wValue);
-	u16 w_length = le16_to_cpu(ctrl->wLength);
-	struct gsi_ctrl_pkt *cpkt;
-	u8 *buf;
-	u32 n;
-	bool line_state;
+	int value = -EOPNOTSUPP;
 
 	if (!atomic_read(&gsi->connected)) {
 		log_event_dbg("usb cable is not connected");
 		return -ENOTCONN;
 	}
 
-	/* rmnet and dpl does not have ctrl_id */
-	if (gsi->ctrl_id == -ENODEV)
-		id = gsi->data_id;
-	else
-		id = gsi->ctrl_id;
+	u16 w_index = le16_to_cpu(ctrl->wIndex);
+	u16 w_value = le16_to_cpu(ctrl->wValue);
+	u16 w_length = le16_to_cpu(ctrl->wLength);
+	u16 request = (ctrl->bRequestType << 8) | ctrl->bRequest;
 
-	/* composite driver infrastructure handles everything except
-	 * CDC class messages; interface activation uses set_alt().
-	 */
-	switch ((ctrl->bRequestType << 8) | ctrl->bRequest) {
+	switch (request) {
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| USB_CDC_RESET_FUNCTION:
-
-		log_event_dbg("USB_CDC_RESET_FUNCTION");
-		value = 0;
-		req->complete = gsi_ctrl_reset_cmd_complete;
-		req->context = gsi;
+		value = handle_reset_function(gsi, req);
 		break;
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
-			| USB_CDC_SEND_ENCAPSULATED_COMMAND:
-		log_event_dbg("USB_CDC_SEND_ENCAPSULATED_COMMAND");
-
-		if (w_value || w_index != id)
-			goto invalid;
-		/* read the request; process it later */
-		value = w_length;
-		req->context = gsi;
-		if (gsi->prot_id == IPA_USB_RNDIS)
-			req->complete = gsi_rndis_command_complete;
-		else
-			req->complete = gsi_ctrl_cmd_complete;
-		/* later, rndis_response_available() sends a notification */
+		| USB_CDC_SEND_ENCAPSULATED_COMMAND:
+		value = handle_send_encapsulated_command(gsi, req, w_value, w_index, w_length);
 		break;
 	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
-			| USB_CDC_GET_ENCAPSULATED_RESPONSE:
-		log_event_dbg("USB_CDC_GET_ENCAPSULATED_RESPONSE");
-		if (w_value || w_index != id)
-			goto invalid;
-
-		if (gsi->prot_id == IPA_USB_RNDIS) {
-			rndis_init_cmplt_type *res;
-
-			/* return the result */
-			buf = rndis_get_next_response(gsi->params, &n);
-			if (!buf)
-				break;
-
-			res = (rndis_init_cmplt_type *)buf;
-			if (le32_to_cpu(res->MessageType) == RNDIS_MSG_INIT_C) {
-				log_event_dbg("%s: max_pkt_per_xfer : %d",
-					__func__, DEFAULT_MAX_PKT_PER_XFER);
-				res->MaxPacketsPerTransfer =
-					cpu_to_le32(DEFAULT_MAX_PKT_PER_XFER);
-
-				res->MaxTransferSize = cpu_to_le32(
-					le32_to_cpu(res->MaxTransferSize)
-					* DEFAULT_MAX_PKT_PER_XFER);
-
-				/* In case of aggregated packets QC device
-				 * will request aliment to 4 (2^2).
-				 */
-				log_event_dbg("%s: pkt_alignment_factor : %d",
-					__func__, DEFAULT_PKT_ALIGNMENT_FACTOR);
-				res->PacketAlignmentFactor =
-					cpu_to_le32(
-						DEFAULT_PKT_ALIGNMENT_FACTOR);
-			}
-
-			memcpy(req->buf, buf, n);
-			rndis_free_response(gsi->params, buf);
-			value = n;
-			break;
-		}
-
-		spin_lock(&gsi->c_port.lock);
-		if (list_empty(&gsi->c_port.cpkt_resp_q)) {
-			log_event_dbg("ctrl resp queue empty");
-			spin_unlock(&gsi->c_port.lock);
-			break;
-		}
-
-		cpkt = list_first_entry(&gsi->c_port.cpkt_resp_q,
-					struct gsi_ctrl_pkt, list);
-		list_del(&cpkt->list);
-		gsi->c_port.get_encap_cnt++;
-		spin_unlock(&gsi->c_port.lock);
-
-		value = min_t(unsigned int, w_length, cpkt->len);
-		memcpy(req->buf, cpkt->buf, value);
-		gsi_ctrl_pkt_free(cpkt);
-
-		req->complete = gsi_ctrl_send_response_complete;
-		req->context = gsi;
-		log_event_dbg("copied encap_resp %d bytes",
-			value);
+		| USB_CDC_GET_ENCAPSULATED_RESPONSE:
+		value = handle_get_encapsulated_response(gsi, req, w_value, w_index, w_length);
 		break;
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
-			| USB_CDC_REQ_SET_CONTROL_LINE_STATE:
-		line_state = (w_value & GSI_CTRL_DTR ? true : false);
-		if (gsi->prot_id == IPA_USB_RMNET)
-			gsi->rmnet_dtr_status = line_state;
-		log_event_dbg("%s: USB_CDC_REQ_SET_CONTROL_LINE_STATE DTR:%d\n",
-						__func__, line_state);
-		if (gsi->c_port.uevent_wq)
-			queue_work(gsi->c_port.uevent_wq,
-					&gsi->c_port.uevent_work);
-
-		gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
-		value = 0;
+		| USB_CDC_REQ_SET_CONTROL_LINE_STATE:
+		value = handle_set_control_line_state(gsi, w_value);
 		break;
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
-			| USB_CDC_SET_ETHERNET_PACKET_FILTER:
-		/* see 6.2.30: no data, wIndex = interface,
-		 * wValue = packet filter bitmap
-		 */
-		if (w_length != 0 || w_index != id)
-			goto invalid;
-		log_event_dbg("packet filter %02x", w_value);
-		/* REVISIT locking of cdc_filter.  This assumes the UDC
-		 * driver won't have a concurrent packet TX irq running on
-		 * another CPU; or that if it does, this write is atomic...
-		 */
-		gsi->d_port.cdc_filter = w_value;
-		value = 0;
+		| USB_CDC_SET_ETHERNET_PACKET_FILTER:
+		value = handle_set_packet_filter(gsi, w_value, w_index, w_length);
 		break;
 	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| USB_CDC_GET_NTB_PARAMETERS:
-		log_event_dbg("USB_CDC_GET_NTB_PARAMETERS");
-
-		if (w_length == 0 || w_value != 0 || w_index != id)
-			break;
-
-		value = w_length > sizeof(mbim_gsi_ntb_parameters) ?
-			sizeof(mbim_gsi_ntb_parameters) : w_length;
-		memcpy(req->buf, &mbim_gsi_ntb_parameters, value);
+		value = handle_get_ntb_parameters(gsi, req, w_value, w_index, w_length);
 		break;
 	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| USB_CDC_GET_NTB_INPUT_SIZE:
-
-		log_event_dbg("USB_CDC_GET_NTB_INPUT_SIZE");
-
-		if (w_length < 4 || w_value != 0 || w_index != id)
-			break;
-
-		put_unaligned_le32(gsi->d_port.ntb_info.ntb_input_size,
-				req->buf);
-		value = 4;
-		log_event_dbg("Reply to host INPUT SIZE %d",
-			 gsi->d_port.ntb_info.ntb_input_size);
+		value = handle_get_ntb_input_size(gsi, req, w_value, w_index, w_length);
 		break;
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| USB_CDC_SET_NTB_INPUT_SIZE:
-		log_event_dbg("USB_CDC_SET_NTB_INPUT_SIZE");
-
-		if (w_length != 4 && w_length != 8) {
-			log_event_err("wrong NTB length %d", w_length);
-			break;
-		}
-
-		if (w_value != 0 || w_index != id)
-			break;
-
-		req->complete = gsi_ctrl_set_ntb_cmd_complete;
-		req->length = w_length;
-		req->context = gsi;
-
-		value = req->length;
+		value = handle_set_ntb_input_size(gsi, req, w_value, w_index, w_length);
+		break;
+	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_GET_NTB_FORMAT:
+		value = handle_get_ntb_format(gsi, req, w_value, w_index, w_length);
+		break;
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_SET_NTB_FORMAT:
+		value = handle_set_ntb_format(gsi, w_value, w_index, w_length);
+		break;
+	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_GET_CRC_MODE:
+		value = handle_get_crc_mode(gsi, req, w_value, w_index, w_length);
+		break;
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_SET_CRC_MODE:
+		value = handle_set_crc_mode(gsi, w_value, w_index, w_length);
 		break;
 	default:
-invalid:
-		log_event_err("inval ctrl req%02x.%02x v%04x i%04x l%d",
-			ctrl->bRequestType, ctrl->bRequest,
-			w_value, w_index, w_length);
+		log_event_err("Invalid control request %02x.%02x v%04x i%04x l%d",
+			ctrl->bRequestType, ctrl->bRequest, w_value, w_index, w_length);
 	}
 
-	/* respond with data transfer or status phase? */
 	if (value >= 0) {
-		log_event_dbg("req%02x.%02x v%04x i%04x l%d",
-			ctrl->bRequestType, ctrl->bRequest,
-			w_value, w_index, w_length);
 		req->zero = (value < w_length);
 		req->length = value;
 		value = usb_ep_queue(cdev->gadget->ep0, req, GFP_ATOMIC);
@@ -2449,10 +2399,232 @@ invalid:
 			cdev->setup_pending = true;
 	}
 
-	/* device either stalls (value < 0) or reports success */
 	return value;
 }
 
+static int handle_reset_function(struct f_gsi *gsi, struct usb_request *req)
+{
+	log_event_dbg("USB_CDC_RESET_FUNCTION");
+	req->complete = gsi_ctrl_reset_cmd_complete;
+	req->context = gsi;
+	return 0;
+}
+
+static int handle_send_encapsulated_command(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	log_event_dbg("USB_CDC_SEND_ENCAPSULATED_COMMAND");
+
+	if (w_value || w_index != id)
+		return -EOPNOTSUPP;
+
+	req->context = gsi;
+	if (gsi->prot_id == IPA_USB_RNDIS)
+		req->complete = gsi_rndis_command_complete;
+	else
+		req->complete = gsi_ctrl_cmd_complete;
+
+	return w_length;
+}
+
+static int handle_get_encapsulated_response(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length)
+{
+	struct gsi_ctrl_pkt *cpkt;
+	u8 *buf;
+	u32 n;
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	log_event_dbg("USB_CDC_GET_ENCAPSULATED_RESPONSE");
+
+	if (w_value || w_index != id)
+		return -EOPNOTSUPP;
+
+	if (gsi->prot_id == IPA_USB_RNDIS) {
+		rndis_init_cmplt_type *res;
+
+		buf = rndis_get_next_response(gsi->params, &n);
+		if (!buf)
+			return 0;
+
+		res = (rndis_init_cmplt_type *)buf;
+		if (le32_to_cpu(res->MessageType) == RNDIS_MSG_INIT_C) {
+			log_event_dbg("%s: max_pkt_per_xfer : %d", __func__,
+					DEFAULT_MAX_PKT_PER_XFER);
+			res->MaxPacketsPerTransfer = cpu_to_le32(DEFAULT_MAX_PKT_PER_XFER);
+			res->MaxTransferSize = cpu_to_le32(
+			le32_to_cpu(res->MaxTransferSize) * DEFAULT_MAX_PKT_PER_XFER);
+			log_event_dbg("%s: pkt_alignment_factor : %d",
+				__func__, DEFAULT_PKT_ALIGNMENT_FACTOR);
+			res->PacketAlignmentFactor = cpu_to_le32(DEFAULT_PKT_ALIGNMENT_FACTOR);
+		}
+
+		memcpy(req->buf, buf, n);
+		rndis_free_response(gsi->params, buf);
+		return n;
+	}
+
+	spin_lock(&gsi->c_port.lock);
+	if (list_empty(&gsi->c_port.cpkt_resp_q)) {
+		log_event_dbg("ctrl resp queue empty");
+		spin_unlock(&gsi->c_port.lock);
+		return 0;
+	}
+
+	cpkt = list_first_entry(&gsi->c_port.cpkt_resp_q, struct gsi_ctrl_pkt, list);
+	list_del(&cpkt->list);
+	gsi->c_port.get_encap_cnt++;
+	spin_unlock(&gsi->c_port.lock);
+
+	int value = min_t(unsigned int, w_length, cpkt->len);
+
+	memcpy(req->buf, cpkt->buf, value);
+	gsi_ctrl_pkt_free(cpkt);
+
+	req->complete = gsi_ctrl_send_response_complete;
+	req->context = gsi;
+
+	log_event_dbg("copied encap_resp %d bytes", value);
+	return value;
+}
+
+static int handle_set_control_line_state(struct f_gsi *gsi, u16 w_value)
+{
+	bool line_state = (w_value & GSI_CTRL_DTR) ? true : false;
+
+	if (gsi->prot_id == IPA_USB_RMNET)
+		gsi->rmnet_dtr_status = line_state;
+
+	log_event_dbg("%s: USB_CDC_REQ_SET_CONTROL_LINE_STATE DTR:%d\n", __func__, line_state);
+
+	gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
+	return 0;
+}
+
+static int handle_set_packet_filter(struct f_gsi *gsi, u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	if (w_length != 0 || w_index != id)
+		return -EOPNOTSUPP;
+
+	log_event_dbg("packet filter %02x", w_value);
+	gsi->d_port.cdc_filter = w_value;
+	return 0;
+}
+
+static int handle_get_ntb_parameters(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	log_event_dbg("USB_CDC_GET_NTB_PARAMETERS");
+
+	if (w_length == 0 || w_value != 0 || w_index != id)
+		return 0;
+
+	if (gsi->prot_id == IPA_USB_NCM) {
+		int value = min_t(unsigned int, w_length, sizeof(ncm_ntb_parameters));
+
+		memcpy(req->buf, &ncm_ntb_parameters, value);
+		log_event_dbg("Host asked NTB parameters");
+		return value;
+	}
+
+	int value = min_t(unsigned int, w_length, sizeof(mbim_gsi_ntb_parameters));
+
+	memcpy(req->buf, &mbim_gsi_ntb_parameters, value);
+	return value;
+}
+
+static int handle_get_ntb_input_size(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	log_event_dbg("USB_CDC_GET_NTB_INPUT_SIZE");
+
+	if (w_length < 4 || w_value != 0 || w_index != id)
+		return 0;
+
+	put_unaligned_le32(gsi->d_port.ntb_info.ntb_input_size, req->buf);
+	log_event_dbg("Reply to host INPUT SIZE %d", gsi->d_port.ntb_info.ntb_input_size);
+	return 4;
+}
+
+static int handle_set_ntb_input_size(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	log_event_dbg("USB_CDC_SET_NTB_INPUT_SIZE");
+
+	if ((w_length != 4 && w_length != 8) || w_value != 0 || w_index != id) {
+		log_event_err("wrong NTB length %d", w_length);
+		return 0;
+	}
+
+	req->complete = gsi_ctrl_set_ntb_cmd_complete;
+	req->length = w_length;
+	req->context = gsi;
+
+	return req->length;
+}
+
+static int handle_get_ntb_format(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	if (w_length < 2 || w_value != 0 || w_index != id) {
+		log_event_err("Wrong NTB get format req\n");
+		return -EOPNOTSUPP;
+	}
+
+	u16 format = 0x0000; // Only NCM16 supported
+
+	put_unaligned_le16(format, req->buf);
+	log_event_dbg("Host asked NTB Format.");
+	return 2;
+}
+
+static int handle_set_ntb_format(struct f_gsi *gsi, u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	if (w_length != 0 || w_index != id)
+		return -EOPNOTSUPP;
+
+	log_event_dbg("Set NTB format as: %d\n", w_value);
+	return 0;
+}
+
+static int handle_get_crc_mode(struct f_gsi *gsi, struct usb_request *req,
+					u16 w_value, u16 w_index, u16 w_length)
+{
+	int id = (gsi->ctrl_id == -ENODEV) ? gsi->data_id : gsi->ctrl_id;
+
+	if (w_length < 2 || w_value != 0 || w_index != id)
+		return -EOPNOTSUPP;
+
+	u16 crcmode = 0x0000; // No CRC support for NCM on GSI
+
+	put_unaligned_le16(crcmode, req->buf);
+	log_event_dbg("Host asked CRC Format. Gave 0x0000");
+	return 2;
+}
+
+static int handle_set_crc_mode(struct f_gsi *gsi, u16 w_value, u16 w_index, u16 w_length)
+{
+	if (w_length != 0)
+		return -EOPNOTSUPP;
+
+	log_event_dbg("Host asked to set CRC format as: %d\n", w_value);
+
+	return 0;
+}
 /*
  * Because the data interface supports multiple altsettings,
  * function *MUST* implement a get_alt() method.
@@ -2472,145 +2644,147 @@ static int gsi_get_alt(struct usb_function *f, unsigned int intf)
 	return -EINVAL;
 }
 
-static int gsi_set_alt(struct usb_function *f, unsigned int intf,
-						unsigned int alt)
+static int gsi_set_alt(struct usb_function *f, unsigned int intf, unsigned int alt)
 {
-	struct f_gsi	 *gsi = func_to_gsi(f);
+	struct f_gsi *gsi = func_to_gsi(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
-	struct net_device	*net;
 	int ret = 0;
 
 	log_event_dbg("intf=%u, alt=%u", intf, alt);
 
-	/* Control interface has only altsetting 0 */
-	if (intf == gsi->ctrl_id || gsi->prot_id == IPA_USB_RMNET) {
-		if (alt != 0)
-			goto fail;
-
-		if (!gsi->c_port.notify)
-			goto fail;
-
-		if (gsi->c_port.notify->driver_data) {
-			log_event_dbg("reset gsi control %d", intf);
-			usb_ep_disable(gsi->c_port.notify);
-		}
-
-		ret = config_ep_by_speed(cdev->gadget, f,
-					gsi->c_port.notify);
-		if (ret) {
-			gsi->c_port.notify->desc = NULL;
-			log_event_err("Config-fail notify ep %s: err %d",
-				gsi->c_port.notify->name, ret);
-			goto fail;
-		}
-
-		ret = usb_ep_enable(gsi->c_port.notify);
-		if (ret) {
-			log_event_err("usb ep#%s enable failed, err#%d",
-				gsi->c_port.notify->name, ret);
-			goto fail;
-		}
-		gsi->c_port.notify->driver_data = gsi;
+	if ((intf == gsi->ctrl_id || gsi->prot_id == IPA_USB_RMNET) &&
+		alt == 0 && gsi->c_port.notify) {
+		ret = gsi_setup_notify_ep(gsi, f, cdev);
+		if (ret)
+			return ret;
 	}
 
-	/* Data interface has two altsettings, 0 and 1 */
 	if (intf == gsi->data_id) {
-		gsi->d_port.net_ready_trigger = false;
-		/* for rndis and rmnet alt is always 0 update alt accordingly */
-		if (gsi->prot_id == IPA_USB_RNDIS ||
-				gsi->prot_id == IPA_USB_RMNET ||
-				gsi->prot_id == IPA_USB_DIAG) {
-			if (gsi->d_port.in_ep &&
-				!gsi->d_port.in_ep->driver_data)
-				alt = 1;
-			else
-				alt = 0;
-		}
-
-		if (alt > 1)
+		ret = gsi_handle_data_alt(gsi, f, cdev, &alt);
+		if (ret < 0)
 			goto notify_ep_disable;
 
-		if (gsi->data_interface_up == alt)
-			return 0;
-
-		if (gsi->d_port.in_ep && gsi->d_port.in_ep->driver_data)
-			gsi->d_port.ntb_info.ntb_input_size =
-				MBIM_NTB_DEFAULT_IN_SIZE;
-		if (alt == 1) {
-			if (gsi->d_port.in_ep) {
-				if (gsi->prot_id == IPA_USB_DIAG)
-					gsi->d_port.in_request.ep_intr_num = 3;
-				else
-					gsi->d_port.in_request.ep_intr_num = 2;
-			}
-
-			if (gsi->d_port.out_ep)
-				gsi->d_port.out_request.ep_intr_num = 1;
-
-			gsi->d_port.gadget = cdev->gadget;
-			gsi->d_port.cdev = cdev;
-
-			if (gsi->prot_id == IPA_USB_RNDIS) {
-				gsi_rndis_open(gsi);
-				net = gsi_rndis_get_netdev("rndis0");
-				if (IS_ERR(net))
-					goto notify_ep_disable;
-
-				log_event_dbg("RNDIS RX/TX early activation");
-				gsi->d_port.cdc_filter = 0;
-				rndis_set_param_dev(gsi->params, net,
-						&gsi->d_port.cdc_filter);
-			}
-
-			if (gsi->prot_id == IPA_USB_ECM)
-				gsi->d_port.cdc_filter = DEFAULT_FILTER;
-
-			post_event(&gsi->d_port, EVT_SET_ALT);
-			/*
-			 * delay until delayed status is returned to
-			 * composite layer.
-			 */
-			queue_delayed_work(gsi->d_port.ipa_usb_wq,
-					&gsi->d_port.usb_ipa_w,
-					msecs_to_jiffies(1));
-			ret = USB_GADGET_DELAYED_STATUS;
-		}
-
-		if (alt == 0 && ((gsi->d_port.in_ep &&
-				!gsi->d_port.in_ep->driver_data) ||
-				(gsi->d_port.out_ep &&
-				!gsi->d_port.out_ep->driver_data))) {
-			post_event(&gsi->d_port, EVT_DISCONNECTED);
-			queue_delayed_work(gsi->d_port.ipa_usb_wq,
-						&gsi->d_port.usb_ipa_w, 0);
-			log_event_dbg("%s: Disconnecting\n", __func__);
-		}
-
-		gsi->data_interface_up = alt;
-		log_event_dbg("DATA_INTERFACE id = %d, status = %d",
-				gsi->data_id, gsi->data_interface_up);
+	gsi->data_interface_up = alt;
+	log_event_dbg("DATA_INTERFACE id = %d, status = %d",
+		gsi->data_id, gsi->data_interface_up);
 	}
 
-	gsi->c_port.is_suspended = false;
-	gsi->func_wakeup_pending = false;
 	atomic_set(&gsi->connected, 1);
 
-	/* send 0 len pkt to qti to notify state change */
-	if (gsi->prot_id == IPA_USB_DIAG ||
-			gsi->prot_id == IPA_USB_GPS ||
-			gsi->prot_id == IPA_USB_MBIM)
+	if (gsi->prot_id == IPA_USB_DIAG)
 		gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
-
-	if (gsi->c_port.uevent_wq)
-		queue_work(gsi->c_port.uevent_wq, &gsi->c_port.uevent_work);
 
 	return ret;
 
 notify_ep_disable:
 	if (gsi->c_port.notify && gsi->c_port.notify->driver_data)
 		usb_ep_disable(gsi->c_port.notify);
-fail:
 	return -EINVAL;
+}
+
+static int gsi_setup_notify_ep(struct f_gsi *gsi, struct usb_function *f,
+				struct usb_composite_dev *cdev)
+{
+	int ret;
+
+	if (gsi->c_port.notify->driver_data)
+		usb_ep_disable(gsi->c_port.notify);
+
+	ret = config_ep_by_speed(cdev->gadget, f, gsi->c_port.notify);
+	if (ret) {
+		gsi->c_port.notify->desc = NULL;
+		log_event_err("Config-fail notify ep %s: err %d",
+		gsi->c_port.notify->name, ret);
+		return -EINVAL;
+	}
+
+	ret = usb_ep_enable(gsi->c_port.notify);
+	if (ret) {
+		log_event_err("usb ep#%s enable failed, err#%d",
+			gsi->c_port.notify->name, ret);
+		return -EINVAL;
+	}
+
+	gsi->c_port.notify->driver_data = gsi;
+	return 0;
+}
+
+static int gsi_handle_data_alt(struct f_gsi *gsi, struct usb_function *f,
+				struct usb_composite_dev *cdev, unsigned int *alt)
+{
+	struct net_device	*net;
+
+	gsi->d_port.net_ready_trigger = false;
+
+	if (gsi->prot_id == IPA_USB_RNDIS ||
+	gsi->prot_id == IPA_USB_RMNET ||
+	gsi->prot_id == IPA_USB_DIAG ||
+	gsi->prot_id == IPA_USB_NCM) {
+		if (gsi->d_port.in_ep && !gsi->d_port.in_ep->driver_data)
+			*alt = 1;
+		else
+			*alt = 0;
+	}
+
+	if (*alt > 1)
+		return -EINVAL;
+
+	if (gsi->data_interface_up == *alt)
+		return 0;
+
+	if (gsi->d_port.in_ep && gsi->d_port.in_ep->driver_data)
+		gsi->d_port.ntb_info.ntb_input_size = MBIM_NTB_DEFAULT_IN_SIZE;
+
+	if (*alt == 1) {
+		if (gsi->d_port.in_ep)
+			gsi->d_port.in_request.ep_intr_num = (gsi->prot_id == IPA_USB_DIAG) ? 3 : 2;
+
+	if (gsi->d_port.out_ep)
+		gsi->d_port.out_request.ep_intr_num = 1;
+
+	gsi->d_port.gadget = cdev->gadget;
+	gsi->d_port.cdev = cdev;
+
+	if (gsi->prot_id == IPA_USB_RNDIS) {
+		gsi_rndis_open(gsi);
+		net = gsi_rndis_get_netdev("rndis0");
+		if (IS_ERR(net))
+			return -EINVAL;
+
+		log_event_dbg("RNDIS RX/TX early activation");
+		gsi->d_port.cdc_filter = 0;
+		rndis_set_param_dev(gsi->params, net, &gsi->d_port.cdc_filter);
+	}
+
+	if (gsi->prot_id == IPA_USB_ECM)
+		gsi->d_port.cdc_filter = DEFAULT_FILTER;
+
+	if (gsi->prot_id == IPA_USB_NCM &&
+	(!gsi->d_port.in_ep || !gsi->d_port.out_ep)) {
+		if (config_ep_by_speed(cdev->gadget, f, gsi->d_port.in_ep) ||
+			config_ep_by_speed(cdev->gadget, f, gsi->d_port.out_ep)) {
+			gsi->d_port.in_ep->desc = NULL;
+			gsi->d_port.out_ep->desc = NULL;
+			return -EINVAL;
+		}
+	}
+
+	post_event(&gsi->d_port, EVT_SET_ALT);
+	queue_delayed_work(gsi->d_port.ipa_usb_wq,
+		&gsi->d_port.usb_ipa_w,
+		msecs_to_jiffies(1));
+	return USB_GADGET_DELAYED_STATUS;
+	}
+
+	if (*alt == 0 && ((gsi->d_port.in_ep &&
+	!gsi->d_port.in_ep->driver_data) ||
+	(gsi->d_port.out_ep && !gsi->d_port.out_ep->driver_data))) {
+		post_event(&gsi->d_port, EVT_DISCONNECTED);
+		queue_delayed_work(gsi->d_port.ipa_usb_wq,
+		&gsi->d_port.usb_ipa_w, 0);
+		log_event_dbg("%s: Disconnecting\n", __func__);
+		}
+	return 0;
 }
 
 static void gsi_disable(struct usb_function *f)
@@ -2618,9 +2792,6 @@ static void gsi_disable(struct usb_function *f)
 	struct f_gsi *gsi = func_to_gsi(f);
 
 	atomic_set(&gsi->connected, 0);
-
-	del_timer(&gsi->gsi_rw_timer);
-	gsi->debugfs_rw_timer_enable = 0;
 
 	if (gsi->prot_id == IPA_USB_RNDIS)
 		rndis_uninit(gsi->params);
@@ -2636,18 +2807,9 @@ static void gsi_disable(struct usb_function *f)
 	}
 
 	gsi_ctrl_clear_cpkt_queues(gsi, false);
-
-	if (gsi->c_port.uevent_wq)
-		queue_work(gsi->c_port.uevent_wq, &gsi->c_port.uevent_work);
-
-	/* send 0 len pkt to qti/qbi/gps to notify state change */
+	/* send 0 len pkt to qti/qbi to notify state change */
 	gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
 	gsi->c_port.notify_req_queued = false;
-
-	gsi->func_is_suspended = false;
-	gsi->func_wakeup_allowed = false;
-	gsi->func_wakeup_pending = false;
-
 	/* Disable Data Path  - only if it was initialized already (alt=1) */
 	if (!gsi->data_interface_up) {
 		log_event_dbg("%s: data intf is closed", __func__);
@@ -2669,23 +2831,9 @@ static void gsi_suspend(struct usb_function *f)
 	bool block_db;
 	struct f_gsi *gsi = func_to_gsi(f);
 
-	/* Check if function is already suspended in gsi_func_suspend()
-	 * Or func_suspend would have bailed out earlier if func_remote_wakeup
-	 * wasn't enabled.
-	 */
-	if (gsi->func_is_suspended && (gsi->d_port.sm_state == STATE_SUSPENDED ||
-			gsi->d_port.sm_state == STATE_SUSPEND_IN_PROGRESS)) {
+	/* Check if function is already suspended in gsi_func_suspend() */
+	if (gsi->func_is_suspended) {
 		log_event_dbg("%s: func already suspended, return\n", __func__);
-		return;
-	}
-
-	gsi->c_port.is_suspended = true;
-	/*
-	 * GPS doesn't use any data interface, hence bail out as there is no
-	 * GSI specific handling needed.
-	 */
-	if (gsi->prot_id == IPA_USB_GPS) {
-		log_event_dbg("%s: suspend done\n", __func__);
 		return;
 	}
 
@@ -2695,16 +2843,6 @@ static void gsi_suspend(struct usb_function *f)
 	post_event(&gsi->d_port, EVT_SUSPEND);
 	queue_delayed_work(gsi->d_port.ipa_usb_wq, &gsi->d_port.usb_ipa_w, 0);
 	log_event_dbg("gsi suspended");
-
-	/*
-	 * If host suspended bus without receiving notification request then
-	 * initiate remote-wakeup. As driver won't be able to do it later since
-	 * notification request is already queued.
-	 */
-	if (gsi->c_port.notify_req_queued && usb_gsi_remote_wakeup_allowed(f)) {
-		mod_timer(&gsi->gsi_rw_timer, jiffies + msecs_to_jiffies(2000));
-		log_event_dbg("%s: pending response, arm rw_timer\n", __func__);
-	}
 }
 
 static void gsi_resume(struct usb_function *f)
@@ -2712,39 +2850,21 @@ static void gsi_resume(struct usb_function *f)
 	struct f_gsi *gsi = func_to_gsi(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
 
-	log_event_dbg("%s", __func__);
+	log_event_dbg("%s for prot_id:%d", __func__, gsi->prot_id);
 
 	/*
 	 * If the function is in USB3 Function Suspend state, resume is
 	 * canceled. In this case resume is done by a Function Resume request.
 	 */
 	if ((cdev->gadget->speed >= USB_SPEED_SUPER) &&
-		gsi->func_is_suspended) {
-		if (gsi->func_wakeup_pending) {
-			usb_func_wakeup(&gsi->function);
-			gsi->func_wakeup_pending = false;
-		}
+		gsi->func_is_suspended)
 		return;
-	}
-
-	/* Keep timer enabled if user enabled using debugfs */
-	if (!gsi->debugfs_rw_timer_enable)
-		del_timer(&gsi->gsi_rw_timer);
 
 	if (gsi->c_port.notify && !gsi->c_port.notify->desc)
 		config_ep_by_speed(cdev->gadget, f, gsi->c_port.notify);
 
-	gsi->c_port.is_suspended = false;
-
 	/* Check any pending cpkt, and queue immediately on resume */
 	gsi_ctrl_send_notification(gsi);
-
-	gsi->rwake_inprogress = false;
-
-	if (gsi->prot_id == IPA_USB_GPS) {
-		log_event_dbg("%s: resume done\n", __func__);
-		return;
-	}
 
 	/*
 	 * Linux host does not send RNDIS_MSG_INIT or non-zero
@@ -2763,17 +2883,13 @@ static void gsi_resume(struct usb_function *f)
 	post_event(&gsi->d_port, EVT_RESUMED);
 	queue_delayed_work(gsi->d_port.ipa_usb_wq, &gsi->d_port.usb_ipa_w, 0);
 
-	log_event_dbg("%s: completed", __func__);
+	log_event_dbg("%s: for prot_id:%d completed", __func__, gsi->prot_id);
 }
 
 static int gsi_get_status(struct usb_function *f)
 {
 #ifdef CONFIG_USB_FUNC_WAKEUP_SUPPORTED
 	struct f_gsi *gsi = func_to_gsi(f);
-
-	/* Disable function remote wake-up for DPL interface */
-	if (gsi->prot_id == IPA_USB_DIAG)
-		return 0;
 
 	return (gsi->func_wakeup_allowed ? USB_INTRF_STAT_FUNC_RW : 0) |
 		USB_INTRF_STAT_FUNC_RW_CAP;
@@ -2809,13 +2925,11 @@ static int gsi_func_suspend(struct usb_function *f, u8 options)
 	return 0;
 }
 
-static int gsi_update_function_bind_params(struct f_gsi *gsi,
+
+static int gsi_assign_string_ids(struct f_gsi *gsi,
 	struct usb_composite_dev *cdev,
 	struct gsi_function_bind_info *info)
 {
-	struct usb_ep *ep;
-	struct usb_cdc_notification *event;
-	struct usb_function *f = &gsi->function;
 	int status;
 
 	if (info->ctrl_str_idx >= 0 && info->ctrl_desc) {
@@ -2871,24 +2985,39 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 	if (info->data_nop_desc)
 		info->data_nop_desc->bInterfaceNumber = gsi->data_id;
 
+	return 0;
+}
+
+
+static int gsi_update_function_bind_params(struct f_gsi *gsi,
+	struct usb_composite_dev *cdev,
+	struct gsi_function_bind_info *info)
+{
+	struct usb_ep *ep;
+	struct usb_cdc_notification *event;
+	struct usb_function *f = &gsi->function;
+	int status;
+
+	status = gsi_assign_string_ids(gsi, cdev, info);
+	if (status < 0)
+		return status;
+
 	/* allocate instance-specific endpoints */
 	if (info->fs_in_desc) {
-		ep = usb_ep_autoconfig_by_name(cdev->gadget,
-				info->fs_in_desc, info->in_epname);
+		ep = usb_ep_autoconfig(cdev->gadget, info->fs_in_desc);
 		if (!ep)
 			goto fail;
 		gsi->d_port.in_ep = ep;
-		msm_ep_config(gsi->d_port.in_ep, NULL, 0);
+		msm_ep_set_mode(gsi->d_port.in_ep, USB_EP_GSI);
 		ep->driver_data = cdev;	/* claim */
 	}
 
 	if (info->fs_out_desc) {
-		ep = usb_ep_autoconfig_by_name(cdev->gadget,
-				info->fs_out_desc, info->out_epname);
+		ep = usb_ep_autoconfig(cdev->gadget, info->fs_out_desc);
 		if (!ep)
 			goto fail;
 		gsi->d_port.out_ep = ep;
-		msm_ep_config(gsi->d_port.out_ep, NULL, 0);
+		msm_ep_set_mode(gsi->d_port.out_ep, USB_EP_GSI);
 		ep->driver_data = cdev;	/* claim */
 	}
 
@@ -2907,7 +3036,7 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 		gsi->c_port.notify_req->buf =
 			kmalloc(info->notify_buf_len, GFP_KERNEL);
 		if (!gsi->c_port.notify_req->buf)
-			goto fail;
+			goto free_req;
 
 		gsi->c_port.notify_req->length = info->notify_buf_len;
 		gsi->c_port.notify_req->context = gsi;
@@ -2921,6 +3050,25 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 			event->wIndex = cpu_to_le16(gsi->data_id);
 		else
 			event->wIndex = cpu_to_le16(gsi->ctrl_id);
+
+		if (gsi->prot_id == IPA_USB_NCM) {
+			gsi->ncm_notify_req =
+				usb_ep_alloc_request(gsi->c_port.notify,
+							GFP_KERNEL);
+			if (!gsi->ncm_notify_req)
+				goto free_req;
+
+			gsi->ncm_notify_req->buf = kmalloc(16, GFP_KERNEL);
+			if (!gsi->ncm_notify_req->buf) {
+				usb_ep_free_request(gsi->c_port.notify,
+						gsi->ncm_notify_req);
+				gsi->ncm_notify_req = NULL;
+				goto free_req;
+			}
+
+			gsi->ncm_notify_req->context = gsi;
+			gsi->ncm_notify_req->complete = gsi_ncm_notify_complete;
+		}
 
 		event->wLength = cpu_to_le16(0);
 	}
@@ -2960,64 +3108,43 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 	status = usb_assign_descriptors(f, info->fs_desc_hdr, info->hs_desc_hdr,
 					info->ss_desc_hdr, info->ss_desc_hdr);
 	if (status)
-		goto fail;
+		goto free_req_buf;
 
 	return 0;
 
-fail:
-	if (gsi->c_port.notify_req) {
-		kfree(gsi->c_port.notify_req->buf);
-		usb_ep_free_request(gsi->c_port.notify, gsi->c_port.notify_req);
+free_req_buf:
+	if (gsi->prot_id == IPA_USB_NCM) {
+		kfree(gsi->ncm_notify_req->buf);
+		usb_ep_free_request(gsi->c_port.notify, gsi->ncm_notify_req);
 	}
+
+	if (gsi->c_port.notify_req && gsi->c_port.notify_req->buf)
+		kfree(gsi->c_port.notify_req->buf);
+free_req:
+	if (gsi->c_port.notify_req)
+		usb_ep_free_request(gsi->c_port.notify, gsi->c_port.notify_req);
+fail:
 	/* we might as well release our claims on endpoints */
 	if (gsi->c_port.notify)
 		gsi->c_port.notify->driver_data = NULL;
-	if (gsi->d_port.out_ep && gsi->d_port.out_ep->desc)
+	if (gsi->d_port.out_ep && gsi->d_port.out_ep->desc) {
+		msm_ep_set_mode(gsi->d_port.out_ep, USB_EP_NONE);
 		gsi->d_port.out_ep->driver_data = NULL;
-	if (gsi->d_port.in_ep && gsi->d_port.in_ep->desc)
+	}
+	if (gsi->d_port.in_ep && gsi->d_port.in_ep->desc) {
+		msm_ep_set_mode(gsi->d_port.in_ep, USB_EP_NONE);
 		gsi->d_port.in_ep->driver_data = NULL;
+	}
 	log_event_err("%s: bind failed for %s", __func__, f->name);
 	return -ENOMEM;
 }
 
-static void ipa_ready_callback(void *user_data)
+void ipa_ready_callback(void *ops)
 {
-	struct f_gsi *gsi = user_data;
-
-	log_event_info("%s: ipa is ready\n", __func__);
-
-	gsi->d_port.ipa_ready = true;
-	wake_up_interruptible(&gsi->d_port.wait_for_ipa_ready);
+	memcpy(&ipa_ops, ops, sizeof(struct ipa_usb_ops));
+	complete_all(&wait_for_ipa_ready);
 }
-
-static void gsi_get_ether_addr(const char *str, u8 *dev_addr)
-{
-	if (str) {
-		unsigned int i;
-
-		for (i = 0; i < ETH_ALEN; i++) {
-			unsigned char num;
-
-			if ((*str == '.') || (*str == ':'))
-				str++;
-			num = hex_to_bin(*str++) << 4;
-			num |= hex_to_bin(*str++);
-			dev_addr[i] = num;
-		}
-		if (is_valid_ether_addr(dev_addr))
-			return;
-	}
-	random_ether_addr(dev_addr);
-}
-
-void rmnet_gsi_update_in_buffer_mem_type(struct usb_function *f, bool use_tcm)
-{
-	struct f_gsi *gsi = func_to_gsi(f);
-
-	if (gsi && gsi->prot_id == IPA_USB_RMNET)
-		gsi->rmnet_use_tcm_mem = use_tcm;
-}
-EXPORT_SYMBOL(rmnet_gsi_update_in_buffer_mem_type);
+EXPORT_SYMBOL(ipa_ready_callback);
 
 static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 {
@@ -3025,8 +3152,6 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 	struct gsi_function_bind_info info = {0};
 	struct f_gsi *gsi = func_to_gsi(f);
 	struct rndis_params *params;
-	struct usb_os_desc *descs[1];
-	struct gsi_opts *opts;
 	int status;
 	__u8  class;
 	__u8  subclass;
@@ -3042,11 +3167,9 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 			goto fail;
 	}
 
-	if (gsi->prot_id != IPA_USB_GPS) {
-		status = gsi->data_id = usb_interface_id(c, f);
-		if (status < 0)
-			goto fail;
-	}
+	status = gsi->data_id = usb_interface_id(c, f);
+	if (status < 0)
+		goto fail;
 
 	switch (gsi->prot_id) {
 	case IPA_USB_RNDIS:
@@ -3089,15 +3212,11 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 		rndis_set_param_medium(gsi->params, RNDIS_MEDIUM_802_3, 0);
 
 		/* export host's Ethernet address in CDC format */
-		gsi_get_ether_addr(gsi->dev_addr,
-				   gsi->d_port.ipa_init_params.device_ethaddr);
-
-		gsi_get_ether_addr(gsi->host_addr,
-				   gsi->d_port.ipa_init_params.host_ethaddr);
-
+		eth_random_addr(gsi->d_port.ipa_init_params.device_ethaddr);
+		eth_random_addr(gsi->d_port.ipa_init_params.host_ethaddr);
 		log_event_dbg("setting host_ethaddr=%pM, device_ethaddr = %pM",
-				gsi->d_port.ipa_init_params.host_ethaddr,
-				gsi->d_port.ipa_init_params.device_ethaddr);
+		gsi->d_port.ipa_init_params.host_ethaddr,
+		gsi->d_port.ipa_init_params.device_ethaddr);
 		memcpy(gsi->ethaddr, &gsi->d_port.ipa_init_params.host_ethaddr,
 				ETH_ALEN);
 		rndis_set_host_mac(gsi->params, gsi->ethaddr);
@@ -3213,30 +3332,74 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 		gsi->d_port.in_aggr_size = GSI_IN_MBIM_AGGR_SIZE;
 		info.in_req_buf_len = GSI_IN_MBIM_AGGR_SIZE;
 		info.in_req_num_buf = GSI_NUM_IN_BUFFERS;
-		gsi->d_port.out_aggr_size = GSI_OUT_MBIM_AGGR_SIZE;
+		gsi->d_port.out_aggr_size = GSI_OUT_AGGR_SIZE;
 		info.out_req_buf_len = GSI_OUT_MBIM_BUF_LEN;
 		info.out_req_num_buf = GSI_NUM_OUT_BUFFERS;
 		info.notify_buf_len = sizeof(struct usb_cdc_notification);
 		mbim_gsi_desc.wMaxSegmentSize = cpu_to_le16(0x800);
 
-		if (cdev->use_os_string) {
-			f->os_desc_table = kzalloc(sizeof(*f->os_desc_table),
-						GFP_KERNEL);
-			if (!f->os_desc_table)
-				return -ENOMEM;
-			opts = container_of(f->fi, struct gsi_opts, func_inst);
-			f->os_desc_n = 1;
-			f->os_desc_table[0].os_desc = &opts->os_desc;
-			f->os_desc_table[0].if_id = gsi->data_id;
-			opts->os_desc.ext_compat_id = opts->ext_compat_id;
-			descs[0] = &opts->os_desc;
-			snprintf(sub_compatible_id, sizeof(sub_compatible_id),
-					"%u", c->bConfigurationValue);
-			memcpy(descs[0]->ext_compat_id, compatible_id,
-					strlen(compatible_id));
-			memcpy(descs[0]->ext_compat_id + 8, sub_compatible_id,
-					strlen(sub_compatible_id));
+		/*
+		 * If MBIM is bound in a config other than the first, tell
+		 * Windows about it by returning the num as a string in the
+		 * OS descriptor's subCompatibleID field. Windows only supports
+		 * up to config #4.
+		 */
+		if (c->bConfigurationValue >= 2 &&
+				c->bConfigurationValue <= 4) {
+			log_event_dbg("MBIM in configuration %d",
+					c->bConfigurationValue);
+			mbim_gsi_ext_config_desc.function.subCompatibleID[0] =
+				c->bConfigurationValue + '0';
 		}
+		break;
+	case IPA_USB_NCM:
+		info.string_defs = ncm_string_defs;
+		info.ctrl_desc = &ncm_control_intf;
+		info.ctrl_str_idx = STRING_CTRL_IDX;
+		info.data_desc = &ncm_data_intf;
+		info.data_str_idx = STRING_DATA_IDX;
+		info.data_nop_desc = &ncm_data_nop_intf;
+		info.iad_desc = &ncm_iad_desc;
+		info.iad_str_idx = STRING_IAD_IDX;
+		info.cdc_eth_desc = &ecm_desc;
+		info.mac_str_idx = STRING_MAC_IDX;
+		info.union_desc = &ncm_union_desc;
+		info.fs_in_desc = &fs_ncm_in_desc;
+		info.fs_out_desc = &fs_ncm_out_desc;
+		info.fs_notify_desc = &fs_ncm_notify_desc;
+		info.hs_in_desc = &hs_ncm_in_desc;
+		info.hs_out_desc = &hs_ncm_out_desc;
+		info.hs_notify_desc = &hs_ncm_notify_desc;
+		info.ss_in_desc = &ss_ncm_in_desc;
+		info.ss_out_desc = &ss_ncm_out_desc;
+		info.ss_notify_desc = &ss_ncm_notify_desc;
+		info.fs_desc_hdr = ncm_fs_function;
+		info.hs_desc_hdr = ncm_hs_function;
+		info.ss_desc_hdr = ncm_ss_function;
+		info.in_epname = "gsi-epin";
+		info.out_epname = "gsi-epout";
+		gsi->d_port.in_aggr_size = GSI_IN_NCM_AGGR_SIZE;
+		info.in_req_buf_len = GSI_IN_NCM_AGGR_SIZE;
+		info.in_req_num_buf = GSI_NUM_IN_BUFFERS;
+		gsi->d_port.out_aggr_size = GSI_OUT_AGGR_SIZE;
+		info.out_req_buf_len = GSI_OUT_NCM_BUF_LEN;
+		info.out_req_num_buf = GSI_NUM_OUT_BUFFERS;
+		info.notify_buf_len = sizeof(struct usb_cdc_notification);
+		/* export host's Ethernet address in CDC format */
+		eth_random_addr(gsi->d_port.ipa_init_params.device_ethaddr);
+		eth_random_addr(gsi->d_port.ipa_init_params.host_ethaddr);
+		log_event_dbg("setting host_ethaddr=%pM, device_ethaddr = %pM",
+		gsi->d_port.ipa_init_params.host_ethaddr,
+		gsi->d_port.ipa_init_params.device_ethaddr);
+		scnprintf(gsi->ethaddr, sizeof(gsi->ethaddr),
+		"%02X%02X%02X%02X%02X%02X",
+		gsi->d_port.ipa_init_params.host_ethaddr[0],
+		gsi->d_port.ipa_init_params.host_ethaddr[1],
+		gsi->d_port.ipa_init_params.host_ethaddr[2],
+		gsi->d_port.ipa_init_params.host_ethaddr[3],
+		gsi->d_port.ipa_init_params.host_ethaddr[4],
+		gsi->d_port.ipa_init_params.host_ethaddr[5]);
+		ncm_string_defs[STRING_MAC_IDX].s = gsi->ethaddr;
 		break;
 	case IPA_USB_RMNET:
 		info.string_defs = rmnet_gsi_string_defs;
@@ -3259,8 +3422,8 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 		gsi->d_port.in_aggr_size = GSI_IN_RMNET_AGGR_SIZE;
 		info.in_req_buf_len = GSI_IN_RMNET_BUFF_SIZE;
 		info.in_req_num_buf = GSI_NUM_IN_RMNET_BUFFERS;
-		info.out_req_buf_len = GSI_OUT_RMNET_BUF_LEN;
 		gsi->d_port.out_aggr_size = GSI_OUT_AGGR_SIZE;
+		info.out_req_buf_len = GSI_OUT_RMNET_BUF_LEN;
 		info.out_req_num_buf = GSI_NUM_OUT_BUFFERS;
 		info.notify_buf_len = sizeof(struct usb_cdc_notification);
 		break;
@@ -3297,17 +3460,13 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 		info.notify_buf_len = GSI_CTRL_NOTIFY_BUFF_LEN;
 
 		/* export host's Ethernet address in CDC format */
-		gsi_get_ether_addr(gsi->dev_addr,
-				   gsi->d_port.ipa_init_params.device_ethaddr);
-
-		gsi_get_ether_addr(gsi->host_addr,
-				   gsi->d_port.ipa_init_params.host_ethaddr);
-
+		eth_random_addr(gsi->d_port.ipa_init_params.device_ethaddr);
+		eth_random_addr(gsi->d_port.ipa_init_params.host_ethaddr);
 		log_event_dbg("setting host_ethaddr=%pM, device_ethaddr = %pM",
-				gsi->d_port.ipa_init_params.host_ethaddr,
-				gsi->d_port.ipa_init_params.device_ethaddr);
+		gsi->d_port.ipa_init_params.host_ethaddr,
+		gsi->d_port.ipa_init_params.device_ethaddr);
 
-		snprintf(gsi->ethaddr, sizeof(gsi->ethaddr),
+		scnprintf(gsi->ethaddr, sizeof(gsi->ethaddr),
 		"%02X%02X%02X%02X%02X%02X",
 		gsi->d_port.ipa_init_params.host_ethaddr[0],
 		gsi->d_port.ipa_init_params.host_ethaddr[1],
@@ -3329,20 +3488,8 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 		info.ss_desc_hdr = qdss_gsi_ss_data_only_desc;
 		info.in_epname = "gsi-epin";
 		info.out_epname = "";
-		info.in_req_buf_len = GSI_IN_DPL_BUFF_SIZE;
-		info.in_req_num_buf = GSI_NUM_IN_DPL_BUFFERS;
-		info.notify_buf_len = sizeof(struct usb_cdc_notification);
-		break;
-	case IPA_USB_GPS:
-		info.string_defs = gps_string_defs;
-		info.ctrl_str_idx = 0;
-		info.ctrl_desc = &gps_interface_desc;
-		info.fs_notify_desc = &gps_fs_notify_desc;
-		info.hs_notify_desc = &gps_hs_notify_desc;
-		info.ss_notify_desc = &gps_ss_notify_desc;
-		info.fs_desc_hdr = gps_fs_function;
-		info.hs_desc_hdr = gps_hs_function;
-		info.ss_desc_hdr = gps_ss_function;
+		info.in_req_buf_len = 16384;
+		info.in_req_num_buf = GSI_NUM_IN_BUFFERS;
 		info.notify_buf_len = sizeof(struct usb_cdc_notification);
 		break;
 	default:
@@ -3351,56 +3498,58 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 		return -EINVAL;
 	}
 
-	status = gsi_update_function_bind_params(gsi, cdev, &info);
+	status = gsi_complete_bind(gsi, cdev, &info);
 	if (status)
 		goto dereg_rndis;
 
-	if (gsi->prot_id == IPA_USB_GPS)
-		goto skip_ipa_init;
-
-	status = ipa_register_ipa_ready_cb(ipa_ready_callback, gsi);
-	if (!status) {
-		log_event_info("%s: ipa is not ready", __func__);
-		status = wait_event_interruptible_timeout(
-			gsi->d_port.wait_for_ipa_ready, gsi->d_port.ipa_ready,
-			msecs_to_jiffies(GSI_IPA_READY_TIMEOUT));
-		if (!status) {
-			log_event_err("%s: ipa ready timeout", __func__);
-			status = -ETIMEDOUT;
-			goto dereg_rndis;
-		}
-	}
-
-	gsi->d_port.ipa_usb_notify_cb = ipa_usb_notify_cb;
-	status = ipa_usb_init_teth_prot(gsi->prot_id,
-		&gsi->d_port.ipa_init_params, gsi->d_port.ipa_usb_notify_cb,
-		gsi);
-	if (status) {
-		log_event_err("%s: failed to init teth prot(%d) with err:%d",
-					__func__, gsi->prot_id, status);
-		goto dereg_rndis;
-	}
-
-	gsi->d_port.sm_state = STATE_INITIALIZED;
-
-skip_ipa_init:
-	DBG(cdev, "%s: %s speed IN/%s OUT/%s NOTIFY/%s\n",
-			f->name,
-			gadget_is_superspeed(c->cdev->gadget) ? "super" :
-			gadget_is_dualspeed(c->cdev->gadget) ? "dual" : "full",
-			(gsi->d_port.in_ep == NULL ? "NULL" :
-					gsi->d_port.in_ep->name),
-			(gsi->d_port.out_ep == NULL ? "NULL" :
-					gsi->d_port.out_ep->name),
-			(gsi->c_port.notify == NULL ? "NULL" :
-					gsi->c_port.notify->name));
 	return 0;
 
 dereg_rndis:
 	rndis_deregister(gsi->params);
-	kfree(f->os_desc_table);
 fail:
 	return status;
+}
+
+static int gsi_complete_bind(struct f_gsi *gsi,
+		struct usb_composite_dev *cdev,
+		struct gsi_function_bind_info *info)
+{
+	int status;
+
+	status = gsi_update_function_bind_params(gsi, cdev, info);
+	if (status)
+		return status;
+
+	status = wait_for_completion_timeout(&wait_for_ipa_ready,
+			msecs_to_jiffies(GSI_IPA_READY_TIMEOUT));
+	if (!status) {
+		log_event_err("%s: ipa ready timeout", __func__);
+		return -ETIMEDOUT;
+	}
+
+	gsi->d_port.ipa_ops = &ipa_ops;
+	gsi->d_port.ipa_usb_notify_cb = ipa_usb_notify_cb;
+	status = gsi->d_port.ipa_ops->init_teth_prot(gsi->prot_id,
+		&gsi->d_port.ipa_init_params,
+		gsi->d_port.ipa_usb_notify_cb,
+		gsi);
+	if (status) {
+		log_event_err("%s: failed to init teth prot(%d) with err:%d",
+		__func__, gsi->prot_id, status);
+		return status;
+	}
+
+	gsi->d_port.sm_state = STATE_INITIALIZED;
+
+	DBG(cdev, "%s: %s speed IN/%s OUT/%s NOTIFY/%s\n",
+	gsi->function.name,
+	gadget_is_superspeed(cdev->gadget) ? "super" :
+	gadget_is_dualspeed(cdev->gadget) ? "dual" : "full",
+	(gsi->d_port.in_ep == NULL ? "NULL" : gsi->d_port.in_ep->name),
+	(gsi->d_port.out_ep == NULL ? "NULL" : gsi->d_port.out_ep->name),
+	(gsi->c_port.notify == NULL ? "NULL" : gsi->c_port.notify->name));
+
+	return 0;
 }
 
 static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
@@ -3408,18 +3557,22 @@ static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
 	struct f_gsi *gsi = func_to_gsi(f);
 
 	log_event_dbg("%s:id:%d: dwq start", __func__, gsi->prot_id);
+
+	if (atomic_read(&gsi->connected))
+		gsi_disable(f);
+
 	/*
 	 * Use drain_workqueue to accomplish below conditions:
 	 * 1. Make sure that any running work completed
 	 * 2. Make sure to wait until all pending work completed i.e. workqueue
 	 * is not having any pending work.
-	 * Above conditions are making sure that ipa_usb_deinit_teth_prot()
+	 * Above conditions are making sure that deinit_teth_prot()
 	 * with ipa driver shall not fail due to unexpected state.
 	 */
 	drain_workqueue(gsi->d_port.ipa_usb_wq);
 	log_event_dbg("%s:id:%d: dwq end", __func__, gsi->prot_id);
 
-	ipa_usb_deinit_teth_prot(gsi->prot_id);
+	gsi->d_port.ipa_ops->deinit_teth_prot(gsi->prot_id);
 
 	/* Reset string ids */
 	rndis_gsi_string_defs[0].id = 0;
@@ -3427,18 +3580,15 @@ static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
 	rmnet_gsi_string_defs[0].id = 0;
 	mbim_gsi_string_defs[0].id  = 0;
 	qdss_gsi_string_defs[0].id  = 0;
-	gsi->func_wakeup_pending = false;
-	atomic_set(&gsi->connected, 0);
+	ncm_string_defs[0].id = 0;
+
 	if (gsi->prot_id == IPA_USB_RNDIS) {
 		gsi->d_port.sm_state = STATE_UNINITIALIZED;
 		rndis_deregister(gsi->params);
 	}
 
-	if (gsi->prot_id == IPA_USB_MBIM) {
-		kfree(f->os_desc_table);
-		f->os_desc_table = NULL;
-		f->os_desc_n = 0;
-	}
+	if (gsi->prot_id == IPA_USB_MBIM)
+		mbim_gsi_ext_config_desc.function.subCompatibleID[0] = 0;
 
 	usb_free_all_descriptors(f);
 
@@ -3446,13 +3596,16 @@ static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
 		kfree(gsi->c_port.notify_req->buf);
 		usb_ep_free_request(gsi->c_port.notify, gsi->c_port.notify_req);
 	}
+
+	if ((gsi->c_port.notify) && (gsi->prot_id == IPA_USB_NCM)) {
+		kfree(gsi->ncm_notify_req->buf);
+		usb_ep_free_request(gsi->c_port.notify, gsi->ncm_notify_req);
+	}
 }
 
 
 static void gsi_free_func(struct usb_function *f)
-{
-	pr_debug("%s\n", __func__);
-}
+{ }
 
 static int gsi_bind_config(struct f_gsi *gsi)
 {
@@ -3478,13 +3631,13 @@ static int gsi_bind_config(struct f_gsi *gsi)
 		gsi->function.name = "mbim";
 		gsi->function.strings = mbim_gsi_strings;
 		break;
+	case IPA_USB_NCM:
+		gsi->function.name = "ncm";
+		gsi->function.strings = ncm_strings;
+		break;
 	case IPA_USB_DIAG:
 		gsi->function.name = "dpl";
 		gsi->function.strings = qdss_gsi_strings;
-		break;
-	case IPA_USB_GPS:
-		gsi->function.name = "gps";
-		gsi->function.strings = gps_strings;
 		break;
 	default:
 		log_event_err("%s: invalid prot id %d", __func__, prot_id);
@@ -3525,8 +3678,6 @@ static struct f_gsi *gsi_function_init(enum ipa_usb_teth_prot prot_id)
 	}
 
 	spin_lock_init(&gsi->d_port.lock);
-
-	init_waitqueue_head(&gsi->d_port.wait_for_ipa_ready);
 
 	INIT_DELAYED_WORK(&gsi->d_port.usb_ipa_w, ipa_work_handler);
 
@@ -3725,7 +3876,7 @@ static ssize_t gsi_rndis_class_id_show(struct config_item *item, char *page)
 {
 	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
 
-	return snprintf(page, PAGE_SIZE, "%d\n", gsi->rndis_id);
+	return scnprintf(page, PAGE_SIZE, "%d\n", gsi->rndis_id);
 }
 
 static ssize_t gsi_rndis_class_id_store(struct config_item *item,
@@ -3746,105 +3897,15 @@ static ssize_t gsi_rndis_class_id_store(struct config_item *item,
 }
 CONFIGFS_ATTR(gsi_, rndis_class_id);
 
-static ssize_t gsi_host_addr_show(struct config_item *item, char *page)
-{
-	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
-
-	return scnprintf(page, PAGE_SIZE, "%s\n", gsi->host_addr);
-}
-
-static ssize_t gsi_host_addr_store(struct config_item *item,
-			const char *page, size_t len)
-{
-	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
-
-	if (len > GSI_MAX_MAC_ADDR_LEN)
-		return -EINVAL;
-
-	strlcpy(gsi->host_addr, page, GSI_MAX_MAC_ADDR_LEN);
-
-	return len;
-}
-CONFIGFS_ATTR(gsi_, host_addr);
-
-static ssize_t gsi_dev_addr_show(struct config_item *item, char *page)
-{
-	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
-
-	return scnprintf(page, PAGE_SIZE, "%s\n", gsi->dev_addr);
-}
-
-static ssize_t gsi_dev_addr_store(struct config_item *item,
-			const char *page, size_t len)
-{
-	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
-
-	if (len > GSI_MAX_MAC_ADDR_LEN)
-		return -EINVAL;
-
-	strlcpy(gsi->dev_addr, page, GSI_MAX_MAC_ADDR_LEN);
-
-	return len;
-}
-CONFIGFS_ATTR(gsi_, dev_addr);
-
 static struct configfs_attribute *gsi_rndis_attrs[] = {
 	&gsi_attr_info,
 	&gsi_attr_rndis_class_id,
-	&gsi_attr_host_addr,
-	&gsi_attr_dev_addr,
 	NULL,
 };
 
 static struct config_item_type gsi_func_rndis_type = {
 	.ct_item_ops	= &gsi_item_ops,
 	.ct_attrs	= gsi_rndis_attrs,
-	.ct_owner	= THIS_MODULE,
-};
-
-static struct configfs_attribute *gsi_ecm_attrs[] = {
-	&gsi_attr_host_addr,
-	&gsi_attr_dev_addr,
-	NULL,
-};
-
-static struct config_item_type gsi_func_ecm_type = {
-	.ct_item_ops	= &gsi_item_ops,
-	.ct_attrs	= gsi_ecm_attrs,
-	.ct_owner	= THIS_MODULE,
-};
-
-static ssize_t gsi_rmnet_use_tcm_mem_show(struct config_item *item, char *page)
-{
-	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
-
-	return scnprintf(page, PAGE_SIZE, "%s\n",
-			gsi->rmnet_use_tcm_mem ? "Enabled" : "Disabled");
-}
-
-static ssize_t gsi_rmnet_use_tcm_mem_store(struct config_item *item,
-			const char *page, size_t len)
-{
-	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
-	bool enable;
-
-	if (kstrtobool(page, &enable))
-		return -EINVAL;
-
-	gsi->rmnet_use_tcm_mem = enable;
-	return len;
-}
-CONFIGFS_ATTR(gsi_, rmnet_use_tcm_mem);
-
-static struct configfs_attribute *gsi_rmnet_attrs[] = {
-	&gsi_attr_info,
-	&gsi_attr_rmnet_use_tcm_mem,
-	NULL,
-};
-
-static struct config_item_type gsi_func_rmnet_type = {
-	.ct_item_ops	= &gsi_item_ops,
-	.ct_attrs	= gsi_rmnet_attrs,
 	.ct_owner	= THIS_MODULE,
 };
 
@@ -3855,23 +3916,12 @@ static void gsi_inst_clean(struct gsi_opts *opts)
 
 	if (opts->gsi->c_port.cdev.dev) {
 		struct cdev *cdev = &opts->gsi->c_port.cdev;
-		struct f_gsi *gsi = opts->gsi;
 		int minor = MINOR(cdev->dev);
-
-		if (gsi->c_port.dev)
-			dev_set_drvdata(gsi->c_port.dev, NULL);
-
-		if (gsi->c_port.uevent_wq) {
-			cancel_work_sync(&gsi->c_port.uevent_work);
-			destroy_workqueue(gsi->c_port.uevent_wq);
-			gsi->c_port.uevent_wq = NULL;
-		}
 
 		device_destroy(gsi_class, cdev->dev);
 		cdev_del(cdev);
 		cdev->dev = 0;
-		gsi->c_port.dev = NULL;
-		ida_simple_remove(&gsi_ida, minor);
+		ida_free(&gsi_ida, minor);
 	}
 
 	kfree(opts->gsi);
@@ -3886,8 +3936,6 @@ static int gsi_set_inst_name(struct usb_function_instance *fi,
 	char gsi_inst_name[MAX_INST_NAME_LEN + sizeof("gsi.") + 1];
 	void *ipc_log_ctxt;
 	struct gsi_opts *opts, *opts_prev;
-	struct usb_os_desc *descs[1];
-	char *names[1];
 
 	opts = container_of(fi, struct gsi_opts, func_inst);
 
@@ -3912,28 +3960,10 @@ static int gsi_set_inst_name(struct usb_function_instance *fi,
 	}
 	mutex_unlock(&inst_status[prot_id].gsi_lock);
 
-	if (prot_id == IPA_USB_RMNET)
-		config_group_init_type_name(&opts->func_inst.group,
-						fi->group.cg_item.ci_name,
-						&gsi_func_rmnet_type);
 	if (prot_id == IPA_USB_RNDIS)
 		config_group_init_type_name(&opts->func_inst.group,
 						fi->group.cg_item.ci_name,
 						&gsi_func_rndis_type);
-	if (prot_id == IPA_USB_ECM)
-		config_group_init_type_name(&opts->func_inst.group,
-						fi->group.cg_item.ci_name,
-						&gsi_func_ecm_type);
-
-	if (prot_id == IPA_USB_MBIM) {
-		opts->os_desc.ext_compat_id = opts->ext_compat_id;
-		INIT_LIST_HEAD(&opts->os_desc.ext_prop);
-		descs[0] = &opts->os_desc;
-		names[0] = "MBIM";
-		opts->interf_group = usb_os_desc_prepare_interf_dir(
-						&opts->func_inst.group, 1,
-						descs, names, THIS_MODULE);
-	}
 
 	gsi = gsi_function_init(prot_id);
 	if (IS_ERR(gsi))
@@ -3944,7 +3974,7 @@ static int gsi_set_inst_name(struct usb_function_instance *fi,
 	 * create instance name with prefixing "gsi." to differentiate
 	 * ipc log debugfs entry
 	 */
-	snprintf(gsi_inst_name, sizeof(gsi_inst_name), "gsi.%s", name);
+	scnprintf(gsi_inst_name, sizeof(gsi_inst_name), "gsi.%s", name);
 	ipc_log_ctxt = ipc_log_context_create(NUM_LOG_PAGES, gsi_inst_name, 0);
 	if (!ipc_log_ctxt)
 		pr_err("%s: Err allocating ipc_log_ctxt for prot:%s\n",
@@ -3983,8 +4013,6 @@ static void gsi_free_inst(struct usb_function_instance *f)
 	}
 
 	ipc_log_context_destroy(opts->gsi->ipc_log_ctxt);
-	if (opts && opts->interf_group)
-		kfree(opts->interf_group);
 	/* Clear instance status */
 	gsi_inst_clean(opts);
 	inst_status[prot_id].inst_exist = false;
@@ -4023,43 +4051,8 @@ static struct usb_function *gsi_alloc(struct usb_function_instance *fi)
 }
 
 DECLARE_USB_FUNCTION(gsi, gsi_alloc_inst, gsi_alloc);
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("GSI function driver");
-
-static int usb_gsi_uevent(struct device *dev, struct kobj_uevent_env *env)
-{
-	struct gsi_ctrl_port *c_port = dev_get_drvdata(dev);
-	struct f_gsi *gsi;
-	char *str = "undefined";
-
-	if (!c_port) {
-		dev_dbg(dev, "%s: gsi is not initialized\n", __func__);
-		add_uevent_var(env, "STATE=%s", str);
-		return 0;
-	}
-
-	gsi = c_port_to_gsi(c_port);
-
-	switch (gsi->prot_id) {
-	case IPA_USB_RMNET:
-		str = gsi->rmnet_dtr_status ? "connected" : "disconnected";
-		break;
-	case IPA_USB_MBIM:
-	case IPA_USB_DIAG:
-	case IPA_USB_GPS:
-		str = atomic_read(&gsi->connected) ?
-					"connected" : "disconnected";
-		break;
-	default:
-		return 0;
-	}
-
-	add_uevent_var(env, "STATE=%s", str);
-
-	log_event_dbg("%s:STATE=%s\n", c_port->name, str);
-
-	return 0;
-}
 
 static int fgsi_init(void)
 {
@@ -4077,14 +4070,13 @@ static int fgsi_init(void)
 	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++)
 		mutex_init(&inst_status[i].gsi_lock);
 
-	gsi_class = class_create(THIS_MODULE, "gsi_usb");
+	gsi_class = class_create("gsi_usb");
 	if (IS_ERR(gsi_class)) {
 		ret = PTR_ERR(gsi_class);
 		gsi_class = NULL;
 		pr_err("%s: class_create() failed:%d\n", __func__, ret);
 		return ret;
 	}
-	gsi_class->dev_uevent = usb_gsi_uevent;
 
 	ret = alloc_chrdev_region(&dev, 0, MAX_CDEV_INSTANCES, "gsi_usb");
 	if (ret) {

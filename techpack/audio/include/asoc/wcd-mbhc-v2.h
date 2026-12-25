@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Copyright (c) 2014-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __WCD_MBHC_V2_H__
 #define __WCD_MBHC_V2_H__
@@ -61,7 +62,7 @@ do {                                                    \
 #define WCD_MBHC_REG_READ(function, val)	        \
 do {                                                    \
 	if (mbhc->wcd_mbhc_regs[function].reg) {        \
-		val = (((snd_soc_component_read32(mbhc->component,	\
+		val = (((snd_soc_component_read(mbhc->component,	\
 		mbhc->wcd_mbhc_regs[function].reg)) &	\
 		(mbhc->wcd_mbhc_regs[function].mask)) >> \
 		(mbhc->wcd_mbhc_regs[function].offset)); \
@@ -139,11 +140,7 @@ do {                                                    \
 #define SPECIAL_HS_DETECT_TIME_MS (2 * 1000)
 #define MBHC_BUTTON_PRESS_THRESHOLD_MIN 250
 #define GND_MIC_SWAP_THRESHOLD 4
-#ifdef CONFIG_TARGET_PRODUCT_TAOYAO
-#define GND_MIC_USBC_SWAP_THRESHOLD 4
-#else
 #define GND_MIC_USBC_SWAP_THRESHOLD 2
-#endif
 #define WCD_FAKE_REMOVAL_MIN_PERIOD_MS 100
 #define HS_VREF_MIN_VAL 1400
 #define FW_READ_ATTEMPTS 15
@@ -264,7 +261,6 @@ enum {
 	MICB_PULLUP_DISABLE,
 	MICB_ENABLE,
 	MICB_DISABLE,
-	MICB2_DISABLE,
 };
 
 enum {
@@ -442,9 +438,6 @@ struct wcd_mbhc_config {
 	bool enable_anc_mic_detect;
 	u32 enable_usbc_analog;
 	bool moisture_duty_cycle_en;
-	int uart_audio_switch_gpio;
-	struct device_node *uart_audio_switch_gpio_p; /* used by pinctrl API */
-	bool flip_switch;
 };
 
 struct wcd_mbhc_intr {
@@ -642,8 +635,5 @@ int wcd_cancel_btn_work(struct wcd_mbhc *mbhc);
 int wcd_mbhc_get_button_mask(struct wcd_mbhc *mbhc);
 void wcd_mbhc_report_plug(struct wcd_mbhc *mbhc, int insertion,
 			enum snd_jack_types jack_type);
-#ifdef CONFIG_FASTBOOT_CMD_CTRL_UART
-extern bool is_early_cons_enabled;
-#endif
 
 #endif /* __WCD_MBHC_V2_H__ */

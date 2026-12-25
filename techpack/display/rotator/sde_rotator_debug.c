@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2015-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
  */
 #define pr_fmt(fmt)	"%s: " fmt, __func__
 
@@ -16,11 +17,11 @@
 #include "sde_rotator_dev.h"
 #include "sde_rotator_trace.h"
 
-#ifdef CONFIG_MSM_SDE_ROTATOR_EVTLOG_DEBUG
+#if IS_ENABLED(CONFIG_MSM_SDE_ROTATOR_EVTLOG_DEBUG)
 #define SDE_EVTLOG_DEFAULT_ENABLE 1
 #else
 #define SDE_EVTLOG_DEFAULT_ENABLE 0
-#endif
+#endif /* CONFIG_MSM_SDE_ROTATOR_EVTLOG_DEBUG */
 #define SDE_EVTLOG_DEFAULT_PANIC 1
 #define SDE_EVTLOG_DEFAULT_REGDUMP SDE_ROT_DBG_DUMP_IN_MEM
 #define SDE_EVTLOG_DEFAULT_VBIF_DBGBUSDUMP SDE_ROT_DBG_DUMP_IN_MEM
@@ -619,6 +620,7 @@ static void sde_rot_evtlog_debug_work(struct work_struct *work)
 		sde_rot_dbg_evtlog.work_rot_dbgbus);
 }
 
+#if defined(CONFIG_MSM_SDE_ROTATOR_EVTLOG_DEBUG) && defined(CONFIG_DEBUG_FS)
 /*
  * sde_rot_evtlog_tout_handler - log dump timeout handler
  * @queue: boolean indicate putting log dump into queue
@@ -716,6 +718,7 @@ void sde_rot_evtlog(const char *name, int line, int flag, ...)
 
 	spin_unlock_irqrestore(&sde_rot_xlock, flags);
 }
+#endif
 
 /*
  * sde_rotator_stat_show - Show statistics on read to this debugfs file
@@ -876,18 +879,10 @@ static int sde_rotator_base_create_debugfs(
 		struct sde_rot_data_type *mdata,
 		struct dentry *debugfs_root)
 {
-	if (!debugfs_create_u32("iommu_ref_cnt", 0444,
-			debugfs_root, &mdata->iommu_ref_cnt)) {
-		SDEROT_WARN("failed to create debugfs iommu ref cnt\n");
-		return -EINVAL;
-	}
+	debugfs_create_u32("iommu_ref_cnt", 0444, debugfs_root, &mdata->iommu_ref_cnt);
 
 	mdata->clk_always_on = false;
-	if (!debugfs_create_bool("clk_always_on", 0644,
-			debugfs_root, &mdata->clk_always_on)) {
-		SDEROT_WARN("failed to create debugfs clk_always_on\n");
-		return -EINVAL;
-	}
+	debugfs_create_bool("clk_always_on", 0644, debugfs_root, &mdata->clk_always_on);
 
 	return 0;
 }
@@ -903,29 +898,13 @@ static int sde_rotator_core_create_debugfs(
 {
 	int ret;
 
-	if (!debugfs_create_u32("hwacquire_timeout", 0400,
-			debugfs_root, &mgr->hwacquire_timeout)) {
-		SDEROT_WARN("failed to create debugfs hw acquire timeout\n");
-		return -EINVAL;
-	}
+	debugfs_create_u32("hwacquire_timeout", 0400, debugfs_root, &mgr->hwacquire_timeout);
 
-	if (!debugfs_create_u32("ppc_numer", 0644,
-			debugfs_root, &mgr->pixel_per_clk.numer)) {
-		SDEROT_WARN("failed to create debugfs ppc numerator\n");
-		return -EINVAL;
-	}
+	debugfs_create_u32("ppc_numer", 0644, debugfs_root, &mgr->pixel_per_clk.numer);
 
-	if (!debugfs_create_u32("ppc_denom", 0600,
-			debugfs_root, &mgr->pixel_per_clk.denom)) {
-		SDEROT_WARN("failed to create debugfs ppc denominator\n");
-		return -EINVAL;
-	}
+	debugfs_create_u32("ppc_denom", 0600, debugfs_root, &mgr->pixel_per_clk.denom);
 
-	if (!debugfs_create_u64("enable_bw_vote", 0644,
-			debugfs_root, &mgr->enable_bw_vote)) {
-		SDEROT_WARN("failed to create enable_bw_vote\n");
-		return -EINVAL;
-	}
+	debugfs_create_u64("enable_bw_vote", 0644, debugfs_root, &mgr->enable_bw_vote);
 
 	if (mgr->ops_hw_create_debugfs) {
 		ret = mgr->ops_hw_create_debugfs(mgr, debugfs_root);
@@ -1296,40 +1275,15 @@ struct dentry *sde_rotator_create_debugfs(
 		return NULL;
 	}
 
-	if (!debugfs_create_u32("fence_timeout", 0400,
-			debugfs_root, &rot_dev->fence_timeout)) {
-		SDEROT_ERR("fail create fence_timeout\n");
-		debugfs_remove_recursive(debugfs_root);
-		return NULL;
-	}
+	debugfs_create_u32("fence_timeout", 0400, debugfs_root, &rot_dev->fence_timeout);
 
-	if (!debugfs_create_u32("open_timeout", 0400,
-			debugfs_root, &rot_dev->open_timeout)) {
-		SDEROT_ERR("fail create open_timeout\n");
-		debugfs_remove_recursive(debugfs_root);
-		return NULL;
-	}
+	debugfs_create_u32("open_timeout", 0400, debugfs_root, &rot_dev->open_timeout);
 
-	if (!debugfs_create_u32("disable_syscache", 0400,
-			debugfs_root, &rot_dev->disable_syscache)) {
-		SDEROT_ERR("fail create disable_syscache\n");
-		debugfs_remove_recursive(debugfs_root);
-		return NULL;
-	}
+	debugfs_create_u32("disable_syscache", 0400, debugfs_root, &rot_dev->disable_syscache);
 
-	if (!debugfs_create_u32("streamoff_timeout", 0400,
-			debugfs_root, &rot_dev->streamoff_timeout)) {
-		SDEROT_ERR("fail create streamoff_timeout\n");
-		debugfs_remove_recursive(debugfs_root);
-		return NULL;
-	}
+	debugfs_create_u32("streamoff_timeout", 0400, debugfs_root, &rot_dev->streamoff_timeout);
 
-	if (!debugfs_create_u32("early_submit", 0400,
-			debugfs_root, &rot_dev->early_submit)) {
-		SDEROT_ERR("fail create early_submit\n");
-		debugfs_remove_recursive(debugfs_root);
-		return NULL;
-	}
+	debugfs_create_u32("early_submit", 0400, debugfs_root, &rot_dev->early_submit);
 
 	if (sde_rotator_base_create_debugfs(rot_dev->mdata, debugfs_root)) {
 		SDEROT_ERR("fail create base debugfs\n");

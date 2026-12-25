@@ -33,7 +33,7 @@
 #define WCD937X_MBHC_GET_C1(c)          ((c & 0xC000) >> 14)
 #define WCD937X_MBHC_GET_X1(x)          (x & 0x3FFF)
 /* Z value compared in milliOhm */
-#define WCD937X_MBHC_IS_SECOND_RAMP_REQUIRED(z) ((z > 400000) || (z < 32000))
+#define WCD937X_MBHC_IS_SECOND_RAMP_REQUIRED(z) ((z < 32000))
 #define WCD937X_MBHC_ZDET_CONST         (86 * 16384)
 #define WCD937X_MBHC_MOISTURE_RREF      R_24_KOHM
 
@@ -850,7 +850,7 @@ static int wcd937x_get_hph_type(struct snd_kcontrol *kcontrol,
 			      struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component =
-			snd_soc_kcontrol_component(kcontrol);
+			snd_kcontrol_chip(kcontrol);
 	struct wcd937x_mbhc *wcd937x_mbhc = wcd937x_soc_get_mbhc(component);
 	struct wcd_mbhc *mbhc;
 
@@ -876,7 +876,7 @@ static int wcd937x_hph_impedance_get(struct snd_kcontrol *kcontrol,
 	bool hphr;
 	struct soc_multi_mixer_control *mc;
 	struct snd_soc_component *component =
-			snd_soc_kcontrol_component(kcontrol);
+			snd_kcontrol_chip(kcontrol);
 	struct wcd937x_mbhc *wcd937x_mbhc = wcd937x_soc_get_mbhc(component);
 
 	if (!wcd937x_mbhc) {
@@ -1117,6 +1117,10 @@ int wcd937x_mbhc_init(struct wcd937x_mbhc **mbhc,
 	}
 
 	(*mbhc) = wcd937x_mbhc;
+	snd_soc_add_component_controls(component, impedance_detect_controls,
+				   ARRAY_SIZE(impedance_detect_controls));
+	snd_soc_add_component_controls(component, hph_type_detect_controls,
+				   ARRAY_SIZE(hph_type_detect_controls));
 
 	return 0;
 err:

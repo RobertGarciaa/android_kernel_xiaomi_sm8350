@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/uaccess.h>
@@ -23,9 +23,8 @@
 #include "cam_jpeg_hw_mgr_intf.h"
 #include "cam_jpeg_hw_mgr.h"
 #include "cam_smmu_api.h"
-#include "cam_mem_mgr.h"
+#include "cam_mem_mgr_api.h"
 #include "cam_req_mgr_workq.h"
-#include "cam_mem_mgr.h"
 #include "cam_cdm_intf_api.h"
 #include "cam_debug_util.h"
 #include "cam_common_util.h"
@@ -44,6 +43,17 @@ static int cam_jpeg_insert_cdm_change_base(
 	struct cam_hw_config_args *config_args,
 	struct cam_jpeg_hw_ctx_data *ctx_data,
 	struct cam_jpeg_hw_mgr *hw_mgr);
+
+static inline void cam_jpeg_mgr_move_req_to_free_list(struct cam_jpeg_hw_cfg_req *p_cfg_req)
+{
+	if (!p_cfg_req) {
+		CAM_ERR(CAM_JPEG, "Invalid args");
+		return;
+	}
+
+	cam_mem_put_cpu_buf(p_cfg_req->hw_cfg_args.hw_update_entries[0].handle);
+	list_add_tail(&p_cfg_req->list, &g_jpeg_hw_mgr.free_req_list);
+}
 
 static int cam_jpeg_process_next_hw_update(void *priv, void *data,
 	struct cam_hw_done_event_data *buf_data)
@@ -340,7 +350,7 @@ static int cam_jpeg_mgr_process_irq(void *priv, void *data)
 		&buf_data);
 
 	mutex_lock(&g_jpeg_hw_mgr.hw_mgr_mutex);
-	list_add_tail(&p_cfg_req->list, &hw_mgr->free_req_list);
+	cam_jpeg_mgr_move_req_to_free_list(p_cfg_req);
 	mutex_unlock(&g_jpeg_hw_mgr.hw_mgr_mutex);
 	cam_mem_put_cpu_buf(mem_hdl);
 	return rc;
@@ -723,7 +733,7 @@ static int cam_jpeg_mgr_config_hw(void *hw_mgr_priv, void *config_hw_args)
 err_after_get_task:
 	list_del_init(&p_cfg_req->list);
 err_after_dq_free_list:
-	list_add_tail(&p_cfg_req->list, &hw_mgr->free_req_list);
+	cam_jpeg_mgr_move_req_to_free_list(p_cfg_req);
 
 	return rc;
 }
@@ -931,8 +941,7 @@ static int cam_jpeg_mgr_flush(void *hw_mgr_priv,
 			cam_jpeg_mgr_stop_deinit_dev(hw_mgr, p_cfg_req,
 				dev_type);
 			list_del_init(&p_cfg_req->list);
-			list_add_tail(&p_cfg_req->list,
-				&hw_mgr->free_req_list);
+			cam_jpeg_mgr_move_req_to_free_list(p_cfg_req);
 		}
 	}
 
@@ -994,8 +1003,7 @@ static int cam_jpeg_mgr_flush_req(void *hw_mgr_priv,
 			cam_jpeg_mgr_stop_deinit_dev(hw_mgr, p_cfg_req,
 				dev_type);
 			list_del_init(&p_cfg_req->list);
-			list_add_tail(&p_cfg_req->list,
-				&hw_mgr->free_req_list);
+			cam_jpeg_mgr_move_req_to_free_list(p_cfg_req);
 			b_req_found = true;
 		}
 	}
@@ -1148,13 +1156,13 @@ static int cam_jpeg_mgr_release_hw(void *hw_mgr_priv, void *release_hw_args)
 	if (rc) {
 		mutex_unlock(&hw_mgr->hw_mgr_mutex);
 		CAM_ERR(CAM_JPEG, "JPEG release ctx failed");
-		kfree(ctx_data->cdm_cmd);
+		CAM_MEM_FREE(ctx_data->cdm_cmd);
 		ctx_data->cdm_cmd = NULL;
 
 		return -EINVAL;
 	}
 
-	kfree(ctx_data->cdm_cmd);
+	CAM_MEM_FREE(ctx_data->cdm_cmd);
 	ctx_data->cdm_cmd = NULL;
 	CAM_DBG(CAM_JPEG, "handle %llu", ctx_data);
 
@@ -1204,7 +1212,7 @@ static int cam_jpeg_mgr_acquire_hw(void *hw_mgr_priv, void *acquire_hw_args)
 	ctx_data = &hw_mgr->ctx_data[ctx_id];
 
 	ctx_data->cdm_cmd =
-		kzalloc(((sizeof(struct cam_cdm_bl_request)) +
+		CAM_MEM_ZALLOC(((sizeof(struct cam_cdm_bl_request)) +
 			((CAM_JPEG_HW_ENTRIES_MAX - 1) *
 			sizeof(struct cam_cdm_bl_cmd))), GFP_KERNEL);
 	if (!ctx_data->cdm_cmd) {
@@ -1299,7 +1307,8 @@ start_cdm_hdl_failed:
 		cam_cdm_release(hw_mgr->cdm_info[dev_type][0].cdm_handle);
 	hw_mgr->cdm_info[dev_type][0].ref_cnt--;
 acq_cdm_hdl_failed:
-	kfree(ctx_data->cdm_cmd);
+	CAM_MEM_FREE(ctx_data->cdm_cmd);
+	ctx_data->cdm_cmd = NULL;
 jpeg_release_ctx:
 	cam_jpeg_mgr_release_ctx(hw_mgr, ctx_data);
 	mutex_unlock(&hw_mgr->hw_mgr_mutex);
@@ -1375,7 +1384,7 @@ static int cam_jpeg_setup_workqs(void)
 	}
 
 	g_jpeg_hw_mgr.process_frame_work_data =
-		kzalloc(sizeof(struct cam_jpeg_process_frame_work_data_t) *
+		CAM_MEM_ZALLOC(sizeof(struct cam_jpeg_process_frame_work_data_t) *
 			CAM_JPEG_WORKQ_NUM_TASK, GFP_KERNEL);
 	if (!g_jpeg_hw_mgr.process_frame_work_data) {
 		rc = -ENOMEM;
@@ -1383,7 +1392,7 @@ static int cam_jpeg_setup_workqs(void)
 	}
 
 	g_jpeg_hw_mgr.process_irq_cb_work_data =
-		kzalloc(sizeof(struct cam_jpeg_process_irq_work_data_t) *
+		CAM_MEM_ZALLOC(sizeof(struct cam_jpeg_process_irq_work_data_t) *
 			CAM_JPEG_WORKQ_NUM_TASK, GFP_KERNEL);
 	if (!g_jpeg_hw_mgr.process_irq_cb_work_data) {
 		rc = -ENOMEM;
@@ -1409,7 +1418,8 @@ static int cam_jpeg_setup_workqs(void)
 	return rc;
 
 work_process_irq_cb_data_failed:
-	kfree(g_jpeg_hw_mgr.process_frame_work_data);
+	CAM_MEM_FREE(g_jpeg_hw_mgr.process_frame_work_data);
+	g_jpeg_hw_mgr.process_frame_work_data = NULL;
 work_process_frame_data_failed:
 	cam_req_mgr_workq_destroy(&g_jpeg_hw_mgr.work_process_irq_cb);
 work_process_irq_cb_failed:
@@ -1453,7 +1463,7 @@ static int cam_jpeg_init_devices(struct device_node *of_node,
 		CAM_ERR(CAM_JPEG, "read num enc devices failed %d", rc);
 		goto num_enc_failed;
 	}
-	g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_ENC] = kzalloc(
+	g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_ENC] = CAM_MEM_ZALLOC(
 		sizeof(struct cam_hw_intf *) * num_dev, GFP_KERNEL);
 	if (!g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_ENC]) {
 		rc = -ENOMEM;
@@ -1467,7 +1477,7 @@ static int cam_jpeg_init_devices(struct device_node *of_node,
 		goto num_dma_failed;
 	}
 
-	g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_DMA] = kzalloc(
+	g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_DMA] = CAM_MEM_ZALLOC(
 		sizeof(struct cam_hw_intf *) * num_dma_dev, GFP_KERNEL);
 	if (!g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_DMA]) {
 		rc = -ENOMEM;
@@ -1555,9 +1565,11 @@ static int cam_jpeg_init_devices(struct device_node *of_node,
 	return rc;
 
 compat_hw_name_failed:
-	kfree(g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_DMA]);
+	CAM_MEM_FREE(g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_DMA]);
+	g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_DMA] = NULL;
 num_dma_failed:
-	kfree(g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_ENC]);
+	CAM_MEM_FREE(g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_ENC]);
+	g_jpeg_hw_mgr.devices[CAM_JPEG_DEV_ENC] = NULL;
 num_enc_failed:
 num_dev_failed:
 
@@ -1872,18 +1884,12 @@ static int cam_jpeg_mgr_create_debugfs_entry(void)
 	/* Store parent inode for cleanup in caller */
 	g_jpeg_hw_mgr.dentry = dbgfileptr;
 
-	dbgfileptr = debugfs_create_file("camnoc_misr_test", 0644,
+	debugfs_create_file("camnoc_misr_test", 0644,
 		g_jpeg_hw_mgr.dentry, NULL, &camnoc_misr_test);
 
-	dbgfileptr = debugfs_create_file("bug_on_misr_mismatch", 0644,
+	debugfs_create_file("bug_on_misr_mismatch", 0644,
 		g_jpeg_hw_mgr.dentry, NULL, &bug_on_misr_mismatch);
 
-	if (IS_ERR(dbgfileptr)) {
-		if (PTR_ERR(dbgfileptr) == -ENODEV)
-			CAM_WARN(CAM_JPEG, "DebugFS not enabled in kernel!");
-		else
-			rc = PTR_ERR(dbgfileptr);
-	}
 err:
 	return rc;
 }

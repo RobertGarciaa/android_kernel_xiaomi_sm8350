@@ -20,79 +20,24 @@
 #include <dsp/q6core.h>
 #include <linux/ratelimit.h>
 #include <dsp/msm-audio-event-notify.h>
-/* for elus start */
-#ifdef CONFIG_ELUS_PROXIMITY
-#include <dsp/apr_elliptic.h>
-#endif
-/* for elus end */
 #include <ipc/apr_tal.h>
-/* for mius start */
-#ifdef CONFIG_MIUS_PROXIMITY
-#include <dsp/apr_mius.h>
-#endif
-/* for mius end */
 #include "adsp_err.h"
 #include "q6afecal-hwdep.h"
 
-#ifdef CONFIG_MSM_CSPL
-#include <dsp/msm-cirrus-playback.h>
-#endif
-
-#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
-#if defined(CONFIG_TARGET_PRODUCT_TAOYAO)
-#include "../asoc/codecs/tfa9874/inc/tfa_platform_interface_definition.h"
-#else
-#include "../asoc/codecs/tfa98xx/inc/tfa_platform_interface_definition.h"
-#endif
-#endif
-
-#ifdef AUDIO_FORCE_RESTART_ADSP
-#include <soc/qcom/subsystem_restart.h>
-#define ADSP_ERR_LIMITED_COUNT   (3)
-static int err_count = 0;
-#endif
-
-#if defined(CONFIG_SND_SOC_AW88263S_TDM)
+#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
 #define AFE_MODULE_ID_AWDSP_TX			(0x10013D00)
 #define AFE_MODULE_ID_AWDSP_RX			(0x10013D01)
 #define AFE_PARAM_ID_AWDSP_RX_SET_ENABLE	(0x10013D11)
 #define AFE_PARAM_ID_AWDSP_TX_SET_ENABLE	(0x10013D13)
-#define AFE_PARAM_ID_AWDSP_RX_PARAMS		(0x10013D12)
-
-static int g_aw_tx_port_id = 0;
-static int g_aw_rx_port_id = 0;
-
-void aw_set_port_id(int tx_port_id, int rx_port_id)
-{
-	g_aw_tx_port_id = tx_port_id;
-	g_aw_rx_port_id = rx_port_id;
-}
-EXPORT_SYMBOL(aw_set_port_id);
-#endif /* CONFIG_SND_SOC_AW88263S_TDM */
-
-#if defined(CONFIG_SND_SOC_AW88263S_M20_TDM)
-#define AFE_MODULE_ID_AWDSP_TX			(0x10013D00)
-#define AFE_MODULE_ID_AWDSP_RX			(0x10013D01)
-#define AFE_PARAM_ID_AWDSP_RX_SET_ENABLE	(0x10013D11)
-#define AFE_PARAM_ID_AWDSP_TX_SET_ENABLE	(0x10013D13)
-#define AFE_PARAM_ID_AWDSP_RX_PARAMS     (0x10013D12)
+#define AFE_PARAM_ID_AWDSP_RX_PARAMS            (0x10013D12)
 
 void aw_cal_unmap_memory(void);
-static int g_aw_tx_port_id = 0;
-static int g_aw_rx_port_id = 0;
-
-void aw_set_port_id(int tx_port_id, int rx_port_id)
-{
-	g_aw_tx_port_id = tx_port_id;
-	g_aw_rx_port_id = rx_port_id;
-}
-EXPORT_SYMBOL(aw_set_port_id);
-#endif /* CONFIG_SND_SOC_AW88263S_M20_TDM */
+#endif /* #ifdef CONFIG_SND_SOC_AWINIC_AW882XX */
 
 #define WAKELOCK_TIMEOUT	5000
 #define AFE_CLK_TOKEN	1024
 #define AFE_NOWAIT_TOKEN	2048
-
+#define MAX_VOC_SESSIONS	8
 #define SP_V4_NUM_MAX_SPKRS SP_V2_NUM_MAX_SPKRS
 #define MAX_LSM_SESSIONS 8
 
@@ -293,6 +238,7 @@ struct afe_ctl {
 	u32 afe_cal_mode[AFE_MAX_PORTS];
 
 	u16 dtmf_gen_rx_portid;
+	u16 dtmf_gen_rx_session_portid[MAX_VOC_SESSIONS];
 	struct audio_cal_info_spk_prot_cfg	prot_cfg;
 	struct afe_spkr_prot_calib_get_resp	calib_data;
 	struct audio_cal_info_sp_th_vi_ftm_cfg	th_ftm_cfg;
@@ -333,10 +279,6 @@ struct afe_ctl {
 	struct vad_config vad_cfg[AFE_MAX_PORTS];
 	struct work_struct afe_dc_work;
 	struct notifier_block event_notifier;
-#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
-	struct rtac_cal_block_data tfa_cal;
-	atomic_t tfa_state;
-#endif /*CONFIG_SND_SOC_TFA9874_FOR_DAVI*/
 	/* FTM spk params */
 	uint32_t initial_cal;
 	uint32_t v_vali_flag;
@@ -344,15 +286,10 @@ struct afe_ctl {
 	uint32_t cps_ch_mask;
 	struct afe_cps_hw_intf_cfg *cps_config;
 	int lsm_afe_ports[MAX_LSM_SESSIONS];
-#if defined(CONFIG_SND_SOC_AW88263S_TDM)
+#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
 	struct rtac_cal_block_data aw_cal;
 	atomic_t aw_state;
-#endif /* CONFIG_SND_SOC_AW88263S_TDM */
-
-#if defined(CONFIG_SND_SOC_AW88263S_M20_TDM)
-	struct rtac_cal_block_data aw_cal;
-	atomic_t aw_state;
-#endif /* CONFIG_SND_SOC_AW88263S_M20_TDM */
+#endif /*CONFIG_SND_SOC_AWINIC_AW882XX*/
 };
 
 struct afe_clkinfo_per_port {
@@ -537,11 +474,6 @@ static int q6afe_load_avcs_modules(int num_modules, u16 port_id,
 					AVS_MODULE_ID_DEPACKETIZER_COP_V2;
 					goto load_unload;
 				}
-				if (format_id == ENC_CODEC_TYPE_LHDC) {
-					pm[i]->payload->load_unload_info[0].id1 =
-						AVS_MODULE_ID_DEPACKETIZER_COP_V1;
-					goto load_unload;
-				}
 				if (format_id == ASM_MEDIA_FMT_APTX_ADAPTIVE) {
 					goto load_unload;
 				}
@@ -619,16 +551,6 @@ void afe_unregister_ext_mclk_cb(void)
 }
 EXPORT_SYMBOL(afe_unregister_ext_mclk_cb);
 
-#ifdef CONFIG_MSM_CSPL
-struct afe_cspl_state cspl_afe = {
-	.apr= &this_afe.apr,
-	.status= &this_afe.status,
-	.state= &this_afe.state,
-	.wait= this_afe.wait,
-	.timeout_ms= TIMEOUT_MS,
-};
-EXPORT_SYMBOL(cspl_afe);
-#endif
 int afe_get_spk_initial_cal(void)
 {
 	return this_afe.initial_cal;
@@ -689,13 +611,6 @@ int afe_get_topology(int port_id)
 done:
 	return topology;
 }
-#if defined(CONFIG_SND_SOC_AW88263S_TDM)
-EXPORT_SYMBOL(afe_get_topology);
-#endif /* CONFIG_SND_SOC_AW88263S_TDM */
-
-#if defined(CONFIG_SND_SOC_AW88263S_M20_TDM)
-EXPORT_SYMBOL(afe_get_topology);
-#endif /* CONFIG_SND_SOC_AW88263S_M20_TDM */
 
 /**
  * afe_set_aanc_info -
@@ -981,13 +896,13 @@ static int32_t sp_make_afe_callback(uint32_t opcode, uint32_t *payload,
 		num_ch = data_start[0];
 		if (num_ch > SP_V2_NUM_MAX_SPKRS) {
 			pr_err("%s: Error: num_ch %d is greater than expected\n",
-				__func__,num_ch);
+				 __func__, num_ch);
 			return -EINVAL;
 		}
 		if (param_hdr.param_size != (sizeof(struct afe_sp_v4_param_th_vi_ftm_params) +
 			(num_ch * sizeof(struct afe_sp_v4_channel_ftm_params)))) {
 			pr_err("%s: Error: param_size %d is greater than expected\n",
-				__func__,param_hdr.param_size);
+			         __func__, param_hdr.param_size);
 			return -EINVAL;
 		}
 		this_afe.spv4_th_vi_ftm_rcvd_param_size = param_hdr.param_size;
@@ -1000,14 +915,14 @@ static int32_t sp_make_afe_callback(uint32_t opcode, uint32_t *payload,
 		num_ch = data_start[0];
 		if (num_ch > SP_V2_NUM_MAX_SPKRS) {
 			pr_err("%s: Error: num_ch %d is greater than expected\n",
-				__func__,num_ch);
+				 __func__, num_ch);
 			return -EINVAL;
 		}
 		if (param_hdr.param_size != (sizeof(struct afe_sp_v4_param_th_vi_v_vali_params) +
 				(num_ch *
 				sizeof(struct afe_sp_v4_channel_v_vali_params)))) {
 			pr_err("%s: Error: param_size %d is greater than expected\n",
-				__func__,param_hdr.param_size);
+				 __func__, param_hdr.param_size);
 			return -EINVAL;
 		}
 		this_afe.spv4_v_vali_rcvd_param_size = param_hdr.param_size;
@@ -1021,14 +936,14 @@ static int32_t sp_make_afe_callback(uint32_t opcode, uint32_t *payload,
 		num_ch = data_start[0];
 		if (num_ch > SP_V2_NUM_MAX_SPKRS) {
 			pr_err("%s: Error: num_ch %d is greater than expected\n",
-				__func__,num_ch);
+				 __func__, num_ch);
 			return -EINVAL;
 		}
 		if (param_hdr.param_size !=  (sizeof(struct afe_sp_v4_param_ex_vi_ftm_params) +
 				(num_ch *
 				sizeof(struct afe_sp_v4_channel_ex_vi_ftm_params)))) {
 			pr_err("%s: Error: param_size %d is greater than expected\n",
-				__func__,param_hdr.param_size);
+				 __func__, param_hdr.param_size);
 			return -EINVAL;
 		}
 		this_afe.spv4_ex_vi_ftm_rcvd_param_size = param_hdr.param_size;
@@ -1041,14 +956,14 @@ static int32_t sp_make_afe_callback(uint32_t opcode, uint32_t *payload,
 		num_ch = data_start[0];
 		if (num_ch > SP_V2_NUM_MAX_SPKRS) {
 			pr_err("%s: Error: num_ch %d is greater than expected\n",
-				__func__,num_ch);
+			       __func__, num_ch);
 			return -EINVAL;
 		}
 		if (param_hdr.param_size != (sizeof(struct afe_sp_v4_param_tmax_xmax_logging) +
 				(num_ch *
 				sizeof(struct afe_sp_v4_channel_tmax_xmax_params)))) {
 			pr_err("%s: Error: param_size %d is greater than expected\n",
-				__func__,param_hdr.param_size);
+				  __func__, param_hdr.param_size);
 			return -EINVAL;
 		}
 		this_afe.spv4_max_log_rcvd_param_size = param_hdr.param_size;
@@ -1178,9 +1093,10 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 		return -EINVAL;
 	}
 	if (data->opcode == RESET_EVENTS) {
-#ifdef CONFIG_SND_SOC_AW88263S_M20_TDM
-		aw_cal_unmap_memory();
-#endif /*CONFIG_SND_SOC_AW88263S_M20_TDM*/
+		#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
+			aw_cal_unmap_memory();
+		#endif /*CONFIG_SND_SOC_AWINIC_AW882XX*/
+
 		pr_debug("%s: reset event = %d %d apr[%pK]\n",
 			__func__,
 			data->reset_event, data->reset_proc, this_afe.apr);
@@ -1249,13 +1165,6 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 		uint32_t *payload = data->payload;
 		uint32_t param_id;
 		uint32_t param_id_pos = 0;
-#if defined(CONFIG_TARGET_PRODUCT_LISA) || defined(CONFIG_TARGET_PRODUCT_MONA) || defined(CONFIG_TARGET_PRODUCT_ZIJIN) || defined(CONFIG_TARGET_PRODUCT_TAOYAO) || defined(CONFIG_TARGET_PRODUCT_REDWOOD)
-#else
-#ifdef CONFIG_MSM_CSPL
-		if (crus_afe_callback(data->payload, data->payload_size) == 0)
-			return 0;
-#endif
-#endif
 
 		if (!payload || (data->token >= AFE_MAX_PORTS)) {
 			pr_err("%s: Error: size %d payload %pK token %d\n",
@@ -1263,42 +1172,7 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 				payload, data->token);
 			return -EINVAL;
 		}
-
-		if (rtac_make_afe_callback(data->payload,
-					   data->payload_size))
-			return 0;
-
-#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
-			if (atomic_read(&this_afe.tfa_state) == 1 &&
-				data->payload_size == sizeof(uint32_t)) {
-
-				atomic_set(&this_afe.status, payload[0]);
-				if (payload[0])
-					atomic_set(&this_afe.state, -1);
-				else
-					atomic_set(&this_afe.state, 0);
-
-				atomic_set(&this_afe.tfa_state, 0);
-				wake_up(&this_afe.wait[data->token]);
-
-				return 0;
-			}
-#endif /*CONFIG_SND_SOC_TFA9874_FOR_DAVI*/
-
-#if defined(CONFIG_SND_SOC_AW88263S_TDM)
-			if (atomic_read(&this_afe.aw_state) == 1) {
-				if (data->payload_size == sizeof(uint32_t))
-					atomic_set(&this_afe.state,  payload[0]);
-				else if (data->payload_size == (2 * sizeof(uint32_t)))
-					atomic_set(&this_afe.state,  payload[1]);
-				atomic_set(&this_afe.aw_state, 0);
-				wake_up(&this_afe.wait[data->token]);
-
-				return 0;
-			}
-#endif /* CONFIG_SND_SOC_AW88263S_TDM */
-
-#if defined(CONFIG_SND_SOC_AW88263S_M20_TDM)
+#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
 		if (atomic_read(&this_afe.aw_state) == 1) {
 			if (!payload[0]) {
 				atomic_set(&this_afe.state, 0);
@@ -1308,10 +1182,12 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 			}
 			atomic_set(&this_afe.aw_state, 0);
 			wake_up(&this_afe.wait[data->token]);
-			return 0;
+		    return 0;
 		}
-#endif /* CONFIG_SND_SOC_AW88263S_M20_TDM */
-
+#endif /*CONFIG_SND_SOC_AWINIC_AW882XX*/
+		if (rtac_make_afe_callback(data->payload,
+					   data->payload_size))
+			return 0;
 
 		if (data->opcode == AFE_PORT_CMDRSP_GET_PARAM_V3)
 			param_id_pos = 4;
@@ -1341,21 +1217,13 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 			wake_up(&this_afe.wait[data->token]);
 		else
 			return -EINVAL;
-/* for mius start */
-#ifdef CONFIG_MIUS_PROXIMITY
-	} else if (data->opcode == MI_ULTRASOUND_OPCODE) {
-		if (NULL != data->payload) {
-			printk(KERN_DEBUG "[MIUS] mi ultrasound afe afe cb");
-			mius_process_apr_payload(data->payload);
-		} else
-			pr_err("[EXPORT_SYMBOLLUS]: payload ptr is Invalid");
-#endif
-/* for mius end */
 	} else if (data->opcode == AFE_EVENT_MBHC_DETECTION_SW_WA) {
 		msm_aud_evt_notifier_call_chain(SWR_WAKE_IRQ_EVENT, NULL);
 	} else if (data->opcode ==
 			AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST) {
 		uint32_t *payload = data->payload;
+		if (!data->payload_size || (data->payload_size < sizeof(uint32_t)))
+			return -EINVAL;
 
 		pr_debug("%s: AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST handle %d\n",
 			__func__, payload[0]);
@@ -1365,18 +1233,11 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 		atomic_set(&this_afe.clk_state, 0);
 		atomic_set(&this_afe.clk_status, 0);
 		wake_up(&this_afe.lpass_core_hw_wait);
-/* for elus start */
-#ifdef CONFIG_ELUS_PROXIMITY
-	} else if (data->opcode == ULTRASOUND_OPCODE) {
-		if (NULL != data->payload)
-			elliptic_process_apr_payload(data->payload);
-		else
-			pr_err("[EXPORT_SYMBOLLUS]: payload ptr is Invalid");
-#endif
-/* for elus end */
 	} else if (data->payload_size) {
 		uint32_t *payload;
 		uint16_t port_id = 0;
+		if (!data->payload_size || (data->payload_size < sizeof(uint32_t)))
+			return -EINVAL;
 
 		payload = data->payload;
 		if (data->opcode == APR_BASIC_RSP_RESULT) {
@@ -1403,6 +1264,7 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 				if (rtac_make_afe_callback(payload,
 							   data->payload_size))
 					return 0;
+				fallthrough;
 			case AFE_PORT_CMD_DEVICE_STOP:
 			case AFE_PORT_CMD_DEVICE_START:
 			case AFE_PSEUDOPORT_CMD_START:
@@ -1432,15 +1294,6 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 				break;
 			case AFE_PORT_DATA_CMD_RT_PROXY_PORT_READ_V2:
 				port_id = data->src_port;
-				break;
-			case AFE_PORT_SEND_DATA_CMD:
-				pr_debug("%s: AFE_PORT_SEND_DATA_CMD cmd 0x%x\n",
-					__func__, payload[1]);
-				atomic_set(&this_afe.state, 0);
-				if (afe_token_is_valid(data->token))
-					wake_up(&this_afe.wait[data->token]);
-				else
-					return -EINVAL;
 				break;
 			case AFE_CMD_ADD_TOPOLOGIES:
 				atomic_set(&this_afe.state, 0);
@@ -1485,8 +1338,6 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 				wake_up(&this_afe.lpass_core_hw_wait);
 				break;
 			case AFE_SVC_CMD_EVENT_CFG:
-				if (payload[1] == ADSP_EALREADY)
-					payload[1] = 0;
 				atomic_set(&this_afe.state, payload[1]);
 				wake_up(&this_afe.wait_wakeup);
 				break;
@@ -1520,7 +1371,8 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 			struct afe_port_mod_evt_rsp_hdr *evt_pl =
 				(struct afe_port_mod_evt_rsp_hdr *)payload;
 
-			if (!payload || (data->token >= AFE_MAX_PORTS)) {
+			if (!payload || (data->token >= AFE_MAX_PORTS) ||
+				(data->payload_size < sizeof(struct afe_port_mod_evt_rsp_hdr))) {
 				pr_err("%s: Error: size %d payload %pK token %d\n",
 					__func__, data->payload_size,
 					payload, data->token);
@@ -1529,6 +1381,9 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 			if ((evt_pl->module_id == AFE_MODULE_SPEAKER_PROTECTION_V2_EX_VI) &&
 			    (evt_pl->event_id == AFE_PORT_SP_DC_DETECTION_EVENT) &&
 			    (evt_pl->payload_size == sizeof(flag_dc_presence))) {
+				if (data->payload_size < (sizeof(struct afe_port_mod_evt_rsp_hdr) +
+						sizeof(flag_dc_presence)))
+					return -EINVAL;
 
 				memcpy(&flag_dc_presence,
 					(uint8_t *)payload +
@@ -1847,37 +1702,16 @@ static int afe_apr_send_clk_pkt(void *data, wait_queue_head_t *wait)
 				pr_err("%s: timeout\n", __func__);
 				ret = -ETIMEDOUT;
 			} else if (atomic_read(&this_afe.clk_status) > 0) {
-#ifdef AUDIO_FORCE_RESTART_ADSP
-				pr_err("%s: DSP returned error[%s][%d]\n", __func__,
-					adsp_err_get_err_str(atomic_read(
-					&this_afe.clk_status)), err_count);
-#else
 				pr_err("%s: DSP returned error[%s]\n", __func__,
 					adsp_err_get_err_str(atomic_read(
 					&this_afe.clk_status)));
-#endif
 				ret = adsp_err_get_lnx_err_code(
 						atomic_read(&this_afe.clk_status));
-#ifdef AUDIO_FORCE_RESTART_ADSP
-				if (atomic_read(&this_afe.clk_status) == ADSP_ENEEDMORE)
-					err_count++;
-				else
-					err_count = 0;
-
-				if (err_count >= ADSP_ERR_LIMITED_COUNT) {
-					err_count = 0;
-					pr_err("%s: DSP returned error more than limited, restart now !\n", __func__);
-					subsystem_restart("adsp");
-				}
-#endif
 			} else {
 				ret = 0;
 			}
 		} else {
 			ret = 0;
-#ifdef AUDIO_FORCE_RESTART_ADSP
-			err_count = 0;
-#endif
 		}
 	} else if (ret == 0) {
 		pr_err("%s: packet not transmitted\n", __func__);
@@ -1889,20 +1723,6 @@ static int afe_apr_send_clk_pkt(void *data, wait_queue_head_t *wait)
 	return ret;
 }
 
-#ifdef CONFIG_MSM_CSPL
-int afe_apr_send_pkt_crus(void *data, int index, int set)
-{
-	pr_info("[CSPL] %s: index = %d, set=%d, data = %p\n",
-		__func__, index, set, data);
-
-	if (set)
-		return afe_apr_send_pkt(data, &this_afe.wait[index]);
-	else /* get */
-		return afe_apr_send_pkt(data, 0);
-}
-
-EXPORT_SYMBOL(afe_apr_send_pkt_crus);
-#endif
 /* This function shouldn't be called directly. Instead call q6afe_set_params. */
 static int q6afe_set_params_v2(u16 port_id, int index,
 			       struct mem_mapping_hdr *mem_hdr,
@@ -2758,15 +2578,6 @@ static int afe_spk_prot_prepare(int src_port, int dst_port, int param_id,
 	case AFE_PARAM_ID_SP_V2_EX_VI_FTM_CFG:
 		param_info.module_id = AFE_MODULE_SPEAKER_PROTECTION_V2_EX_VI;
 		break;
-#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
-	case AFE_PARAM_ID_TFADSP_RX_CFG:
-	case AFE_PARAM_ID_TFADSP_RX_SET_BYPASS:
-		param_info.module_id = AFE_MODULE_ID_TFADSP_RX;
-		break;
-	case AFE_PARAM_ID_TFADSP_TX_SET_ENABLE:
-		param_info.module_id = AFE_MODULE_ID_TFADSP_TX;
-		break;
-#endif	/*CONFIG_SND_SOC_TFA9874_FOR_DAVI*/
 	case AFE_PARAM_ID_SP_V4_VI_CHANNEL_MAP_CFG:
 	case AFE_PARAM_ID_SP_V4_VI_OP_MODE_CFG:
 	case AFE_PARAM_ID_SP_V4_VI_R0T0_CFG:
@@ -2776,8 +2587,7 @@ static int afe_spk_prot_prepare(int src_port, int dst_port, int param_id,
 	case AFE_PARAM_ID_SP_V4_EX_VI_FTM_CFG:
 		param_info.module_id = AFE_MODULE_SPEAKER_PROTECTION_V4_VI;
 		break;
-
-#if defined(CONFIG_SND_SOC_AW88263S_TDM)
+#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
 	case AFE_PARAM_ID_AWDSP_RX_SET_ENABLE:
 	case AFE_PARAM_ID_AWDSP_RX_PARAMS:
 		param_info.module_id = AFE_MODULE_ID_AWDSP_RX;
@@ -2785,18 +2595,7 @@ static int afe_spk_prot_prepare(int src_port, int dst_port, int param_id,
 	case AFE_PARAM_ID_AWDSP_TX_SET_ENABLE:
 		param_info.module_id = AFE_MODULE_ID_AWDSP_TX;
 		break;
-#endif /* CONFIG_SND_SOC_AW88263S_TDM */
-
-#if defined(CONFIG_SND_SOC_AW88263S_M20_TDM)
-	case AFE_PARAM_ID_AWDSP_RX_SET_ENABLE:
-	case AFE_PARAM_ID_AWDSP_RX_PARAMS:
-		param_info.module_id = AFE_MODULE_ID_AWDSP_RX;
-		break;
-	case AFE_PARAM_ID_AWDSP_TX_SET_ENABLE:
-		param_info.module_id = AFE_MODULE_ID_AWDSP_TX;
-		break;
-#endif	/*CONFIG_SND_SOC_AW88263S_M20_TDM*/
-
+#endif	/*CONFIG_SND_SOC_AWINIC_AW882XX*/
 	default:
 		pr_err("%s: default case 0x%x\n", __func__, param_id);
 		goto fail_cmd;
@@ -3098,33 +2897,6 @@ static void afe_send_cal_spv4_tx(int port_id)
 	}
 
 }
-/* for elus start */
-#ifdef CONFIG_ELUS_PROXIMITY
-afe_ultrasound_state_t elus_afe = {
-	.ptr_apr= &this_afe.apr,
-	.ptr_status= &this_afe.status,
-	.ptr_state= &this_afe.state,
-	.ptr_wait= this_afe.wait,
-	.ptr_afe_apr_lock= &this_afe.afe_apr_lock,
-	.timeout_ms= TIMEOUT_MS,
-};
-EXPORT_SYMBOL(elus_afe);
-#endif
-/* for elus end */
-
-/* for mius start */
-#ifdef CONFIG_MIUS_PROXIMITY
-afe_mi_ultrasound_state_t mius_afe = {
-	.ptr_apr = &this_afe.apr,
-	.ptr_status = &this_afe.status,
-	.ptr_state = &this_afe.state,
-	.ptr_wait = this_afe.wait,
-	.ptr_afe_apr_lock= &this_afe.afe_apr_lock,
-	.timeout_ms = TIMEOUT_MS,
-};
-EXPORT_SYMBOL(mius_afe);
-#endif
-/* for mius end */
 
 static void afe_send_cal_spkr_prot_tx(int port_id)
 {
@@ -3532,6 +3304,8 @@ static int afe_get_cal_topology_id(u16 port_id, u32 *topology_id,
 		return -EINVAL;
 	}
 	*topology_id = 0;
+
+	pr_debug("%s: port_id 0x%x\n", __func__, port_id);
 
 	mutex_lock(&this_afe.cal_data[cal_type_index]->lock);
 	cal_block = afe_find_cal_topo_id_by_port(
@@ -3949,7 +3723,7 @@ static int remap_cal_data(struct cal_block_data *cal_block, int cal_index)
 {
 	int ret = 0;
 
-	if (cal_block->map_data.dma_buf == NULL) {
+	if (cal_block->map_data.mem_handle == NULL) {
 		pr_err("%s: No ION allocation for cal index %d!\n",
 			__func__, cal_index);
 		ret = -EINVAL;
@@ -4233,38 +4007,35 @@ done:
 	return ret;
 }
 
-#if defined(CONFIG_SND_SOC_AW88263S_TDM)
-int aw_send_afe_rx_module_enable(void *buf, int size)
+#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
+int aw_send_afe_rx_module_enable(uint32_t rx_port_id, void *buf, int cmd_size)
 {
 	union afe_spkr_prot_config config;
-	int32_t port_id = g_aw_rx_port_id;
 
-	if (size > sizeof(config))
+	if (cmd_size > sizeof(config))
 		return -EINVAL;
 
-	memcpy(&config, buf, size);
+	memcpy(&config, buf, cmd_size);
 
-	if (afe_spk_prot_prepare(port_id, 0,
-		AFE_PARAM_ID_AWDSP_RX_SET_ENABLE, &config, size)) {
+	if (afe_spk_prot_prepare(rx_port_id, 0,
+		AFE_PARAM_ID_AWDSP_RX_SET_ENABLE, &config,sizeof(union afe_spkr_prot_config))) {
 		pr_err("%s: set bypass failed \n", __func__);
 		return -EINVAL;
 	}
 	return 0;
 }
 EXPORT_SYMBOL(aw_send_afe_rx_module_enable);
-
-int aw_send_afe_tx_module_enable(void *buf, int size)
+int aw_send_afe_tx_module_enable(uint32_t tx_port_id, void *buf, int cmd_size)
 {
 	union afe_spkr_prot_config config;
-	int32_t port_id = g_aw_tx_port_id;
 
-	if (size > sizeof(config))
+	if (cmd_size > sizeof(config))
 		return -EINVAL;
 
-	memcpy(&config, buf, size);
+	memcpy(&config, buf, cmd_size);
 
-	if (afe_spk_prot_prepare(port_id, 0,
-		AFE_PARAM_ID_AWDSP_TX_SET_ENABLE, &config, size)) {
+	if (afe_spk_prot_prepare(tx_port_id, 0,
+		AFE_PARAM_ID_AWDSP_TX_SET_ENABLE, &config,sizeof(union afe_spkr_prot_config))) {
 		pr_err("%s: set bypass failed \n", __func__);
 		return -EINVAL;
 	}
@@ -4272,9 +4043,11 @@ int aw_send_afe_tx_module_enable(void *buf, int size)
 }
 EXPORT_SYMBOL(aw_send_afe_tx_module_enable);
 
-int aw_send_afe_cal_apr(uint32_t param_id, void *buf, int cmd_size, bool write)
+int aw_send_afe_cal_apr(uint32_t rx_port_id, uint32_t tx_port_id,
+						uint32_t param_id, void *buf, int cmd_size, bool write)
 {
-	int32_t result = 0, port_id = g_aw_rx_port_id;
+	int32_t result = 0;
+	uint32_t port_id = rx_port_id;
 	int32_t  module_id = AFE_MODULE_ID_AWDSP_RX;
 	uint32_t port_index = 0;
 	uint32_t payload_size = 0;
@@ -4286,14 +4059,14 @@ int aw_send_afe_cal_apr(uint32_t param_id, void *buf, int cmd_size, bool write)
 	pr_debug("%s: enter\n", __func__);
 
 	if (param_id == AFE_PARAM_ID_AWDSP_TX_SET_ENABLE) {
-		port_id = g_aw_tx_port_id;
+		port_id = tx_port_id;
 		module_id = AFE_MODULE_ID_AWDSP_TX;
 	}
 
-	if (aw_cal->map_data.dma_buf == 0) {
-		/*Minimal chunk size is 16K*/
+	if (aw_cal->map_data.mem_handle == NULL) {
+		/*Minimal chunk size is 4K*/
 		aw_cal->map_data.map_size = SZ_16K;
-		result = msm_audio_ion_alloc(&(aw_cal->map_data.dma_buf),
+		result = msm_audio_ion_alloc(&(aw_cal->map_data.mem_handle),
 				aw_cal->map_data.map_size,
 				&(aw_cal->cal_data.paddr),&len,
 				&(aw_cal->cal_data.kvaddr));
@@ -4404,7 +4177,45 @@ void aw_cal_unmap_memory(void)
 	}
 }
 EXPORT_SYMBOL(aw_cal_unmap_memory);
-#endif /* CONFIG_SND_SOC_AW88263S_TDM */
+
+int aw_send_rx_module_enable(uint32_t rx_port_id, void *buf, int cmd_size)
+{
+	union afe_spkr_prot_config config;
+
+	if (cmd_size > sizeof(config))
+		return -EINVAL;
+
+	memcpy(&config, buf, cmd_size);
+	if (afe_spk_prot_prepare(rx_port_id, 0,
+			AFE_PARAM_ID_AWDSP_RX_SET_ENABLE,
+			&config,sizeof(union afe_spkr_prot_config))) {
+		pr_err("%s: AW set rx bypass failed\n",
+				   __func__);
+	}
+	return 0;
+}
+EXPORT_SYMBOL(aw_send_rx_module_enable);
+
+int aw_send_tx_module_enable(uint32_t tx_port_id, void *buf, int cmd_size)
+{
+	union afe_spkr_prot_config config;
+
+	if (cmd_size > sizeof(config))
+		return -EINVAL;
+
+	memcpy(&config, buf, cmd_size);
+	if (afe_spk_prot_prepare(tx_port_id, 0,
+			AFE_PARAM_ID_AWDSP_TX_SET_ENABLE,
+			&config,sizeof(union afe_spkr_prot_config))) {
+		pr_err("%s: AW set tx module enable failed\n",
+				   __func__);
+	}
+	return 0;
+}
+EXPORT_SYMBOL(aw_send_tx_module_enable);
+
+#endif
+
 
 static int afe_init_cdc_reg_config(void)
 {
@@ -5696,6 +5507,7 @@ static int q6afe_send_dec_config(u16 port_id,
 			}
 			break;
 		}
+		fallthrough;
 		/* fall through for abr enabled case */
 	default:
 		pr_debug("%s:sending AFE_ENCDEC_PARAM_ID_DEC_TO_ENC_COMMUNICATION to DSP payload\n",
@@ -5739,6 +5551,7 @@ static int q6afe_send_dec_config(u16 port_id,
 				AFE_PORT_SAMPLE_RATE_48K;
 			break;
 		}
+		fallthrough;
 		/* fall through for abr enabled case */
 	case ASM_MEDIA_FMT_APTX_AD_SPEECH:
 		media_type.sample_rate = AFE_PORT_SAMPLE_RATE_32K;
@@ -5984,7 +5797,6 @@ static int q6afe_send_enc_config(u16 port_id,
 	if (format != ASM_MEDIA_FMT_SBC && format != ASM_MEDIA_FMT_AAC_V2 &&
 		format != ASM_MEDIA_FMT_APTX && format != ASM_MEDIA_FMT_APTX_HD &&
 		format != ASM_MEDIA_FMT_CELT && format != ASM_MEDIA_FMT_LDAC &&
-		format != ASM_MEDIA_FMT_LHDC &&
 		format != ASM_MEDIA_FMT_APTX_ADAPTIVE &&
 		format != ASM_MEDIA_FMT_APTX_AD_SPEECH &&
 		format != ASM_MEDIA_FMT_LC3) {
@@ -6240,8 +6052,6 @@ static int q6afe_send_enc_config(u16 port_id,
 
 	if ((format == ASM_MEDIA_FMT_LDAC &&
 	     cfg->ldac_config.abr_config.is_abr_enabled) ||
-	     (format == ASM_MEDIA_FMT_LHDC &&
-	     cfg->lhdc_config.abr_config.is_abr_enabled) ||
 	     format == ASM_MEDIA_FMT_APTX_ADAPTIVE ||
 	     format == ASM_MEDIA_FMT_APTX_AD_SPEECH ||
 		 format == ASM_MEDIA_FMT_LC3) {
@@ -6252,12 +6062,8 @@ static int q6afe_send_enc_config(u16 port_id,
 			param_hdr.param_id = AFE_ENCODER_PARAM_ID_BIT_RATE_LEVEL_MAP;
 			param_hdr.param_size =
 				sizeof(struct afe_enc_level_to_bitrate_map_param_t);
-			if (format == ASM_MEDIA_FMT_LHDC)
-				map_param.mapping_table =
-					cfg->lhdc_config.abr_config.mapping_info;
-			else
-				map_param.mapping_table =
-					cfg->ldac_config.abr_config.mapping_info;
+			map_param.mapping_table =
+				cfg->ldac_config.abr_config.mapping_info;
 			ret = q6afe_pack_and_set_param_in_band(port_id,
 							q6audio_get_port_index(port_id),
 							param_hdr,
@@ -6281,9 +6087,6 @@ static int q6afe_send_enc_config(u16 port_id,
 		else if (format == ASM_MEDIA_FMT_APTX_AD_SPEECH)
 			imc_info_param.imc_info =
 			cfg->aptx_ad_speech_config.imc_info;
-		else if (format == ASM_MEDIA_FMT_LHDC)
-			imc_info_param.imc_info =
-			cfg->lhdc_config.abr_config.imc_info;
 		else if (format == ASM_MEDIA_FMT_LC3)
 			imc_info_param.imc_info =
 			cfg->lc3_enc_config.imc_info;
@@ -6309,9 +6112,6 @@ static int q6afe_send_enc_config(u16 port_id,
 	if (format == ASM_MEDIA_FMT_LDAC)
 		media_type.sample_rate =
 			cfg->ldac_config.custom_config.sample_rate;
-	else if (format == ASM_MEDIA_FMT_LHDC)
-		media_type.sample_rate =
-			cfg->lhdc_config.custom_config.sample_rate;
 	else if (format == ASM_MEDIA_FMT_APTX_ADAPTIVE)
 		media_type.sample_rate =
 			cfg->aptx_ad_config.custom_cfg.sample_rate;
@@ -6824,7 +6624,6 @@ static int __afe_port_start(u16 port_id, union afe_port_config *afe_config,
 				 * Only loading de-packetizer module.
 				 */
 				if (codec_format == ENC_CODEC_TYPE_LDAC ||
-				    codec_format == ENC_CODEC_TYPE_LHDC ||
 					codec_format == ASM_MEDIA_FMT_APTX_ADAPTIVE ||
 					codec_format == ASM_MEDIA_FMT_LC3)
 					ret = q6afe_load_avcs_modules(1, port_id,
@@ -6884,14 +6683,6 @@ static int __afe_port_start(u16 port_id, union afe_port_config *afe_config,
 		goto fail_cmd;
 	}
 	ret = afe_send_cmd_port_start(port_id);
-#if defined(CONFIG_TARGET_PRODUCT_LISA) || defined(CONFIG_TARGET_PRODUCT_MONA) || defined(CONFIG_TARGET_PRODUCT_ZIJIN) || defined(CONFIG_TARGET_PRODUCT_TAOYAO) || defined(CONFIG_TARGET_PRODUCT_REDWOOD)
-#else
-#if CONFIG_MSM_CSPL
-	if (ret == 0)
-		crus_afe_port_start(port_id);
-#endif
-#endif
-
 
 fail_cmd:
 	if (ret) {
@@ -8273,7 +8064,7 @@ int q6afe_audio_client_buf_alloc_contiguous(unsigned int dir,
 
 	ac->port[dir].buf = buf;
 
-	rc = msm_audio_ion_alloc(&buf[0].dma_buf,
+	rc = msm_audio_ion_alloc(&buf[0].mem_handle,
 				bufsz * bufcnt,
 				&buf[0].phys, &len,
 				&buf[0].data);
@@ -8519,13 +8310,13 @@ int q6afe_audio_client_buf_free_contiguous(unsigned int dir,
 	cnt = port->max_buf_cnt - 1;
 
 	if (port->buf[0].data) {
-		pr_debug("%s: data[%pK], phys[%pK], dma_buf[%pK]\n",
+		pr_debug("%s: data[%pK], phys[%pK], mem_handle[%pK]\n",
 			__func__,
 			port->buf[0].data,
 			&port->buf[0].phys,
-			port->buf[0].dma_buf);
-		msm_audio_ion_free(port->buf[0].dma_buf);
-		port->buf[0].dma_buf = NULL;
+			port->buf[0].mem_handle);
+		msm_audio_ion_free(port->buf[0].mem_handle);
+		port->buf[0].mem_handle = NULL;
 	}
 
 	while (cnt >= 0) {
@@ -8807,55 +8598,6 @@ int afe_unregister_get_events(u16 port_id)
 }
 EXPORT_SYMBOL(afe_unregister_get_events);
 
-int afe_send_data(phys_addr_t buf_addr_p,
-		u32 mem_map_handle, int bytes)
-{
-	int ret = 0;
-	int index;
-	struct afe_port_data_cmd_rt_proxy_port_write_v2 afecmd_wr;
-
-	if (this_afe.apr == NULL) {
-		pr_err("%s: register to AFE is not done\n", __func__);
-		ret = -ENODEV;
-		return ret;
-	}
-	pr_debug("%s: buf_addr_p = 0x%pK bytes = %d\n", __func__,
-						&buf_addr_p, bytes);
-
-	afecmd_wr.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-				APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
-	afecmd_wr.hdr.pkt_size = sizeof(afecmd_wr);
-	afecmd_wr.hdr.src_port = 0;
-	afecmd_wr.hdr.dest_port = 0;
-	afecmd_wr.hdr.token = 0;
-	afecmd_wr.hdr.opcode = AFE_PORT_SEND_DATA_CMD;
-	afecmd_wr.port_id = IDX_RSVD_2;
-	afecmd_wr.buffer_address_lsw = lower_32_bits(buf_addr_p);
-	afecmd_wr.buffer_address_msw =
-			msm_audio_populate_upper_32_bits(buf_addr_p);
-	afecmd_wr.mem_map_handle = mem_map_handle;
-	afecmd_wr.available_bytes = bytes;
-	afecmd_wr.reserved = 0;
-
-	/*
-	 * Do not call afe_apr_send_pkt() here as it acquires
-	 * a mutex lock inside and this function gets called in
-	 * interrupt context leading to scheduler crash
-	 */
-	index = afecmd_wr.hdr.token = IDX_RSVD_2;
-
-	atomic_set(&this_afe.status, 0);
-	ret = afe_apr_send_pkt(&afecmd_wr, &this_afe.wait[index]);
-	if (ret < 0) {
-		pr_err("%s: AFE rtproxy write to port 0x%x failed %d\n",
-			__func__, afecmd_wr.port_id, ret);
-		ret = -EINVAL;
-	}
-
-	return ret;
-
-}
-EXPORT_SYMBOL(afe_send_data);
 /**
  * afe_rt_proxy_port_write -
  *         command for AFE RT proxy port write
@@ -9155,6 +8897,24 @@ void afe_set_dtmf_gen_rx_portid(u16 port_id, int set)
 		this_afe.dtmf_gen_rx_portid = -1;
 }
 EXPORT_SYMBOL(afe_set_dtmf_gen_rx_portid);
+
+/**
+ * afe_set_dtmf_gen_rx_portid_session -
+ *         Set port_id for DTMF tone generation
+ *
+ * @port_id: AFE port id
+ * @set: set or reset port id value for dtmf gen
+ * @session_idx: session index of voice call
+ *
+ */
+void afe_set_dtmf_gen_rx_portid_session(u16 port_id, int set, int session_idx)
+{
+	if (set)
+		this_afe.dtmf_gen_rx_session_portid[session_idx] = port_id;
+	else if (this_afe.dtmf_gen_rx_session_portid[session_idx] == port_id)
+		this_afe.dtmf_gen_rx_session_portid[session_idx] = -1;
+}
+EXPORT_SYMBOL_GPL(afe_set_dtmf_gen_rx_portid_session);
 
 /**
  * afe_dtmf_generate_rx - command to generate AFE DTMF RX
@@ -10108,13 +9868,6 @@ int afe_close(int port_id)
 		atomic_dec(port_ref);
 	}
 
-#if defined(CONFIG_TARGET_PRODUCT_LISA) || defined(CONFIG_TARGET_PRODUCT_MONA) || defined(CONFIG_TARGET_PRODUCT_ZIJIN) || defined(CONFIG_TARGET_PRODUCT_TAOYAO) || defined(CONFIG_TARGET_PRODUCT_REDWOOD)
-#else
-#if CONFIG_MSM_CSPL
-	crus_afe_port_close(port_id);
-#endif
-#endif
-
 fail_cmd:
 	if ((q6core_get_avcs_api_version_per_service(
 		APRV2_IDS_SERVICE_ID_ADSP_CORE_V) >= AVCS_API_VERSION_V5)) {
@@ -10266,9 +10019,7 @@ static int afe_get_clk_src(u16 port_id, char *clk_src)
 		return -EINVAL;
 	}
 
-	if (clkinfo_per_port[idx].clk_src_name == NULL)
-		return -EINVAL;
-	strlcpy(clk_src, clkinfo_per_port[idx].clk_src_name,
+	strscpy(clk_src, clkinfo_per_port[idx].clk_src_name,
 				CLK_SRC_NAME_MAX);
 	pr_debug("%s: clk src name %s port id 0x%x\n", __func__, clk_src,
 		  idx);
@@ -10297,7 +10048,7 @@ int afe_set_source_clk(u16 port_id, const char *clk_src)
 
 	if (clk_src == NULL)
 		return -EINVAL;
-	strlcpy(clkinfo_per_port[idx].clk_src_name, clk_src, CLK_SRC_NAME_MAX);
+	strscpy(clkinfo_per_port[idx].clk_src_name, clk_src, CLK_SRC_NAME_MAX);
 	pr_debug("%s: updated clk src name %s port id 0x%x\n", __func__,
 		  clkinfo_per_port[idx].clk_src_name, idx);
 
@@ -10317,7 +10068,7 @@ void afe_set_clk_src_array(const char *clk_src_array[CLK_SRC_MAX])
 
 	for (i = 0; i < CLK_SRC_MAX; i++) {
 		if (clk_src_array[i] != NULL)
-			strlcpy(clk_src_name[i], clk_src_array[i],
+			strscpy(clk_src_name[i], clk_src_array[i],
 					CLK_SRC_NAME_MAX);
 	}
 }
@@ -10390,7 +10141,7 @@ int afe_set_pll_clk_drift(u16 port_id, int32_t set_clk_drift,
 
 	clk_drift.clk_drift = set_clk_drift;
 	clk_drift.clk_reset = clk_reset;
-	strlcpy(clk_drift.clk_src_name, clk_src_name, CLK_SRC_NAME_MAX);
+	strscpy(clk_drift.clk_src_name, clk_src_name, CLK_SRC_NAME_MAX);
 	pr_debug("%s: clk src= %s clkdrft= %d clkrst= %d port id 0x%x\n",
 		  __func__, clk_drift.clk_src_name, clk_drift.clk_drift,
 		 clk_drift.clk_reset, port_id);
@@ -10570,7 +10321,7 @@ int afe_set_lpass_ext_mclk_mux_cfg(const char *mux_str,
 	param_hdr.param_id = AFE_PARAM_ID_CLOCK_MUX_CFG;
 	param_hdr.param_size = sizeof(struct afe_param_id_clock_mux_cfg_t);
 	memset(&clk_mux_cfg, 0, sizeof(clk_mux_cfg));
-	strlcpy(clk_mux_cfg.mux_string, mux_str, sizeof(clk_mux_cfg.mux_string));
+	strscpy(clk_mux_cfg.mux_string, mux_str, sizeof(clk_mux_cfg.mux_string));
 	clk_mux_cfg.mux_value = mux_val;
 	pr_debug("%s: ext mclk mux cfg - mux_string: %s, mux_value = %u\n", __func__,
 		clk_mux_cfg.mux_string, clk_mux_cfg.mux_value);
@@ -10773,19 +10524,20 @@ int afe_set_lpass_clock_v2(u16 port_id, struct afe_clk_set *cfg)
 		return -EINVAL;
 	}
 
-	if (clk_src_name != NULL) {
-		if (cfg->clk_freq_in_hz % AFE_SAMPLING_RATE_8KHZ) {
-			if (clk_src_name[CLK_SRC_FRACT] != NULL)
-				ret = afe_set_source_clk(port_id,
-						clk_src_name[CLK_SRC_FRACT]);
-		} else if (clk_src_name[CLK_SRC_INTEGRAL] != NULL) {
+#ifndef CONFIG_SA410M_CLK_FRACT_INTEGRAL
+	if (cfg->clk_freq_in_hz % AFE_SAMPLING_RATE_8KHZ) {
+		if (clk_src_name[CLK_SRC_FRACT] != NULL)
 			ret = afe_set_source_clk(port_id,
-					clk_src_name[CLK_SRC_INTEGRAL]);
-		}
-		if (ret < 0)
-			pr_err("%s: afe_set_source_clk fail %d\n",
-				__func__, ret);
+					clk_src_name[CLK_SRC_FRACT]);
+	} else if (clk_src_name[CLK_SRC_INTEGRAL] != NULL) {
+		ret = afe_set_source_clk(port_id,
+				clk_src_name[CLK_SRC_INTEGRAL]);
 	}
+#endif
+
+	if (ret < 0)
+		pr_err("%s: afe_set_source_clk fail %d\n", __func__, ret);
+
 	idx = afe_get_port_idx(port_id);
 	if (idx < 0) {
 		pr_err("%s: cannot get clock id for port id 0x%x\n", __func__,
@@ -11071,6 +10823,7 @@ static int afe_get_sp_th_vi_v_vali_data(
 
 	mutex_lock(&this_afe.afe_cmd_lock);
 	memset(&param_hdr, 0, sizeof(param_hdr));
+	memset(th_vi_v_vali, 0, sizeof(*th_vi_v_vali));
 
 	param_hdr.module_id = AFE_MODULE_SPEAKER_PROTECTION_V2_TH_VI;
 	param_hdr.instance_id = INSTANCE_ID_0;
@@ -11870,8 +11623,11 @@ static int afe_get_cal_hw_delay(int32_t path,
 	mutex_lock(&this_afe.cal_data[AFE_HW_DELAY_CAL]->lock);
 	cal_block = afe_find_hw_delay_by_path(
 		this_afe.cal_data[AFE_HW_DELAY_CAL], path);
-	if (cal_block == NULL)
+	if (cal_block == NULL) {
+		pr_debug("%s: afe_find_hw_delay_by_path returned NULL for the path %d\n",
+			__func__, path);
 		goto unlock;
+	}
 
 	hw_delay_info = &((struct audio_cal_info_hw_delay *)
 		cal_block->cal_info)->data;
@@ -12458,9 +12214,9 @@ static int afe_unmap_cal_data(int32_t cal_type,
 	ret = afe_cmd_memory_unmap(
 		cal_block->map_data.q6map_handle);
 	atomic_set(&this_afe.mem_map_cal_index, -1);
-#ifdef CONFIG_SND_SOC_AW88263S_M20_TDM
-	atomic_set(&this_afe.mem_map_cal_handles[cal_index], 0);
-#endif	/*CONFIG_SND_SOC_AW88263S_M20_TDM*/
+#ifdef CONFIG_AW882XX_PARAMS_STORED_IN_BIN
+	atomic_set(&this_afe.mem_map_cal_handles[cal_index],0);
+#endif
 	if (ret < 0) {
 		pr_err("%s: unmap did not work! cal_type %i ret %d\n",
 			__func__, cal_index, ret);
@@ -12655,388 +12411,6 @@ static void afe_release_uevent_data(struct kobject *kobj)
 	kfree(data);
 }
 
-#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
-
-int send_tfa_cal_apr(void *buf, int cmd_size, bool bRead)
-{
-	int32_t result, port_id = AFE_PORT_ID_TFADSP_RX;
-	uint32_t port_index = 0, payload_size = 0;
-	size_t len;
-	struct rtac_cal_block_data *tfa_cal = &(this_afe.tfa_cal);
-	struct mem_mapping_hdr mem_hdr;
-	struct param_hdr_v3  param_hdr;
-
-	pr_debug("%s\n", __func__);
-
-	memset(&mem_hdr, 0x00, sizeof(mem_hdr));
-	memset(&param_hdr, 0x00, sizeof(param_hdr));
-
-	if (0 == tfa_cal->map_data.dma_buf ) {
-		/*Minimal chunk size is 4K*/
-		tfa_cal->map_data.map_size = SZ_4K;
-		result = msm_audio_ion_alloc(&(tfa_cal->map_data.dma_buf),
-								tfa_cal->map_data.map_size,
-								&(tfa_cal->cal_data.paddr),
-								&len,
-								&(tfa_cal->cal_data.kvaddr));
-		if (result < 0) {
-			pr_err("%s: allocate buffer failed! ret = %d\n",
-				__func__, result);
-			goto err;
-		}
-		pr_debug("%s: paddr 0x%pK, kvaddr 0x%pK, map_size 0x%x\n",
-				__func__,
-				&tfa_cal->cal_data.paddr,
-				tfa_cal->cal_data.kvaddr,
-				tfa_cal->map_data.map_size);
-	}
-
-	if (0 == tfa_cal->map_data.map_handle ) {
-		result = afe_map_rtac_block(tfa_cal);
-		if (result < 0) {
-			pr_err("%s: map buffer failed! ret = %d\n",
-				__func__, result);
-			goto err;
-		}
-	}
-
-	port_index = q6audio_get_port_index(port_id);
-	if (port_index >= AFE_MAX_PORTS) {
-		pr_err("%s: Invalid AFE port = 0x%x\n", __func__, port_id);
-		goto err;
-	}
-
-	if (cmd_size > (SZ_4K - sizeof(struct param_hdr_v3))) {
-		pr_err("%s: Invalid payload size = %d\n", __func__, cmd_size);
-		result = -EINVAL;
-		goto err;
-	}
-
-	/* Pack message header with data */
-	param_hdr.module_id = AFE_MODULE_ID_TFADSP_RX;
-	param_hdr.instance_id = INSTANCE_ID_0;
-	param_hdr.param_size = cmd_size;
-
-	if (!bRead) {
-		param_hdr.param_id = AFE_PARAM_ID_TFADSP_RX_CFG;
-
-		q6common_pack_pp_params(tfa_cal->cal_data.kvaddr,
-							&param_hdr,
-							buf,
-							&payload_size);
-		tfa_cal->cal_data.size = payload_size;
-	}
-	else {
-		param_hdr.param_id = AFE_PARAM_ID_TFADSP_RX_GET_RESULT;
-		tfa_cal->cal_data.size = cmd_size + sizeof(struct param_hdr_v3) ;
-	}
-
-	/*Send/Get package to/from ADSP*/
-	mem_hdr.data_payload_addr_lsw =
-		lower_32_bits(tfa_cal->cal_data.paddr);
-	mem_hdr.data_payload_addr_msw =
-		msm_audio_populate_upper_32_bits(tfa_cal->cal_data.paddr);
-	mem_hdr.mem_map_handle =
-		tfa_cal->map_data.map_handle;
-
-	pr_debug("%s: Sending tfa_cal port = 0x%x, cal size = %zd, cal addr = 0x%pK\n",
-		__func__, port_id, tfa_cal->cal_data.size, &tfa_cal->cal_data.paddr);
-
-	result = afe_q6_interface_prepare();
-	if (result != 0) {
-		pr_err("%s: Q6 interface prepare failed %d\n", __func__, result);
-		goto err;
-	}
-
-	if (!bRead) {
-		if (q6common_is_instance_id_supported())
-			result = q6afe_set_params_v3(port_id, port_index, &mem_hdr, NULL, payload_size);
-		else
-			result = q6afe_set_params_v2(port_id, port_index, &mem_hdr, NULL, payload_size);
-	} else {
-		int8_t *resp = (int8_t *)tfa_cal->cal_data.kvaddr;
-
-		atomic_set(&this_afe.tfa_state, 1);
-		if (q6common_is_instance_id_supported()){
-			result = q6afe_get_params_v3(port_id, port_index, &mem_hdr, &param_hdr);
-			resp += sizeof(struct param_hdr_v3);
-		}
-		else {
-			result = q6afe_get_params_v2(port_id, port_index, &mem_hdr, &param_hdr);
-			resp += sizeof(struct param_hdr_v1);
-		}
-
-		if (result) {
-			pr_err("%s: get response from port 0x%x failed %d\n", __func__, port_id, result);
-			goto err;
-		}
-		else {
-			/*Copy response data to command buffer*/
-			memcpy(buf,  resp,  cmd_size);
-		}
-	}
-
-err:
-	return result;
-}
-EXPORT_SYMBOL(send_tfa_cal_apr);
-
-void send_tfa_cal_unmap_memory(void)
-{
-	int result = 0;
-
-	if (this_afe.tfa_cal.map_data.map_handle) {
-		result = afe_unmap_rtac_block(&this_afe.tfa_cal.map_data.map_handle);
-
-		/*Force to remap after unmap failed*/
-		if (result)
-			this_afe.tfa_cal.map_data.map_handle = 0;
-	}
-}
-EXPORT_SYMBOL(send_tfa_cal_unmap_memory);
-
-int send_tfa_cal_in_band(void *buf, int cmd_size)
-{
-	union afe_spkr_prot_config afe_spk_config;
-	int32_t port_id = AFE_PORT_ID_TFADSP_RX;
-
-	if (cmd_size > sizeof(afe_spk_config))
-		return -EINVAL;
-
-	memcpy(&afe_spk_config, buf, cmd_size);
-
-	if (afe_spk_prot_prepare(port_id, 0,
-			AFE_PARAM_ID_TFADSP_RX_CFG,
-			&afe_spk_config,
-			sizeof(afe_spk_config))) {
-			pr_err("%s: AFE_PARAM_ID_TFADSP_RX_CFG failed\n",
-				   __func__);
-	}
-
-	return 0;
-}
-EXPORT_SYMBOL(send_tfa_cal_in_band);
-
-int send_tfa_cal_set_bypass(void *buf, int cmd_size)
-{
-	union afe_spkr_prot_config afe_spk_config;
-	int32_t port_id = AFE_PORT_ID_TFADSP_RX;
-
-	if (cmd_size > sizeof(afe_spk_config))
-		return -EINVAL;
-
-	memcpy(&afe_spk_config, buf, cmd_size);
-
-	if (afe_spk_prot_prepare(port_id, 0,
-			AFE_PARAM_ID_TFADSP_RX_SET_BYPASS,
-			&afe_spk_config,
-			sizeof(afe_spk_config))) {
-		pr_err("%s: AFE_PARAM_ID_TFADSP_RX_SET_BYPASS failed\n",
-				   __func__);
-	}
-
-	return 0;
-}
-EXPORT_SYMBOL(send_tfa_cal_set_bypass);
-
-int send_tfa_cal_set_tx_enable(void *buf, int cmd_size)
-{
-	union afe_spkr_prot_config afe_spk_config;
-	int32_t port_id = AFE_PORT_ID_TFADSP_TX;
-
-	if (cmd_size > sizeof(afe_spk_config))
-		return -EINVAL;
-
-	memcpy(&afe_spk_config, buf, cmd_size);
-
-	if (afe_spk_prot_prepare(port_id, 0,
-			AFE_PARAM_ID_TFADSP_TX_SET_ENABLE,
-			&afe_spk_config,
-			sizeof(afe_spk_config))) {
-		pr_err("%s: AFE_PARAM_ID_TFADSP_TX_SET_ENABLE failed\n",
-				   __func__);
-	}
-
-	return 0;
-}
-EXPORT_SYMBOL(send_tfa_cal_set_tx_enable);
-
-#endif /*CONFIG_SND_SOC_TFA9874_FOR_DAVI*/
-
-#ifdef CONFIG_SND_SOC_AW88263S_M20_TDM
-int aw_send_afe_rx_module_enable(void *buf, int size)
-{
-	union afe_spkr_prot_config config;
-	int32_t port_id =g_aw_rx_port_id;
-
-	if (size > sizeof(config))
-		return -EINVAL;
-
-	memcpy(&config, buf, size);
-
-	if (afe_spk_prot_prepare(port_id, 0,
-		AFE_PARAM_ID_AWDSP_RX_SET_ENABLE, &config, size)) {
-		pr_err("%s: set bypass failed \n", __func__);
-		return -EINVAL;
-	}
-	return 0;
-}
-EXPORT_SYMBOL(aw_send_afe_rx_module_enable);
-
-int aw_send_afe_tx_module_enable(void *buf, int size)
-{
-	union afe_spkr_prot_config config;
-	int32_t port_id = g_aw_tx_port_id;
-
-	if (size > sizeof(config))
-		return -EINVAL;
-
-	memcpy(&config, buf, size);
-
-	if (afe_spk_prot_prepare(port_id, 0,
-		AFE_PARAM_ID_AWDSP_TX_SET_ENABLE, &config, size)) {
-		pr_err("%s: set bypass failed \n", __func__);
-		return -EINVAL;
-	}
-	return 0;
-}
-EXPORT_SYMBOL(aw_send_afe_tx_module_enable);
-
-int aw_send_afe_cal_apr(uint32_t param_id, void *buf, int cmd_size, bool write)
-{
-	int32_t result = 0, port_id = g_aw_rx_port_id;
-	int32_t  module_id = AFE_MODULE_ID_AWDSP_RX;
-	uint32_t port_index = 0;
-	uint32_t payload_size = 0;
-	size_t len;
-	struct rtac_cal_block_data *aw_cal = &(this_afe.aw_cal);
-	struct mem_mapping_hdr mem_hdr;
-	struct param_hdr_v3  param_hdr;
-
-	pr_debug("%s: enter\n", __func__);
-
-	if (param_id == AFE_PARAM_ID_AWDSP_TX_SET_ENABLE) {
-		port_id = g_aw_tx_port_id;
-		module_id = AFE_MODULE_ID_AWDSP_TX;
-	}
-
-	if (aw_cal->map_data.dma_buf == 0) {
-		/*Minimal chunk size is 16K*/
-		aw_cal->map_data.map_size = SZ_16K;
-		result = msm_audio_ion_alloc(&(aw_cal->map_data.dma_buf),
-				aw_cal->map_data.map_size,
-				&(aw_cal->cal_data.paddr),&len,
-				&(aw_cal->cal_data.kvaddr));
-		if (result < 0) {
-			pr_err("%s: allocate buffer failed! ret = %d\n",
-				__func__, result);
-			goto err;
-		}
-	}
-
-	if (aw_cal->map_data.map_handle == 0) {
-		result = afe_map_rtac_block(aw_cal);
-		if (result < 0) {
-			pr_err("%s: map buffer failed! ret = %d\n",
-				__func__, result);
-			goto err;
-		}
-	}
-
-	port_index = q6audio_get_port_index(port_id);
-	if (port_index >= AFE_MAX_PORTS) {
-		pr_err("%s: Invalid AFE port = 0x%x\n", __func__, port_id);
-		goto err;
-	}
-
-	if (cmd_size > (SZ_16K - sizeof(struct param_hdr_v3))) {
-		pr_err("%s: Invalid payload size = %d\n", __func__, cmd_size);
-		result = -EINVAL;
-		goto err;
-	}
-
-	/* Pack message header with data */
-	param_hdr.module_id = module_id;
-	param_hdr.instance_id = INSTANCE_ID_0;
-	param_hdr.param_size = cmd_size;
-
-	if (write) {
-		param_hdr.param_id = param_id;
-		q6common_pack_pp_params(aw_cal->cal_data.kvaddr,
-							&param_hdr,
-							buf,
-							&payload_size);
-		aw_cal->cal_data.size = payload_size;
-	} else {
-		param_hdr.param_id = param_id;
-		aw_cal->cal_data.size = cmd_size + sizeof(struct param_hdr_v3);
-	}
-
-	/*Send/Get package to/from ADSP*/
-	mem_hdr.data_payload_addr_lsw =
-		lower_32_bits(aw_cal->cal_data.paddr);
-	mem_hdr.data_payload_addr_msw =
-		msm_audio_populate_upper_32_bits(aw_cal->cal_data.paddr);
-	mem_hdr.mem_map_handle =
-		aw_cal->map_data.map_handle;
-
-	pr_debug("%s: Sending aw_cal port = 0x%x, cal size = %zd, cal addr = 0x%pK\n",
-		__func__, port_id, aw_cal->cal_data.size, &aw_cal->cal_data.paddr);
-
-	result = afe_q6_interface_prepare();
-	if (result != 0) {
-		pr_err("%s: Q6 interface prepare failed %d\n", __func__, result);
-		goto err;
-	}
-
-	if (write) {
-		if (q6common_is_instance_id_supported())
-			result = q6afe_set_params_v3(port_id, port_index, &mem_hdr, NULL, payload_size);
-		else
-			result = q6afe_set_params_v2(port_id, port_index, &mem_hdr, NULL, payload_size);
-	} else {
-		int8_t *resp = (int8_t *)aw_cal->cal_data.kvaddr;
-
-		atomic_set(&this_afe.aw_state, 1);
-		if (q6common_is_instance_id_supported()) {
-			result = q6afe_get_params_v3(port_id, port_index, &mem_hdr, &param_hdr);
-			resp += sizeof(struct param_hdr_v3);
-		} else {
-			result = q6afe_get_params_v2(port_id, port_index, &mem_hdr, &param_hdr);
-			resp += sizeof(struct param_hdr_v1);
-		}
-
-		if (result) {
-			pr_err("%s: get response from port 0x%x failed %d\n",
-				__func__, port_id, result);
-			goto err;
-		}
-		else {
-			/*Copy response data to command buffer*/
-			memcpy(buf,  resp,  cmd_size);
-		}
-	}
-err:
-	return result;
-}
-EXPORT_SYMBOL(aw_send_afe_cal_apr);
-
-void aw_cal_unmap_memory(void)
-{
-	int result = 0;
-
-	if (this_afe.aw_cal.map_data.map_handle) {
-		result = afe_unmap_rtac_block(&this_afe.aw_cal.map_data.map_handle);
-
-		/*Force to remap after unmap failed*/
-		if (result)
-			this_afe.aw_cal.map_data.map_handle = 0;
-	}
-}
-EXPORT_SYMBOL(aw_cal_unmap_memory);
-#endif
-
-
 int __init afe_init(void)
 {
 	int i = 0, ret;
@@ -13047,7 +12421,7 @@ int __init afe_init(void)
 	atomic_set(&this_afe.clk_status, 0);
 	atomic_set(&this_afe.mem_map_cal_index, -1);
 	this_afe.apr = NULL;
-	this_afe.dtmf_gen_rx_portid = -1;
+	this_afe.dtmf_gen_rx_portid = AFE_PORT_ID_PRIMARY_MI2S_RX;
 	this_afe.mmap_handle = 0;
 	this_afe.vi_tx_port = -1;
 	this_afe.vi_rx_port = -1;
@@ -13109,18 +12483,6 @@ int __init afe_init(void)
 
 void afe_exit(void)
 {
-#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
-	afe_unmap_rtac_block(&this_afe.tfa_cal.map_data.map_handle);
-#endif /*CONFIG_SND_SOC_TFA9874_FOR_DAVI*/
-
-#if defined(CONFIG_SND_SOC_AW88263S_TDM)
-	aw_cal_unmap_memory();
-#endif /* CONFIG_SND_SOC_AW88263S_TDM */
-
-#if defined(CONFIG_SND_SOC_AW88263S_M20_TDM)
-	aw_cal_unmap_memory();
-#endif /* CONFIG_SND_SOC_AW88263S_M20_TDM */
-
 	if (this_afe.apr) {
 		apr_reset(this_afe.apr);
 		atomic_set(&this_afe.state, 0);
@@ -13130,6 +12492,9 @@ void afe_exit(void)
 
 	q6core_destroy_uevent_data(this_afe.uevent_data);
 
+#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
+	aw_cal_unmap_memory();
+#endif /*CONFIG_SND_SOC_AWINIC_AW882XX*/
 	afe_delete_cal_data();
 
 	config_debug_fs_exit();
@@ -13212,7 +12577,7 @@ int afe_vote_lpass_core_hw(uint32_t hw_block_id, char *client_name,
 	cmd_ptr->hdr.token = hw_block_id;
 	cmd_ptr->hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
 	cmd_ptr->hw_block_id = hw_block_id;
-	strlcpy(cmd_ptr->client_name, client_name,
+	strscpy(cmd_ptr->client_name, client_name,
 			sizeof(cmd_ptr->client_name));
 
 	pr_debug("%s: lpass core hw vote opcode[0x%x] hw id[0x%x]\n",

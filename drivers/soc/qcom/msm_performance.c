@@ -17,8 +17,9 @@
 #include <linux/module.h>
 #include <linux/input.h>
 #include <linux/kthread.h>
-#include <linux/sched/core_ctl.h>
+#include <linux/sched/walt.h>
 #include <soc/qcom/msm_performance.h>
+#include <soc/qcom/pmu_lib.h>
 #include <linux/spinlock.h>
 #include <linux/circ_buf.h>
 #include <linux/ktime.h>
@@ -26,6 +27,15 @@
 #include <linux/errno.h>
 #include <linux/topology.h>
 #include <linux/scmi_protocol.h>
+#include <trace/events/power.h>
+#include <linux/platform_device.h>
+
+
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+#include <linux/qcom_scmi_vendor.h>
+#else
+#include <linux/scmi_plh.h>
+#endif
 
 #define POLL_INT 25
 #define NODE_NAME_MAX_CHARS 16
@@ -36,11 +46,11 @@
 #define INIT "Init"
 #define CPU_CYCLE_THRESHOLD 650000
 
-#ifdef CONFIG_MSM_PERFORMANCE_QGKI
-static DEFINE_PER_CPU(bool, cpu_is_idle);
+#define CPUCP_MIN_LOG_LEVEL			0
+#define CPUCP_MAX_LOG_LEVEL			0xF
 static DEFINE_PER_CPU(bool, cpu_is_hp);
 static DEFINE_MUTEX(perfevent_lock);
-#endif
+static DEFINE_MUTEX(freq_pmqos_lock);
 
 enum event_idx {
 	INST_EVENT,
@@ -55,6 +65,152 @@ enum cpu_clusters {
 	CLUSTER_MAX
 };
 
+static struct kset *msm_perf_kset;
+static struct kobject *param_kobj;
+
+static ssize_t get_cpu_min_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_cpu_min_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_cpu_max_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_cpu_max_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_cpu_total_instruction(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t get_game_start_pid(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_game_start_pid(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_splh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_splh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_splh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_splh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_splh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_splh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_lplh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_lplh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_lplh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_lplh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static ssize_t get_lplh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_lplh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static struct kobj_attribute cpu_min_freq_attr =
+	__ATTR(cpu_min_freq, 0644, get_cpu_min_freq, set_cpu_min_freq);
+static struct kobj_attribute cpu_max_freq_attr =
+	__ATTR(cpu_max_freq, 0644, get_cpu_max_freq, set_cpu_max_freq);
+static struct kobj_attribute inst_attr =
+	__ATTR(inst, 0444, get_cpu_total_instruction, NULL);
+#if IS_ENABLED(CONFIG_SCHED_WALT)
+static ssize_t get_core_ctl_register(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf);
+static ssize_t set_core_ctl_register(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count);
+static struct kobj_attribute core_ctl_register_attr =
+	__ATTR(core_ctl_register, 0644, get_core_ctl_register,
+	set_core_ctl_register);
+#endif
+static struct kobj_attribute evnt_gplaf_pid_attr =
+	__ATTR(evnt_gplaf_pid, 0644, get_game_start_pid, set_game_start_pid);
+static struct kobj_attribute splh_notif_attr =
+	__ATTR(splh_notif, 0644, get_splh_notif, set_splh_notif);
+static struct kobj_attribute splh_sample_ms_attr =
+	__ATTR(splh_sample_ms, 0644, get_splh_sample_ms, set_splh_sample_ms);
+static struct kobj_attribute splh_log_level_attr =
+	__ATTR(splh_log_level, 0644, get_splh_log_level, set_splh_log_level);
+static struct kobj_attribute lplh_notif_attr =
+	__ATTR(lplh_notif, 0644, get_lplh_notif, set_lplh_notif);
+static struct kobj_attribute lplh_sample_ms_attr =
+	__ATTR(lplh_sample_ms, 0644, get_lplh_sample_ms, set_lplh_sample_ms);
+static struct kobj_attribute lplh_log_level_attr =
+	__ATTR(lplh_log_level, 0644, get_lplh_log_level, set_lplh_log_level);
+
+static struct attribute *plh_param_attrs[] = {
+	&splh_notif_attr.attr,
+	&splh_sample_ms_attr.attr,
+	&splh_log_level_attr.attr,
+	&lplh_notif_attr.attr,
+	&lplh_sample_ms_attr.attr,
+	&lplh_log_level_attr.attr,
+	NULL,
+};
+
+static struct attribute_group plh_param_attr_group = {
+	.attrs = plh_param_attrs,
+};
+
+static int add_plh_params(void)
+{
+	int ret = 0;
+
+	if (param_kobj)
+		ret = sysfs_update_group(param_kobj, &plh_param_attr_group);
+	if (!param_kobj || ret) {
+		pr_err("msm_perf: plh: Failed to update param_kobj\n");
+		return -ENOMEM;
+
+	}
+	return 0;
+}
+
+static struct attribute *param_attrs[] = {
+	&cpu_min_freq_attr.attr,
+	&cpu_max_freq_attr.attr,
+	&inst_attr.attr,
+#if IS_ENABLED(CONFIG_SCHED_WALT)
+	&core_ctl_register_attr.attr,
+#endif
+	&evnt_gplaf_pid_attr.attr,
+	NULL,
+};
+
+static struct attribute_group param_attr_group = {
+	.attrs = param_attrs,
+};
+
+
+static int add_module_params(void)
+{
+	int ret;
+	struct kobject *module_kobj;
+
+	module_kobj = &msm_perf_kset->kobj;
+
+	param_kobj = kobject_create_and_add("parameters", module_kobj);
+	if (!param_kobj) {
+		pr_err("msm_perf: Failed to add param_kobj\n");
+		return -ENOMEM;
+	}
+
+	ret = sysfs_create_group(param_kobj, &param_attr_group);
+	if (ret) {
+		pr_err("msm_perf: Failed to create sysfs\n");
+		return ret;
+	}
+	return 0;
+}
+
 /* To handle cpufreq min/max request */
 struct cpu_status {
 	unsigned int min;
@@ -67,7 +223,6 @@ static DEFINE_PER_CPU(struct freq_qos_request, qos_req_max);
 static cpumask_var_t limit_mask_min;
 static cpumask_var_t limit_mask_max;
 
-#ifdef CONFIG_MSM_PERFORMANCE_QGKI
 static DECLARE_COMPLETION(gfx_evt_arrival);
 
 struct gpu_data {
@@ -88,12 +243,14 @@ static struct queue_indicies curr_pos;
 
 static DEFINE_SPINLOCK(gfx_circ_buff_lock);
 
-static struct event_data {
-	struct perf_event *pevent;
+struct event_data {
+	u32 event_id;
 	u64 prev_count;
 	u64 cur_delta;
 	u64 cached_total_count;
-} pmu_events[NO_OF_EVENT][NR_CPUS];
+};
+static struct event_data **pmu_events;
+static unsigned long min_cpu_capacity = ULONG_MAX;
 
 struct events {
 	spinlock_t cpu_hotplug_lock;
@@ -107,9 +264,7 @@ static unsigned int aggr_big_nr;
 static unsigned int aggr_top_load;
 static unsigned int top_load[CLUSTER_MAX];
 static unsigned int curr_cap[CLUSTER_MAX];
-static bool max_cap_cpus[NR_CPUS];
 static atomic_t game_status_pid;
-#endif
 static bool ready_for_freq_updates;
 
 static int freq_qos_request_init(void)
@@ -139,7 +294,7 @@ static int freq_qos_request_init(void)
 			goto cleanup;
 		}
 
-		per_cpu(msm_perf_cpu_stats, cpu).max = UINT_MAX;
+		per_cpu(msm_perf_cpu_stats, cpu).max = FREQ_QOS_MAX_DEFAULT_VALUE;
 		req = &per_cpu(qos_req_max, cpu);
 		ret = freq_qos_add_request(&policy->constraints, req,
 			FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
@@ -166,31 +321,34 @@ cleanup:
 			freq_qos_remove_request(req);
 
 		per_cpu(msm_perf_cpu_stats, cpu).min = 0;
-		per_cpu(msm_perf_cpu_stats, cpu).max = UINT_MAX;
+		per_cpu(msm_perf_cpu_stats, cpu).max = FREQ_QOS_MAX_DEFAULT_VALUE;
 	}
 	return ret;
 }
 
 /*******************************sysfs start************************************/
-static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
+static ssize_t set_cpu_min_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	int i, j, ntokens = 0;
+	int i, ntokens = 0;
 	unsigned int val, cpu;
 	const char *cp = buf;
 	struct cpu_status *i_cpu_stats;
-	struct cpufreq_policy policy;
 	struct freq_qos_request *req;
 	int ret = 0;
 
+	mutex_lock(&freq_pmqos_lock);
 	if (!ready_for_freq_updates) {
 		ret = freq_qos_request_init();
 		if (ret) {
 			pr_err("%s: Failed to init qos requests policy for ret=%d\n",
 				__func__, ret);
+			mutex_unlock(&freq_pmqos_lock);
 			return ret;
 		}
 		ready_for_freq_updates = true;
 	}
+	mutex_unlock(&freq_pmqos_lock);
 
 	while ((cp = strpbrk(cp + 1, " :")))
 		ntokens++;
@@ -225,28 +383,22 @@ static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
 	 * of other CPUs in the cluster once it is done for at least one CPU
 	 * in the cluster
 	 */
-	get_online_cpus();
+	cpus_read_lock();
 	for_each_cpu(i, limit_mask_min) {
 		i_cpu_stats = &per_cpu(msm_perf_cpu_stats, i);
 
-		if (cpufreq_get_policy(&policy, i))
+		req = &per_cpu(qos_req_min, i);
+		if (freq_qos_update_request(req, i_cpu_stats->min) < 0)
 			continue;
 
-		if (cpu_online(i)) {
-			req = &per_cpu(qos_req_min, i);
-			if (freq_qos_update_request(req, i_cpu_stats->min) < 0)
-				break;
-		}
-
-		for_each_cpu(j, policy.related_cpus)
-			cpumask_clear_cpu(j, limit_mask_min);
 	}
-	put_online_cpus();
+	cpus_read_unlock();
 
-	return 0;
+	return count;
 }
 
-static int get_cpu_min_freq(char *buf, const struct kernel_param *kp)
+static ssize_t get_cpu_min_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
 {
 	int cnt = 0, cpu;
 
@@ -259,31 +411,28 @@ static int get_cpu_min_freq(char *buf, const struct kernel_param *kp)
 	return cnt;
 }
 
-static const struct kernel_param_ops param_ops_cpu_min_freq = {
-	.set = set_cpu_min_freq,
-	.get = get_cpu_min_freq,
-};
-module_param_cb(cpu_min_freq, &param_ops_cpu_min_freq, NULL, 0644);
-
-static int set_cpu_max_freq(const char *buf, const struct kernel_param *kp)
+static ssize_t set_cpu_max_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	int i, j, ntokens = 0;
+	int i, ntokens = 0;
 	unsigned int val, cpu;
 	const char *cp = buf;
 	struct cpu_status *i_cpu_stats;
-	struct cpufreq_policy policy;
 	struct freq_qos_request *req;
 	int ret = 0;
 
+	mutex_lock(&freq_pmqos_lock);
 	if (!ready_for_freq_updates) {
 		ret = freq_qos_request_init();
 		if (ret) {
 			pr_err("%s: Failed to init qos requests policy for ret=%d\n",
 				__func__, ret);
+			mutex_unlock(&freq_pmqos_lock);
 			return ret;
 		}
 		ready_for_freq_updates = true;
 	}
+	mutex_unlock(&freq_pmqos_lock);
 
 	while ((cp = strpbrk(cp + 1, " :")))
 		ntokens++;
@@ -303,7 +452,8 @@ static int set_cpu_max_freq(const char *buf, const struct kernel_param *kp)
 		if (cpu_possible(cpu)) {
 			i_cpu_stats = &per_cpu(msm_perf_cpu_stats, cpu);
 
-			i_cpu_stats->max = val;
+			i_cpu_stats->max = min_t(uint, val,
+							(unsigned int)FREQ_QOS_MAX_DEFAULT_VALUE);
 			cpumask_set_cpu(cpu, limit_mask_max);
 		}
 
@@ -311,27 +461,22 @@ static int set_cpu_max_freq(const char *buf, const struct kernel_param *kp)
 		cp++;
 	}
 
-	get_online_cpus();
+	cpus_read_lock();
 	for_each_cpu(i, limit_mask_max) {
 		i_cpu_stats = &per_cpu(msm_perf_cpu_stats, i);
-		if (cpufreq_get_policy(&policy, i))
+
+		req = &per_cpu(qos_req_max, i);
+		if (freq_qos_update_request(req, i_cpu_stats->max) < 0)
 			continue;
 
-		if (cpu_online(i)) {
-			req = &per_cpu(qos_req_max, i);
-			if (freq_qos_update_request(req, i_cpu_stats->max) < 0)
-				break;
-		}
-
-		for_each_cpu(j, policy.related_cpus)
-			cpumask_clear_cpu(j, limit_mask_max);
 	}
-	put_online_cpus();
+	cpus_read_unlock();
 
-	return 0;
+	return count;
 }
 
-static int get_cpu_max_freq(char *buf, const struct kernel_param *kp)
+static ssize_t get_cpu_max_freq(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
 {
 	int cnt = 0, cpu;
 
@@ -344,12 +489,6 @@ static int get_cpu_max_freq(char *buf, const struct kernel_param *kp)
 	return cnt;
 }
 
-static const struct kernel_param_ops param_ops_cpu_max_freq = {
-	.set = set_cpu_max_freq,
-	.get = get_cpu_max_freq,
-};
-module_param_cb(cpu_max_freq, &param_ops_cpu_max_freq, NULL, 0644);
-#ifdef CONFIG_MSM_PERFORMANCE_QGKI
 static struct kobject *events_kobj;
 
 static ssize_t show_cpu_hotplug(struct kobject *kobj,
@@ -470,29 +609,16 @@ static struct kobject *notify_kobj;
 /*******************************sysfs ends************************************/
 
 /*****************PMU Data Collection*****************/
-static struct perf_event_attr attr;
-static void msm_perf_init_attr(void)
-{
-	memset(&attr, 0, sizeof(struct perf_event_attr));
-
-	attr.type = PERF_TYPE_RAW;
-	attr.size = sizeof(struct perf_event_attr);
-	attr.pinned = 1;
-}
-
 static int set_event(struct event_data *ev, int cpu)
 {
-	struct perf_event *pevent;
+	int ret;
 
-	pevent = perf_event_create_kernel_counter(&attr,
-				cpu, NULL, NULL, NULL);
-	if (IS_ERR(pevent)) {
-		pr_err("msm_perf: %s failed, eventId:0x%x, cpu:%d, error code:%ld\n",
-				__func__, attr.config, cpu, PTR_ERR(pevent));
-		return PTR_ERR(pevent);
+	ret = qcom_pmu_event_supported(ev->event_id, cpu);
+	if (ret) {
+		pr_err("msm_perf: %s failed, eventId:0x%x, cpu:%d, error code:%d\n",
+				__func__, ev->event_id, cpu, ret);
+		return ret;
 	}
-	ev->pevent = pevent;
-	perf_event_enable(pevent);
 
 	return 0;
 }
@@ -501,75 +627,87 @@ static void free_pmu_counters(unsigned int cpu)
 {
 	int i = 0;
 
+	if (!cpu_possible(cpu))
+		return;
+
 	for (i = 0; i < NO_OF_EVENT; i++) {
 		pmu_events[i][cpu].prev_count = 0;
 		pmu_events[i][cpu].cur_delta = 0;
 		pmu_events[i][cpu].cached_total_count = 0;
-		if (pmu_events[i][cpu].pevent) {
-			perf_event_disable(pmu_events[i][cpu].pevent);
-			perf_event_release_kernel(pmu_events[i][cpu].pevent);
-			pmu_events[i][cpu].pevent = NULL;
-		}
 	}
 }
 
 static int init_pmu_counter(void)
 {
 	int cpu;
-	unsigned long cpu_capacity[NR_CPUS] = {0};
-	unsigned long min_cpu_capacity = ULONG_MAX;
+	unsigned long cpu_capacity;
 	int ret = 0;
 
-	msm_perf_init_attr();
+	int i = 0, j = 0;
+	int no_of_cpus = 0;
+
+	for_each_possible_cpu(cpu)
+		no_of_cpus++;
+
+	pmu_events = kcalloc(NO_OF_EVENT, sizeof(struct event_data *), GFP_KERNEL);
+	if (!pmu_events)
+		return -ENOMEM;
+	for (i = 0; i < NO_OF_EVENT; i++) {
+		pmu_events[i] = kcalloc(no_of_cpus, sizeof(struct event_data), GFP_KERNEL);
+		if (!pmu_events[i]) {
+			for (j = i; j >= 0; j--) {
+				kfree(pmu_events[j]);
+				pmu_events[j] = NULL;
+			}
+			kfree(pmu_events);
+			pmu_events = NULL;
+			return -ENOMEM;
+		}
+	}
 
 	/* Create events per CPU */
 	for_each_possible_cpu(cpu) {
 		/* create Instruction event */
-		attr.config = INST_EV;
+		pmu_events[INST_EVENT][cpu].event_id = INST_EV;
 		ret = set_event(&pmu_events[INST_EVENT][cpu], cpu);
-		if (ret < 0) {
+		if (ret < 0)
 			return ret;
-		}
 		/* create cycle event */
-		attr.config = CYC_EV;
+		pmu_events[CYC_EVENT][cpu].event_id = CYC_EV;
 		ret = set_event(&pmu_events[CYC_EVENT][cpu], cpu);
 		if (ret < 0) {
 			free_pmu_counters(cpu);
 			return ret;
 		}
 		/* find capacity per cpu */
-		cpu_capacity[cpu] = arch_scale_cpu_capacity(cpu);
-		if (cpu_capacity[cpu] < min_cpu_capacity)
-			min_cpu_capacity = cpu_capacity[cpu];
+		cpu_capacity = arch_scale_cpu_capacity(cpu);
+		if (cpu_capacity < min_cpu_capacity)
+			min_cpu_capacity = cpu_capacity;
 	}
-
-	/* determine cpu index for maximum capacity cpus */
-	for_each_possible_cpu(cpu) {
-		if (cpu_capacity[cpu] > min_cpu_capacity)
-			max_cap_cpus[cpu] = true;
-	}
-
 	return 0;
 }
 
-static inline void msm_perf_read_event(struct event_data *event)
+static inline void msm_perf_read_event(struct event_data *event, int cpu)
 {
 	u64 ev_count = 0;
-	u64 total, enabled, running;
+	int ret;
+	u64 total;
 
 	mutex_lock(&perfevent_lock);
-	if (!event->pevent) {
+	if (!event->event_id) {
 		mutex_unlock(&perfevent_lock);
 		return;
 	}
 
-	if (!per_cpu(cpu_is_idle, event->pevent->cpu) &&
-				!per_cpu(cpu_is_hp, event->pevent->cpu)) {
-		total = perf_event_read_value(event->pevent, &enabled, &running);
-		event->cached_total_count = total;
-	} else {
-		total = event->cached_total_count;
+	if (!per_cpu(cpu_is_hp, cpu)) {
+		ret = qcom_pmu_read(cpu, event->event_id, &total);
+		if (ret) {
+			mutex_unlock(&perfevent_lock);
+			return;
+		}
 	}
+	else
+		total = event->cached_total_count;
 
 	ev_count = total - event->prev_count;
 	event->prev_count = total;
@@ -577,7 +715,8 @@ static inline void msm_perf_read_event(struct event_data *event)
 	mutex_unlock(&perfevent_lock);
 }
 
-static int get_cpu_total_instruction(char *buf, const struct kernel_param *kp)
+static ssize_t get_cpu_total_instruction(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
 {
 	u64 instruction = 0;
 	u64 cycles = 0;
@@ -589,13 +728,13 @@ static int get_cpu_total_instruction(char *buf, const struct kernel_param *kp)
 
 	for_each_possible_cpu(cpu) {
 		/* Read Instruction event */
-		msm_perf_read_event(&pmu_events[INST_EVENT][cpu]);
+		msm_perf_read_event(&pmu_events[INST_EVENT][cpu], cpu);
 		/* Read Cycle event */
-		msm_perf_read_event(&pmu_events[CYC_EVENT][cpu]);
+		msm_perf_read_event(&pmu_events[CYC_EVENT][cpu], cpu);
 		instruction = pmu_events[INST_EVENT][cpu].cur_delta;
 		cycles = pmu_events[CYC_EVENT][cpu].cur_delta;
 		/* collecting max inst and ipc for max cap and min cap cpus */
-		if (max_cap_cpus[cpu]) {
+		if (arch_scale_cpu_capacity(cpu) > min_cpu_capacity) {
 			if (cycles && cycles >= CPU_CYCLE_THRESHOLD)
 				ipc_big = max(ipc_big,
 						((instruction*100)/cycles));
@@ -615,45 +754,11 @@ static int get_cpu_total_instruction(char *buf, const struct kernel_param *kp)
 	return cnt;
 }
 
-static const struct kernel_param_ops param_ops_cpu_total_instruction = {
-	.set = NULL,
-	.get = get_cpu_total_instruction,
-};
-module_param_cb(inst, &param_ops_cpu_total_instruction, NULL, 0444);
-
-
-static int restart_events(unsigned int cpu, bool cpu_up)
-{
-	int ret = 0;
-
-	msm_perf_init_attr();
-
-	if (cpu_up) {
-		/* create Instruction event */
-		attr.config = INST_EV;
-		ret = set_event(&pmu_events[INST_EVENT][cpu], cpu);
-		if (ret < 0) {
-			return ret;
-		}
-		/* create cycle event */
-		attr.config = CYC_EV;
-		ret = set_event(&pmu_events[CYC_EVENT][cpu], cpu);
-		if (ret < 0) {
-			free_pmu_counters(cpu);
-			return ret;
-		}
-	} else {
-		free_pmu_counters(cpu);
-	}
-
-	return 0;
-}
-
 static int hotplug_notify_down(unsigned int cpu)
 {
 	mutex_lock(&perfevent_lock);
 	per_cpu(cpu_is_hp, cpu) = true;
-	restart_events(cpu, false);
+	free_pmu_counters(cpu);
 	mutex_unlock(&perfevent_lock);
 
 	return 0;
@@ -664,7 +769,6 @@ static int hotplug_notify_up(unsigned int cpu)
 	unsigned long flags;
 
 	mutex_lock(&perfevent_lock);
-	restart_events(cpu, true);
 	per_cpu(cpu_is_hp, cpu) = false;
 	mutex_unlock(&perfevent_lock);
 
@@ -677,42 +781,6 @@ static int hotplug_notify_up(unsigned int cpu)
 
 	return 0;
 }
-
-static int msm_perf_idle_read_events(unsigned int cpu)
-{
-	int ret = 0, i;
-
-	for (i = 0; i < NO_OF_EVENT; i++) {
-		if (pmu_events[i][cpu].pevent)
-			ret = perf_event_read_local(pmu_events[i][cpu].pevent,
-					&pmu_events[i][cpu].cached_total_count, NULL, NULL);
-	}
-
-	return ret;
-}
-
-static int msm_perf_idle_notif(struct notifier_block *nb, unsigned long action,
-							void *data)
-{
-	int ret = NOTIFY_OK;
-	int cpu = smp_processor_id();
-
-	switch (action) {
-	case IDLE_START:
-		__this_cpu_write(cpu_is_idle, true);
-		if (!per_cpu(cpu_is_hp, cpu))
-			ret = msm_perf_idle_read_events(cpu);
-		break;
-	case IDLE_END:
-		__this_cpu_write(cpu_is_idle, false);
-		break;
-	}
-	return NOTIFY_OK;
-}
-
-static struct notifier_block msm_perf_event_idle_nb = {
-	.notifier_call = msm_perf_idle_notif,
-};
 
 static int events_notify_userspace(void *data)
 {
@@ -750,13 +818,7 @@ static int events_notify_userspace(void *data)
 static int init_notify_group(void)
 {
 	int ret;
-	struct kobject *module_kobj;
-
-	module_kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
-	if (!module_kobj) {
-		pr_err("msm_perf: Couldn't find module kobject\n");
-		return -ENOENT;
-	}
+	struct kobject *module_kobj = &msm_perf_kset->kobj;
 
 	notify_kobj = kobject_create_and_add("notify", module_kobj);
 	if (!notify_kobj) {
@@ -776,13 +838,7 @@ static int init_notify_group(void)
 static int init_events_group(void)
 {
 	int ret;
-	struct kobject *module_kobj;
-
-	module_kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
-	if (!module_kobj) {
-		pr_err("msm_perf: Couldn't find module kobject\n");
-		return -ENOENT;
-	}
+	struct kobject *module_kobj = &msm_perf_kset->kobj;
 
 	events_kobj = kobject_create_and_add("events", module_kobj);
 	if (!events_kobj) {
@@ -807,6 +863,7 @@ static int init_events_group(void)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_SCHED_WALT)
 static void nr_notify_userspace(struct work_struct *work)
 {
 	sysfs_notify(notify_kobj, NULL, "aggr_top_load");
@@ -820,7 +877,7 @@ static int msm_perf_core_ctl_notify(struct notifier_block *nb,
 					void *data)
 {
 	static unsigned int tld, nrb, i;
-	static unsigned int top_ld[CLUSTER_MAX] = {0}, curr_cp[CLUSTER_MAX] = {0};
+	static unsigned int top_ld[CLUSTER_MAX], curr_cp[CLUSTER_MAX];
 	static DECLARE_WORK(sysfs_notify_work, nr_notify_userspace);
 	struct core_ctl_notif_data *d = data;
 	int cluster = 0;
@@ -854,32 +911,35 @@ static struct notifier_block msm_perf_nb = {
 };
 
 static bool core_ctl_register;
-static int set_core_ctl_register(const char *buf, const struct kernel_param *kp)
+static ssize_t get_core_ctl_register(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
 {
-	int ret;
-	bool old_val = core_ctl_register;
+	return scnprintf(buf, PAGE_SIZE, "%c\n", core_ctl_register ? 'Y' : 'N');
+}
 
-	ret = param_set_bool(buf, kp);
-	if (ret < 0)
+static ssize_t set_core_ctl_register(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	bool old_val = core_ctl_register;
+	int ret;
+
+	ret = kstrtobool(buf, &core_ctl_register);
+	if (ret < 0) {
+		pr_err("msm_perf: getting new core_ctl_register failed, ret=%d\n", ret);
 		return ret;
+	}
 
 	if (core_ctl_register == old_val)
-		return 0;
+		return count;
 
 	if (core_ctl_register)
 		core_ctl_notifier_register(&msm_perf_nb);
 	else
 		core_ctl_notifier_unregister(&msm_perf_nb);
 
-	return 0;
+	return count;
 }
-
-static const struct kernel_param_ops param_ops_cc_register = {
-	.set = set_core_ctl_register,
-	.get = param_get_bool,
-};
-module_param_cb(core_ctl_register, &param_ops_cc_register,
-		&core_ctl_register, 0644);
+#endif
 
 void  msm_perf_events_update(enum evt_update_t update_typ,
 			enum gfx_evt_t evt_typ, pid_t pid,
@@ -908,9 +968,10 @@ void  msm_perf_events_update(enum evt_update_t update_typ,
 	if (evt_typ == MSM_PERF_QUEUE || evt_typ == MSM_PERF_RETIRED)
 		complete(&gfx_evt_arrival);
 }
+EXPORT_SYMBOL(msm_perf_events_update);
 
-
-static int set_game_start_pid(const char *buf, const struct kernel_param *kp)
+static ssize_t set_game_start_pid(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	long usr_val = 0;
 	int ret;
@@ -920,92 +981,139 @@ static int set_game_start_pid(const char *buf, const struct kernel_param *kp)
 		pr_err("msm_perf: kstrtol failed, ret=%d\n", ret);
 		return ret;
 	}
-	ret = strlen(buf);
 	atomic_set(&game_status_pid, usr_val);
-	return ret;
+	return count;
 }
-
-static int get_game_start_pid(char *buf, const struct kernel_param *kp)
+static ssize_t get_game_start_pid(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
 {
 	long usr_val  = atomic_read(&game_status_pid);
 
 	return scnprintf(buf, PAGE_SIZE, "%ld\n", usr_val);
 }
 
-static const struct kernel_param_ops param_ops_game_start_pid = {
-	.set = set_game_start_pid,
-	.get = get_game_start_pid,
-};
-module_param_cb(evnt_gplaf_pid, &param_ops_game_start_pid, NULL, 0644);
-#endif /* CONFIG_MSM_PERFORMANCE_QGKI */
-
 /*******************************GFX Call************************************/
-#ifdef CONFIG_QTI_PLH
-static struct scmi_handle *plh_handle;
-void rimps_plh_init(struct scmi_handle *handle)
+
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+static const struct qcom_scmi_vendor_ops *plh_ops;
+#else
+static const struct scmi_plh_vendor_ops *plh_ops;
+#endif
+
+static struct scmi_protocol_handle *plh_handle;
+
+int cpucp_plh_init(struct scmi_device *sdev)
 {
-	if (handle)
-		plh_handle = handle;
+	int ret = 0;
+
+	if (!sdev || !sdev->handle)
+		return -EINVAL;
+
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+	plh_ops = sdev->handle->devm_protocol_get(sdev,  QCOM_SCMI_VENDOR_PROTOCOL, &plh_handle);
+#else
+	plh_ops = sdev->handle->devm_protocol_get(sdev, SCMI_PROTOCOL_PLH, &plh_handle);
+#endif
+
+	if (!plh_ops)
+		return -EINVAL;
+
+	return ret;
 }
-EXPORT_SYMBOL(rimps_plh_init);
+EXPORT_SYMBOL(cpucp_plh_init);
 
-static int splh_notif, splh_init_done, plh_log_level;
 
-#define PLH_MIN_LOG_LEVEL			0
-#define PLH_MAX_LOG_LEVEL			0xF
-#define SPLH_FPS_MAX_CNT			8
-#define SPLH_IPC_FREQ_VTBL_MAX_CNT		5 /* ipc freq pair */
-#define SPLH_INIT_IPC_FREQ_TBL_PARAMS	\
-			(2 + SPLH_FPS_MAX_CNT * (1 + (2 * SPLH_IPC_FREQ_VTBL_MAX_CNT)))
+static int splh_notif, splh_init_done, splh_sample_ms, splh_log_level;
 
-static int set_plh_log_level(const char *buf, const struct kernel_param *kp)
+#define SPLH_MIN_SAMPLE_MS			1
+#define SPLH_MAX_SAMPLE_MS			30
+#define PLH_FPS_MAX_CNT			8
+#define PLH_IPC_FREQ_VTBL_MAX_CNT		5 /* ipc freq pair */
+#define PLH_INIT_IPC_FREQ_TBL_PARAMS	\
+			(2 + PLH_FPS_MAX_CNT * (1 + (2 * PLH_IPC_FREQ_VTBL_MAX_CNT)))
+
+static ssize_t get_splh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
 {
-	int ret, log_val_backup;
-	struct scmi_plh_vendor_ops *ops;
+	return scnprintf(buf, PAGE_SIZE, "%d\n", splh_sample_ms);
+}
 
-	if (!plh_handle || !plh_handle->plh_ops) {
+static ssize_t set_splh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count)
+{
+	int ret, ms_val_backup;
+
+	if (!plh_handle || !plh_ops) {
 		pr_err("msm_perf: plh scmi handle or vendor ops null\n");
 		return -EINVAL;
 	}
 
-	ops = plh_handle->plh_ops;
+	ms_val_backup = splh_sample_ms;
 
-	log_val_backup = plh_log_level;
+	ret = sscanf(buf, "%du", &splh_sample_ms);
 
-	ret = param_set_int(buf, kp); /* Updates plh_log_level */
 	if (ret < 0) {
-		pr_err("msm_perf: getting new plh_log_level failed, ret=%d\n", ret);
+		pr_err("msm_perf: getting new splh_sample_ms failed, ret=%d\n", ret);
 		return ret;
 	}
 
-	plh_log_level = clamp(plh_log_level, PLH_MIN_LOG_LEVEL, PLH_MAX_LOG_LEVEL);
-	ret = ops->set_plh_log_level(plh_handle, plh_log_level);
+	splh_sample_ms = clamp(splh_sample_ms, SPLH_MIN_SAMPLE_MS, SPLH_MAX_SAMPLE_MS);
+	ret = splh_set_sample_ms(splh_sample_ms);
 	if (ret < 0) {
-		plh_log_level = log_val_backup;
-		pr_err("msm_perf: setting new plh_log_level failed, ret=%d\n", ret);
+		splh_sample_ms = ms_val_backup;
+		pr_err("msm_perf: setting new splh_sample_ms failed, ret=%d\n", ret);
 		return ret;
 	}
-	return 0;
+	return count;
 }
 
-static const struct kernel_param_ops param_ops_plh_log_level = {
-	.set = set_plh_log_level,
-	.get = param_get_int,
-};
-module_param_cb(plh_log_level, &param_ops_plh_log_level, &plh_log_level, 0644);
+static ssize_t get_splh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", splh_log_level);
+}
 
-static int init_splh_notif(const char *buf)
+static ssize_t set_splh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count)
+{
+	int ret, log_val_backup;
+
+	if (!plh_handle || !plh_ops) {
+		pr_err("msm_perf: plh scmi handle or vendor ops null\n");
+		return -EINVAL;
+	}
+
+	log_val_backup = splh_log_level;
+
+	ret = sscanf(buf, "%du", &splh_log_level);
+
+	if (ret < 0) {
+		pr_err("msm_perf: getting new splh_log_level failed, ret=%d\n", ret);
+		return ret;
+	}
+
+	splh_log_level = clamp(splh_log_level, CPUCP_MIN_LOG_LEVEL, CPUCP_MAX_LOG_LEVEL);
+	ret = splh_set_log_level(splh_log_level);
+	if (ret < 0) {
+		splh_log_level = log_val_backup;
+		pr_err("msm_perf: setting new splh_log_level failed, ret=%d\n", ret);
+		return ret;
+	}
+	return count;
+}
+
+static int init_plh_notif(const char *buf)
 {
 	int i, j, ret;
-	u16 tmp[SPLH_INIT_IPC_FREQ_TBL_PARAMS] = {0};
+	u16 tmp[PLH_INIT_IPC_FREQ_TBL_PARAMS];
 	u16 *ptmp = tmp, ntokens, nfps, n_ipc_freq_pair, tmp_valid_len = 0;
 	const char *cp, *cp1;
-	struct scmi_plh_vendor_ops *ops;
 
 	/* buf contains the init info from user */
-	if (buf == NULL || !plh_handle || !plh_handle->plh_ops)
+	if (buf == NULL || !plh_handle || !plh_ops)
 		return -EINVAL;
-
 	cp = buf;
 	ntokens = 0;
 	while ((cp = strpbrk(cp + 1, ":")))
@@ -1014,9 +1122,8 @@ static int init_splh_notif(const char *buf)
 	/* format of cmd nfps, n_ipc_freq_pair, <fps0, <ipc0, freq0>,...>,... */
 	cp = buf;
 	if (sscanf(cp, INIT ":%hu", &nfps)) {
-		if ((nfps != ntokens-1) || (nfps == 0) || (nfps > SPLH_FPS_MAX_CNT))
+		if ((nfps != ntokens-1) || (nfps == 0) || (nfps > PLH_FPS_MAX_CNT))
 			return -EINVAL;
-
 		cp = strnchr(cp, strlen(cp), ':');	/* skip INIT */
 		cp++;
 		cp = strnchr(cp, strlen(cp), ':');	/* skip nfps */
@@ -1035,26 +1142,22 @@ static int init_splh_notif(const char *buf)
 			return -EINVAL;
 
 		n_ipc_freq_pair = ntokens / (2 * nfps); /* ipc_freq pair values for each FPS */
-		if ((n_ipc_freq_pair == 0) || (n_ipc_freq_pair > SPLH_IPC_FREQ_VTBL_MAX_CNT))
+		if ((n_ipc_freq_pair == 0) || (n_ipc_freq_pair > PLH_IPC_FREQ_VTBL_MAX_CNT))
 			return -EINVAL;
-
 		*ptmp++ = n_ipc_freq_pair; /* n_ipc_freq_pair is second cmd param */
 		tmp_valid_len++;
 		cp1 = cp;
 		for (i = 0; i < nfps; i++) {
 			if (sscanf(cp1, ":%hu", ptmp) != 1)
 				return -EINVAL;
-
 			ptmp++;		/* increment after storing FPS val */
 			tmp_valid_len++;
 			cp1 = strnchr(cp1, strlen(cp1), ','); /* move to ,ipc */
 			if (!cp1)
 				return -EINVAL;
-
 			for (j = 0; j < 2 * n_ipc_freq_pair; j++) {
 				if (sscanf(cp1, ",%hu", ptmp) != 1)
 					return -EINVAL;
-
 				ptmp++;	/* increment after storing ipc or freq */
 				tmp_valid_len++;
 				cp1++;
@@ -1062,7 +1165,6 @@ static int init_splh_notif(const char *buf)
 					cp1 = strnchr(cp1, strlen(cp1), ','); /* move to next */
 					if (!cp1)
 						return -EINVAL;
-
 				}
 			}
 
@@ -1070,40 +1172,39 @@ static int init_splh_notif(const char *buf)
 				cp1 = strnchr(cp1, strlen(cp1), ':'); /* move to next FPS val */
 				if (!cp1)
 					return -EINVAL;
-
 			}
-
 		}
 	} else {
 		return -EINVAL;
 	}
 
-	ops = plh_handle->plh_ops;
-	ret = ops->init_splh_ipc_freq_tbl(plh_handle, tmp, tmp_valid_len);
-	if (ret < 0)
-		return -EINVAL;
+	ret = splh_init_ipc_freq_tbl(tmp, tmp_valid_len);
 
-	pr_info("msm_perf: nfps=%hu n_ipc_freq_pair=%hu last_freq_val=%hu len=%hu\n",
-		nfps, n_ipc_freq_pair, *--ptmp, tmp_valid_len);
+	if (ret < 0) {
+		pr_err("msm_perf: splh: failed sending ipc freq table\n");
+		return -EINVAL;
+	}
 	splh_init_done = 1;
+	pr_info("msm_perf: splh: nfps=%u n_ipc_freq_pair=%u last_freq_val=%u len=%u\n",
+		nfps, n_ipc_freq_pair, *--ptmp, tmp_valid_len);
+
 	return 0;
 }
 
 static void activate_splh_notif(void)
 {
 	int ret;
-	struct scmi_plh_vendor_ops *ops;
+
 	/* received event notification here */
-	if (!plh_handle || !plh_handle->plh_ops) {
+	if (!plh_handle || !plh_ops) {
 		pr_err("msm_perf: splh not supported\n");
 		return;
 	}
-	ops = plh_handle->plh_ops;
 
 	if (splh_notif)
-		ret = ops->start_splh(plh_handle, splh_notif); /* splh_notif is fps */
+		ret = splh_start_activity(splh_notif);
 	else
-		ret = ops->stop_splh(plh_handle);
+		ret = splh_stop_activity;
 
 	if (ret < 0) {
 		pr_err("msm_perf: splh start or stop failed, ret=%d\n", ret);
@@ -1111,17 +1212,25 @@ static void activate_splh_notif(void)
 	}
 }
 
-static int set_splh_notif(const char *buf, const struct kernel_param *kp)
+static ssize_t get_splh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", splh_notif);
+}
+
+static ssize_t set_splh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count)
 {
 	int ret;
 
 	if (strnstr(buf, INIT, sizeof(INIT)) != NULL) {
 		splh_init_done = 0;
-		ret = init_splh_notif(buf);
+		ret = init_plh_notif(buf);
 		if (ret < 0)
 			pr_err("msm_perf: splh ipc freq tbl init failed, ret=%d\n", ret);
 
-		return ret;
+		return count;
 	}
 
 	if (!splh_init_done) {
@@ -1129,28 +1238,291 @@ static int set_splh_notif(const char *buf, const struct kernel_param *kp)
 		return -EINVAL;
 	}
 
-	ret = param_set_int(buf, kp);
+	ret = sscanf(buf, "%du", &splh_notif);
 	if (ret < 0)
 		return ret;
 
 	activate_splh_notif();
 
+	return count;
+}
+
+#define LPLH_MIN_SAMPLE_MS			1
+#define LPLH_MAX_SAMPLE_MS			30
+#define LPLH_CLUSTER_MAX_CNT		4
+#define LPLH_IPC_FREQ_VTBL_MAX_CNT		5 /* ipc freq pair */
+#define LPLH_INIT_IPC_FREQ_TBL_PARAMS	\
+			(1 + LPLH_CLUSTER_MAX_CNT * (2 + (2 * LPLH_IPC_FREQ_VTBL_MAX_CNT)))
+
+static int lplh_notif, lplh_init_done, lplh_sample_ms, lplh_log_level;
+
+static ssize_t get_lplh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", lplh_sample_ms);
+}
+
+static ssize_t set_lplh_sample_ms(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count)
+{
+	int ret, ms_val_backup;
+
+	if (!plh_handle || !plh_ops) {
+		pr_err("msm_perf: plh scmi handle or vendor ops null\n");
+		return -EINVAL;
+	}
+
+	ms_val_backup = lplh_sample_ms;
+
+	ret = sscanf(buf, "%du", &lplh_sample_ms);
+
+	if (ret < 0) {
+		pr_err("msm_perf: getting new lplh_sample_ms failed, ret=%d\n", ret);
+		return ret;
+	}
+
+	lplh_sample_ms = clamp(lplh_sample_ms, LPLH_MIN_SAMPLE_MS, LPLH_MAX_SAMPLE_MS);
+	ret = lplh_set_sample_ms(lplh_sample_ms);
+	if (ret < 0) {
+		lplh_sample_ms = ms_val_backup;
+		pr_err("msm_perf: setting new lplh_sample_ms failed, ret=%d\n", ret);
+		return ret;
+	}
+	return count;
+}
+
+static ssize_t get_lplh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", lplh_log_level);
+}
+
+static ssize_t set_lplh_log_level(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count)
+{
+	int ret, log_val_backup;
+
+	if (!plh_handle || !plh_ops) {
+		pr_err("msm_perf: plh scmi handle or vendor ops null\n");
+		return -EINVAL;
+	}
+
+	log_val_backup = lplh_log_level;
+
+	ret = sscanf(buf, "%du", &lplh_log_level);
+
+	if (ret < 0) {
+		pr_err("msm_perf: getting new lplh_log_level failed, ret=%d\n", ret);
+		return ret;
+	}
+
+	lplh_log_level = clamp(lplh_log_level, CPUCP_MIN_LOG_LEVEL, CPUCP_MAX_LOG_LEVEL);
+	ret = lplh_set_log_level(lplh_log_level);
+	if (ret < 0) {
+		lplh_log_level = log_val_backup;
+		pr_err("msm_perf: setting new lplh_log_level failed, ret=%d\n", ret);
+		return ret;
+	}
+	return count;
+}
+
+static int init_lplh_notif(const char *buf)
+{
+	u16 tmp[LPLH_INIT_IPC_FREQ_TBL_PARAMS];
+	char *token;
+	int i, j, ret;
+	u16 *ptmp = tmp, total_tokens = 0, nTokens = 0, nClusters = 0, clusterId, nValues, value;
+	const char *cp, *cp1;
+
+	/* buf contains the init info from user */
+	if (buf == NULL || !plh_handle || !plh_ops)
+		return -EINVAL;
+	cp = buf;
+	if (sscanf(cp, INIT ":%hu", &nClusters)) {
+		if (!nClusters || nClusters > LPLH_CLUSTER_MAX_CNT)
+			return -EINVAL;
+
+		*ptmp++ = nClusters;
+		total_tokens++;
+		while ((cp = strpbrk(cp + 1, ":")))
+			nTokens++;
+
+		if (!nTokens || (nTokens - 1 != nClusters))
+			return -EINVAL;
+
+		cp = buf;
+		cp = strnchr(cp, strlen(cp), ':');	/* skip INIT */
+		cp++;
+		cp = strnchr(cp, strlen(cp), ':');	/* skip nClusters */
+		cp++;
+		if (!cp || !strlen(cp))
+			return -EINVAL;
+
+		for (i = 0; i < nClusters; i++) {
+			clusterId = 0;
+			if (!cp || strlen(cp) == 0)
+				return -EINVAL;
+
+			if (sscanf(cp, "%hu,", &clusterId)) {
+				*ptmp++ = clusterId;
+				total_tokens++;
+				cp = strnchr(cp, strlen(cp), ',');
+				if (!cp)
+					return -EINVAL;
+
+				token = strsep((char **)&cp, ":");
+				if (!token || strlen(token) == 0)
+					return -EINVAL;
+
+				nValues = 1;
+				cp1 = token;
+				while ((cp1 = strpbrk(cp1 + 1, ",")))
+					nValues++;
+
+				if (nValues % 2 != 0 || LPLH_IPC_FREQ_VTBL_MAX_CNT < nValues/2)
+					return -EINVAL;
+
+				*ptmp++ = nValues/2;
+				total_tokens++;
+				for (j = 0; j < nValues / 2; j++) {
+					value = 0;
+					if (!token || sscanf(token, ",%hu", &value) != 1)
+						return -EINVAL;
+
+					*ptmp++ = value;
+					total_tokens++;
+					token++;
+					if (!token || strlen(token) == 0)
+						return -EINVAL;
+
+					token = strnchr(token, strlen(token), ',');
+					if (!token || sscanf(token, ",%hu", &value) != 1)
+						return -EINVAL;
+
+					*ptmp++ = value;
+					total_tokens++;
+					token++;
+					token = strnchr(token, strlen(token), ',');
+				}
+			} else {
+				return -EINVAL;
+			}
+		}
+	} else {
+		return -EINVAL;
+	}
+
+	ret = lplh_init_ipc_freq_tbl(tmp, total_tokens);
+	if (ret < 0) {
+		pr_err("msm_perf: lplh: failed sending ipc freq table\n");
+		return -EINVAL;
+	}
+
+	pr_info("msm_perf: lplh: nClusters=%u last_freq_val=%u len=%u\n",
+			nClusters, *--ptmp, total_tokens);
+
+	lplh_init_done = 1;
 	return 0;
 }
 
-static const struct kernel_param_ops param_ops_splh_notification = {
-	.set = set_splh_notif,
-	.get = param_get_int,
+static void activate_lplh_notif(void)
+{
+	int ret;
+
+	if (!plh_handle || !plh_ops) {
+		pr_err("msm_perf: lplh not supported\n");
+		return;
+	}
+	if (lplh_notif)
+		ret = lplh_start_activity(lplh_notif);
+	else
+		ret = lplh_stop_activity;
+	if (ret < 0) {
+		pr_err("msm_perf: lplh start or stop failed, ret=%d\n", ret);
+		return;
+	}
+}
+
+static ssize_t get_lplh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", lplh_notif);
+}
+
+static ssize_t set_lplh_notif(struct kobject *kobj,
+	struct kobj_attribute *attr, const char *buf,
+	size_t count)
+{
+	int ret;
+
+	if (strnstr(buf, INIT, sizeof(INIT)) != NULL) {
+		lplh_init_done = 0;
+		ret = init_lplh_notif(buf);
+		if (ret < 0)
+			pr_err("msm_perf: lplh ipc freq tbl init failed, ret=%d\n", ret);
+
+		return count;
+	}
+
+	if (!lplh_init_done) {
+		pr_err("msm_perf: lplh ipc freq tbl not initialized\n");
+		return -EINVAL;
+	}
+
+	ret = sscanf(buf, "%du", &lplh_notif);
+	if (ret < 0)
+		return ret;
+
+	activate_lplh_notif();
+
+	return count;
+}
+
+static int scmi_plh_init(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int ret = 0;
+	struct scmi_device *scmi_dev = NULL;
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+	scmi_dev = get_qcom_scmi_device();
+#elif IS_ENABLED(CONFIG_QTI_PLH_SCMI_CLIENT)
+	scmi_dev = get_plh_scmi_device();
+#endif
+	if (IS_ERR(scmi_dev)) {
+		ret = PTR_ERR(scmi_dev);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_err(dev, "plh: Error no plh device, ret = %d\n", ret);
+	} else {
+		ret = cpucp_plh_init(scmi_dev);
+		if (ret < 0)
+			dev_err(dev, "plh: Error in %s, ret = %d\n", __func__, ret);
+	}
+	ret = add_plh_params();
+	return ret;
+}
+
+
+
+static const struct of_device_id scmi_plh_match_table[] = {
+	{ .compatible = "qcom,scmi_plh" },
+	{},
 };
-module_param_cb(splh_notif, &param_ops_splh_notification, &splh_notif, 0644);
-#endif /* CONFIG_QTI_PLH */
+
+static struct platform_driver scmi_plh_driver = {
+	.driver = {
+		.name = "scmi-plh",
+		.of_match_table = scmi_plh_match_table,
+	},
+	.probe = scmi_plh_init,
+};
 
 static int __init msm_performance_init(void)
 {
-#ifdef CONFIG_MSM_PERFORMANCE_QGKI
 	unsigned int cpu;
 	int ret;
-#endif
 	if (!alloc_cpumask_var(&limit_mask_min, GFP_KERNEL))
 		return -ENOMEM;
 
@@ -1158,27 +1530,40 @@ static int __init msm_performance_init(void)
 		free_cpumask_var(limit_mask_min);
 		return -ENOMEM;
 	}
-#ifdef CONFIG_MSM_PERFORMANCE_QGKI
-	get_online_cpus();
+
+	msm_perf_kset = kset_create_and_add("msm_performance", NULL, kernel_kobj);
+	if (!msm_perf_kset) {
+		free_cpumask_var(limit_mask_min);
+		free_cpumask_var(limit_mask_max);
+		return -ENOMEM;
+	}
+
+	add_module_params();
+	init_events_group();
+	init_notify_group();
+	init_pmu_counter();
+
+	cpus_read_lock();
 	for_each_possible_cpu(cpu) {
 		if (!cpumask_test_cpu(cpu, cpu_online_mask))
 			per_cpu(cpu_is_hp, cpu) = true;
 	}
 
-	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+	ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN,
 		"msm_performance_cpu_hotplug",
 		hotplug_notify_up,
 		hotplug_notify_down);
 
-	put_online_cpus();
+	cpus_read_unlock();
 
-	init_events_group();
-	init_notify_group();
-	init_pmu_counter();
+	platform_driver_register(&scmi_plh_driver);
 
-	idle_notifier_register(&msm_perf_event_idle_nb);
-#endif
 	return 0;
 }
+
+
 MODULE_LICENSE("GPL v2");
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+MODULE_SOFTDEP("pre: qcom_scmi_client");
+#endif
 late_initcall(msm_performance_init);

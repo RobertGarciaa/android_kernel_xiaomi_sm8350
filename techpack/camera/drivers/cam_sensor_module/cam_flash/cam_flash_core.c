@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/module.h>
+#include <linux/vmalloc.h>
 
 #include "cam_sensor_cmn_header.h"
 #include "cam_flash_core.h"
@@ -13,17 +14,73 @@
 #include "cam_packet_util.h"
 #include <linux/math64.h>
 
+#ifdef CONFIG_CAMERA_FLASH_PWM
+#include "cam_sensor_util.h"
+#include "../cam_flash_pm6125_gpio/pm6125_flash_gpio.h"
+#endif
+
 static uint default_on_timer = 2;
 module_param(default_on_timer, uint, 0644);
+
+static int flash_initstate = 0;
+static struct i2c_settings_list*  i2c_flash_off = NULL;
+static struct i2c_settings_list*
+	cam_flash_get_i2c_ptr(struct i2c_settings_list *pi2c_list)
+{
+	struct i2c_settings_list *tmp;
+	struct cam_sensor_i2c_reg_array *i2c_reg_settings =
+				pi2c_list->i2c_settings.reg_setting;
+	uint32_t size = pi2c_list->i2c_settings.size;
+	int i = 0;
+
+	tmp = kzalloc(sizeof(struct i2c_settings_list), GFP_KERNEL);
+	if (tmp == NULL) {
+		CAM_WARN(CAM_FLASH, "kzalloc failed");
+		return NULL;
+	}
+
+	tmp->i2c_settings.reg_setting = (struct cam_sensor_i2c_reg_array *)
+		vzalloc(size * sizeof(struct cam_sensor_i2c_reg_array));
+	if (tmp->i2c_settings.reg_setting == NULL) {
+		kfree(tmp);
+		CAM_WARN(CAM_FLASH, "vzalloc failed");
+		return NULL;
+	}
+
+	tmp->i2c_settings.size = size;
+	tmp->op_code = pi2c_list->op_code;
+	tmp->i2c_settings.addr_type = pi2c_list->i2c_settings.addr_type;
+	tmp->i2c_settings.data_type = pi2c_list->i2c_settings.data_type;
+
+	for( i = 0; i < size ; i++ ) {
+		tmp->i2c_settings.reg_setting[i].reg_addr  =
+						i2c_reg_settings[i].reg_addr;
+		tmp->i2c_settings.reg_setting[i].reg_data  =
+						i2c_reg_settings[i].reg_data;
+		tmp->i2c_settings.reg_setting[i].data_mask =
+						i2c_reg_settings[i].data_mask;
+		tmp->i2c_settings.reg_setting[i].delay     =
+						i2c_reg_settings[i].delay;
+	}
+
+	return tmp;
+}
+
+#include "cam_mem_mgr_api.h"
 
 int cam_flash_led_prepare(struct led_trigger *trigger, int options,
 	int *max_current, bool is_wled)
 {
 	int rc = 0;
+	int cmd = 0;
 
 	if (is_wled) {
 #if IS_REACHABLE(CONFIG_BACKLIGHT_QCOM_SPMI_WLED)
-		rc = wled_flash_led_prepare(trigger, options, max_current);
+
+	if (options == QUERY_CURRENT) {
+		cmd = QUERY_CURRENT_VAL;
+	}
+		rc = wled_flash_led_prepare(trigger, cmd, max_current);
 		if (rc) {
 			CAM_ERR(CAM_FLASH, "enable reg failed: rc: %d",
 				rc);
@@ -34,13 +91,24 @@ int cam_flash_led_prepare(struct led_trigger *trigger, int options,
 #endif
 	} else {
 #if IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2)
-		rc = qpnp_flash_led_prepare(trigger, options, max_current);
+
+		if (options == QUERY_CURRENT) {
+			cmd = QUERY_CURRENT_VAL;
+		}
+
+		rc = qpnp_flash_led_prepare(trigger, cmd, max_current);
 #elif IS_REACHABLE(CONFIG_LEDS_QTI_FLASH)
-		rc = qti_flash_led_prepare(trigger, options, max_current);
+
+		if (options == QUERY_CURRENT) {
+			cmd = QUERY_CURRENT_VAL;
+		}
+
+		rc = qti_flash_led_prepare(trigger, cmd, max_current);
 #endif
 		if (rc) {
 			CAM_ERR(CAM_FLASH,
-				"Regulator enable failed rc = %d", rc);
+				"Regulator enable failed rc = %d cmd = %d",
+                                rc, cmd);
 			return rc;
 		}
 	}
@@ -112,7 +180,7 @@ static int cam_flash_construct_default_power_setting(
 
 	power_info->power_setting_size = 1;
 	power_info->power_setting =
-		kzalloc(sizeof(struct cam_sensor_power_setting),
+		CAM_MEM_ZALLOC(sizeof(struct cam_sensor_power_setting),
 			GFP_KERNEL);
 	if (!power_info->power_setting)
 		return -ENOMEM;
@@ -124,7 +192,7 @@ static int cam_flash_construct_default_power_setting(
 
 	power_info->power_down_setting_size = 1;
 	power_info->power_down_setting =
-		kzalloc(sizeof(struct cam_sensor_power_setting),
+		CAM_MEM_ZALLOC(sizeof(struct cam_sensor_power_setting),
 			GFP_KERNEL);
 	if (!power_info->power_down_setting) {
 		rc = -ENOMEM;
@@ -138,7 +206,7 @@ static int cam_flash_construct_default_power_setting(
 	return rc;
 
 free_power_settings:
-	kfree(power_info->power_setting);
+	CAM_MEM_FREE(power_info->power_setting);
 	power_info->power_setting = NULL;
 	power_info->power_setting_size = 0;
 	return rc;
@@ -202,8 +270,8 @@ int cam_flash_i2c_power_ops(struct cam_flash_ctrl *fctrl,
 	return rc;
 
 free_pwr_settings:
-	kfree(power_info->power_setting);
-	kfree(power_info->power_down_setting);
+	CAM_MEM_FREE(power_info->power_setting);
+	CAM_MEM_FREE(power_info->power_down_setting);
 	power_info->power_setting = NULL;
 	power_info->power_down_setting = NULL;
 	power_info->power_setting_size = 0;
@@ -290,6 +358,7 @@ int cam_flash_i2c_flush_request(struct cam_flash_ctrl *fctrl,
 	int i = 0;
 	uint32_t cancel_req_id_found = 0;
 	struct i2c_settings_array *i2c_set = NULL;
+	struct i2c_settings_list *i2c_list = NULL;
 
 	if (!fctrl) {
 		CAM_ERR(CAM_FLASH, "Device data is NULL");
@@ -310,6 +379,17 @@ int cam_flash_i2c_flush_request(struct cam_flash_ctrl *fctrl,
 				continue;
 
 			if (i2c_set->is_settings_valid == 1) {
+				list_for_each_entry(i2c_list,
+					&(i2c_set->list_head), list) {
+					rc = cam_sensor_util_i2c_apply_setting(
+						&(fctrl->io_master_info),
+						i2c_list);
+					if (rc) {
+						CAM_ERR(CAM_FLASH,
+						"Failed to apply settings: %d",
+						rc);
+					}
+				}
 				rc = delete_request(i2c_set);
 				if (rc < 0)
 					CAM_ERR(CAM_FLASH,
@@ -462,6 +542,11 @@ int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 {
 	int rc = 0;
 
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	struct cam_hw_soc_info  soc_info = flash_ctrl->soc_info;
+	struct cam_flash_private_soc *soc_private = (struct cam_flash_private_soc *)soc_info.soc_private;
+#endif
+
 	if (!flash_ctrl) {
 		CAM_ERR(CAM_FLASH, "Flash control Null");
 		return -EINVAL;
@@ -480,6 +565,19 @@ int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 			"cannot apply streamoff settings");
 		}
 	}
+
+	if(i2c_flash_off)
+	{
+		CAM_DBG(CAM_FLASH, "i2c Flash OFF Triggered");
+		cam_sensor_util_i2c_apply_setting(&(flash_ctrl->io_master_info),
+							i2c_flash_off);
+	}
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	CAM_ERR(CAM_SENSOR,"cam_flash_off");
+	cam_res_mgr_gpio_set_value(soc_private->flash_gpio_enable, 0);
+	cam_res_mgr_gpio_free(soc_info.dev, soc_private->flash_gpio_enable);
+	pm6125_flash_gpio_select_state(PM6125_FLASH_GPIO_STATE_SUSPEND, CAMERA_SENSOR_FLASH_OP_OFF, 0);
+#endif
 	return 0;
 }
 
@@ -488,6 +586,11 @@ static int cam_flash_low(
 	struct cam_flash_frame_setting *flash_data)
 {
 	int i = 0, rc = 0;
+
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	struct cam_hw_soc_info  soc_info = flash_ctrl->soc_info;
+	struct cam_flash_private_soc *soc_private = (struct cam_flash_private_soc *)soc_info.soc_private;
+#endif
 
 	if (!flash_data) {
 		CAM_ERR(CAM_FLASH, "Flash Data Null");
@@ -505,6 +608,19 @@ static int cam_flash_low(
 	if (rc)
 		CAM_ERR(CAM_FLASH, "Fire Torch failed: %d", rc);
 
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	CAM_DBG(CAM_FLASH, "Flash low Triggered flash_data->led_current_ma[0] = %u", flash_data->led_current_ma[0]);
+	rc = cam_res_mgr_gpio_request(soc_info.dev, soc_private->flash_gpio_enable, 0, "CUSTOM_GPIO1");
+	if(rc) {
+		CAM_ERR(CAM_FLASH, "gpio %d request fails", soc_private->flash_gpio_enable);
+		return rc;
+	}
+	cam_res_mgr_gpio_set_value(soc_private->flash_gpio_enable, 0);
+	pm6125_flash_gpio_select_state(PM6125_FLASH_GPIO_STATE_ACTIVE, CAMERA_SENSOR_FLASH_OP_FIRELOW, FLASH_FIRE_LOW_MAXCURRENT);
+	usleep_range(5000,6000);
+	pm6125_flash_gpio_select_state(PM6125_FLASH_GPIO_STATE_ACTIVE, CAMERA_SENSOR_FLASH_OP_FIRELOW, flash_data->led_current_ma[0]);
+#endif
+
 	return rc;
 }
 
@@ -513,6 +629,11 @@ static int cam_flash_high(
 	struct cam_flash_frame_setting *flash_data)
 {
 	int i = 0, rc = 0;
+
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	struct cam_hw_soc_info  soc_info = flash_ctrl->soc_info;
+	struct cam_flash_private_soc *soc_private = (struct cam_flash_private_soc *)soc_info.soc_private;
+#endif
 
 	if (!flash_data) {
 		CAM_ERR(CAM_FLASH, "Flash Data Null");
@@ -529,6 +650,17 @@ static int cam_flash_high(
 		CAMERA_SENSOR_FLASH_OP_FIREHIGH);
 	if (rc)
 		CAM_ERR(CAM_FLASH, "Fire Flash Failed: %d", rc);
+
+#ifdef CONFIG_CAMERA_FLASH_PWM
+	CAM_DBG(CAM_FLASH, "Flash high Triggered flash_data->led_current_ma[0] = %u", flash_data->led_current_ma[0]);
+	rc = cam_res_mgr_gpio_request(soc_info.dev, soc_private->flash_gpio_enable, 0, "CUSTOM_GPIO1");
+	if(rc) {
+		CAM_ERR(CAM_FLASH, "gpio %d request fails", soc_private->flash_gpio_enable);
+		return rc;
+	}
+	cam_res_mgr_gpio_set_value(soc_private->flash_gpio_enable, 1);
+	pm6125_flash_gpio_select_state(PM6125_FLASH_GPIO_STATE_ACTIVE, CAMERA_SENSOR_FLASH_OP_FIREHIGH, flash_data->led_current_ma[0]);
+#endif
 
 	return rc;
 }
@@ -706,6 +838,8 @@ int cam_flash_i2c_apply_setting(struct cam_flash_ctrl *fctrl,
 	CAM_DBG(CAM_FLASH, "req_id=%llu", req_id);
 	if (req_id == 0) {
 		/* NonRealTime Init settings*/
+
+
 		if (fctrl->apply_streamoff == true) {
 			fctrl->apply_streamoff = false;
 			i2c_set = &fctrl->i2c_data.streamoff_settings;
@@ -722,6 +856,9 @@ int cam_flash_i2c_apply_setting(struct cam_flash_ctrl *fctrl,
 				break;
 			}
 		} else if (fctrl->i2c_data.init_settings.is_settings_valid == true) {
+			if(flash_initstate)
+				goto config_setting;
+
 			list_for_each_entry(i2c_list,
 				&(fctrl->i2c_data.init_settings.list_head),
 				list) {
@@ -743,8 +880,14 @@ int cam_flash_i2c_apply_setting(struct cam_flash_ctrl *fctrl,
 					rc);
 					return rc;
 				}
+
+				if((NULL != i2c_list) && (NULL == i2c_flash_off)) {
+					i2c_flash_off = cam_flash_get_i2c_ptr(i2c_list);
+				}
 			}
+			flash_initstate = CAM_FLASH_STATE_CONFIG;
 		}
+config_setting:
 		/* NonRealTime (Widget/RER/INIT_FIRE settings) */
 		if (fctrl->i2c_data.config_settings.is_settings_valid == true) {
 			list_for_each_entry(i2c_list,
@@ -1258,7 +1401,12 @@ int cam_flash_i2c_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 			CAM_DBG(CAM_FLASH, "settings already valid");
 			i2c_reg_settings->request_id = 0;
 			i2c_reg_settings->is_settings_valid = false;
-			goto update_req_mgr;
+			//goto update_req_mgr;
+			rc = delete_request(i2c_reg_settings);
+			if (rc) {
+				CAM_ERR(CAM_FLASH, "Error deleting req: %d", rc);
+				return rc;
+			}
 		}
 		i2c_reg_settings->is_settings_valid = true;
 		i2c_reg_settings->request_id =
@@ -1418,6 +1566,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 	uint32_t *cmd_buf =  NULL;
 	uint32_t *offset = NULL;
 	uint32_t frm_offset = 0;
+	uint32_t count;
 	size_t len_of_buffer;
 	size_t remain_len;
 	struct cam_control *ioctl_ctrl = NULL;
@@ -1428,7 +1577,9 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 	struct cam_req_mgr_add_request add_req = {0};
 	struct cam_flash_init *cam_flash_info = NULL;
 	struct cam_flash_set_rer *flash_rer_info = NULL;
+	struct cam_flash_set_rer *flash_rer_info_u = NULL;
 	struct cam_flash_set_on_off *flash_operation_info = NULL;
+	struct cam_flash_set_on_off *flash_operation_info_u = NULL;
 	struct cam_flash_query_curr *flash_query_info = NULL;
 	struct cam_flash_frame_setting *flash_data = NULL;
 	struct cam_flash_private_soc *soc_private = NULL;
@@ -1551,9 +1702,9 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				return rc;
 			}
 
-			flash_operation_info =
+			flash_operation_info_u =
 				(struct cam_flash_set_on_off *) cmd_buf;
-			if (!flash_operation_info) {
+			if (!flash_operation_info_u) {
 				CAM_ERR(CAM_FLASH,
 					"flash_operation_info Null");
 				cam_mem_put_cpu_buf(cmd_desc->mem_handle);
@@ -1561,11 +1712,30 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				rc = -EINVAL;
 				return rc;
 			}
+
+			count = flash_operation_info_u->count;
+			rc = cam_common_mem_kdup((void**)&flash_operation_info,
+					flash_operation_info_u,
+					sizeof(struct cam_flash_set_on_off));
+			if (rc) {
+				CAM_ERR(CAM_FLASH, "Alloc and copy flash operation info failed");
+				break;
+			}
+
+			if (count != flash_operation_info->count) {
+				CAM_ERR(CAM_FLASH, "Count changed: userspace: %d, kernel: %d",
+					count, flash_operation_info->count);
+				rc = -EINVAL;
+				cam_common_mem_free(flash_operation_info);
+				break;
+			}
+
 			if (flash_operation_info->count >
 				CAM_FLASH_MAX_LED_TRIGGERS) {
 				CAM_ERR(CAM_FLASH, "led count out of limit");
 				cam_mem_put_cpu_buf(cmd_desc->mem_handle);
 				cam_mem_put_cpu_buf(config.packet_handle);
+				cam_common_mem_free(flash_operation_info);
 				rc = -EINVAL;
 				return rc;
 			}
@@ -1588,6 +1758,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 					rc);
 
 			fctrl->flash_state = CAM_FLASH_STATE_CONFIG;
+			cam_common_mem_free(flash_operation_info);
 			break;
 		}
 		default:
@@ -1672,9 +1843,9 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				return rc;
 			}
 
-			flash_operation_info =
+			flash_operation_info_u =
 				(struct cam_flash_set_on_off *) cmd_buf;
-			if (!flash_operation_info) {
+			if (!flash_operation_info_u) {
 				CAM_ERR(CAM_FLASH,
 					"flash_operation_info Null");
 				rc = -EINVAL;
@@ -1682,11 +1853,30 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				cam_mem_put_cpu_buf(config.packet_handle);
 				return rc;
 			}
+
+			count = flash_operation_info_u->count;
+			rc = cam_common_mem_kdup((void**)&flash_operation_info,
+					flash_operation_info_u,
+					sizeof(struct cam_flash_set_on_off));
+			if (rc) {
+				CAM_ERR(CAM_FLASH, "Alloc and copy flash operation info failed");
+				break;
+			}
+
+			if (count != flash_operation_info->count) {
+				CAM_ERR(CAM_FLASH, "Count changed: userspace: %d, kernel: %d",
+					count, flash_operation_info->count);
+				rc = -EINVAL;
+				cam_common_mem_free(flash_operation_info);
+				break;
+			}
+
 			if (flash_operation_info->count >
 				CAM_FLASH_MAX_LED_TRIGGERS) {
 				CAM_ERR(CAM_FLASH, "led count out of limit");
 				cam_mem_put_cpu_buf(cmd_desc->mem_handle);
 				cam_mem_put_cpu_buf(config.packet_handle);
+				cam_common_mem_free(flash_operation_info);
 				rc = -EINVAL;
 				return rc;
 			}
@@ -1712,8 +1902,9 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 					"PRECISE FLASH: active_time: %llu",
 					flash_data->flash_active_time_ms);
 			}
+			cam_common_mem_free(flash_operation_info);
+			break;
 		}
-		break;
 		default:
 			CAM_ERR(CAM_FLASH, "Wrong cmd_type = %d",
 				cmn_hdr->cmd_type);
@@ -1763,9 +1954,10 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				cam_mem_put_cpu_buf(config.packet_handle);
 				return rc;
 			}
-			flash_operation_info =
+
+			flash_operation_info_u =
 				(struct cam_flash_set_on_off *) cmd_buf;
-			if (!flash_operation_info) {
+			if (!flash_operation_info_u) {
 				CAM_ERR(CAM_FLASH,
 					"flash_operation_info Null");
 				rc = -EINVAL;
@@ -1773,12 +1965,31 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				cam_mem_put_cpu_buf(config.packet_handle);
 				return rc;
 			}
+
+			count = flash_operation_info_u->count;
+			rc = cam_common_mem_kdup((void**)&flash_operation_info,
+					flash_operation_info_u,
+					sizeof(struct cam_flash_set_on_off));
+			if (rc) {
+				CAM_ERR(CAM_FLASH, "Alloc and copy flash operation info failed");
+				break;
+			}
+
+			if (count != flash_operation_info->count) {
+				CAM_ERR(CAM_FLASH, "Count changed: userspace: %d, kernel: %d",
+					count, flash_operation_info->count);
+				rc = -EINVAL;
+				cam_common_mem_free(flash_operation_info);
+				break;
+			}
+
 			if (flash_operation_info->count >
 				CAM_FLASH_MAX_LED_TRIGGERS) {
 				CAM_ERR(CAM_FLASH, "led count out of limit");
 				rc = -EINVAL;
 				cam_mem_put_cpu_buf(cmd_desc->mem_handle);
 				cam_mem_put_cpu_buf(config.packet_handle);
+				cam_common_mem_free(flash_operation_info);
 				return rc;
 			}
 
@@ -1800,6 +2011,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 					rc);
 			cam_mem_put_cpu_buf(cmd_desc->mem_handle);
 			cam_mem_put_cpu_buf(config.packet_handle);
+			cam_common_mem_free(flash_operation_info);
 			return rc;
 		}
 		case CAMERA_SENSOR_FLASH_CMD_TYPE_QUERYCURR: {
@@ -1816,7 +2028,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				(struct cam_flash_query_curr *)cmd_buf;
 
 			rc = cam_flash_led_prepare(fctrl->switch_trigger,
-				QUERY_MAX_AVAIL_CURRENT, &query_curr_ma,
+				QUERY_CURRENT, &query_curr_ma,
 				soc_private->is_wled_flash);
 
 			CAM_DBG(CAM_FLASH, "query_curr_ma = %d",
@@ -1840,8 +2052,8 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				cam_mem_put_cpu_buf(config.packet_handle);
 				return rc;
 			}
-			flash_rer_info = (struct cam_flash_set_rer *)cmd_buf;
-			if (!flash_rer_info) {
+			flash_rer_info_u = (struct cam_flash_set_rer *)cmd_buf;
+			if (!flash_rer_info_u) {
 				CAM_ERR(CAM_FLASH,
 					"flash_rer_info Null");
 				rc = -EINVAL;
@@ -1849,13 +2061,37 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 				cam_mem_put_cpu_buf(config.packet_handle);
 				return rc;
 			}
+
+			count = flash_rer_info_u->count;
+			rc = cam_common_mem_kdup((void**)&flash_rer_info,
+				flash_rer_info_u,
+				sizeof(struct cam_flash_set_rer));
+
+			if(rc) {
+				CAM_ERR(CAM_FLASH, "Alloc and copy flash operation info failed");
+				break;
+			}
+
+			if (!flash_rer_info) {
+				CAM_ERR(CAM_FLASH, "Memory allocation for flash_rer_info failed");
+				rc = -ENOMEM;
+				break;
+			}
+
+			if (count != flash_rer_info->count) {
+				CAM_ERR(CAM_FLASH, "Count changed: userspace: %d, kernel: %d",
+					count, flash_rer_info->count);
+				rc = -EINVAL;
+				cam_common_mem_free(flash_rer_info);
+				break;
+			}
+
 			if (flash_rer_info->count >
 				CAM_FLASH_MAX_LED_TRIGGERS) {
 				CAM_ERR(CAM_FLASH, "led count out of limit");
 				rc = -EINVAL;
-				cam_mem_put_cpu_buf(cmd_desc->mem_handle);
-				cam_mem_put_cpu_buf(config.packet_handle);
-				return rc;
+				cam_common_mem_free(flash_rer_info);
+				break;
 			}
 
 			fctrl->nrt_info.cmn_attr.cmd_type =
@@ -1878,9 +2114,8 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 			if (rc)
 				CAM_ERR(CAM_FLASH, "apply_setting failed: %d",
 					rc);
-			cam_mem_put_cpu_buf(cmd_desc->mem_handle);
-			cam_mem_put_cpu_buf(config.packet_handle);
-			return rc;
+			cam_common_mem_free(flash_rer_info);
+			break;
 		}
 		default:
 			CAM_ERR(CAM_FLASH, "Wrong cmd_type : %d",
@@ -1922,6 +2157,9 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 		return rc;
 	}
 
+	if (rc)
+		goto end;
+
 	if (((csl_packet->header.op_code  & 0xFFFFF) ==
 		CAM_PKT_NOP_OPCODE) ||
 		((csl_packet->header.op_code & 0xFFFFF) ==
@@ -1957,6 +2195,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 		}
 	}
 
+end:
 	cam_mem_put_cpu_buf(config.packet_handle);
 	return rc;
 }
@@ -1964,7 +2203,7 @@ int cam_flash_pmic_pkt_parser(struct cam_flash_ctrl *fctrl, void *arg)
 int cam_flash_publish_dev_info(struct cam_req_mgr_device_info *info)
 {
 	info->dev_id = CAM_REQ_MGR_DEVICE_FLASH;
-	strlcpy(info->name, CAM_FLASH_NAME, sizeof(info->name));
+	strscpy(info->name, CAM_FLASH_NAME, sizeof(info->name));
 	info->p_delay = CAM_FLASH_PIPELINE_DELAY;
 	info->trigger = CAM_TRIGGER_POINT_SOF;
 	return 0;
@@ -2007,6 +2246,18 @@ int cam_flash_release_dev(struct cam_flash_ctrl *fctrl)
 				"Failed to delete Stream off i2c_setting: %d",
 				rc);
 		}
+	}
+
+	if(i2c_flash_off != NULL)
+	{
+		if(i2c_flash_off->i2c_settings.reg_setting != NULL) {
+			vfree(i2c_flash_off->i2c_settings.reg_setting);
+			i2c_flash_off->i2c_settings.reg_setting = NULL;
+		}
+
+		kfree(i2c_flash_off);
+		i2c_flash_off = NULL;
+		flash_initstate = 0;
 	}
 
 	if (fctrl->bridge_intf.device_hdl != 1) {
@@ -2078,3 +2329,98 @@ int cam_flash_apply_request(struct cam_req_mgr_apply_request *apply)
 
 	return rc;
 }
+
+#ifdef CONFIG_CAMERA_FLASH_IIC_COMPATIBLE
+static int cam_flash_construct_power_vio_setting(
+	struct cam_sensor_power_ctrl_t *power_info)
+{
+	int rc = 0;
+
+	power_info->power_setting_size = 2;
+	power_info->power_setting =
+		kzalloc(sizeof(struct cam_sensor_power_setting) * 2,
+			GFP_KERNEL);
+	if (!power_info->power_setting)
+		return -ENOMEM;
+
+	power_info->power_setting[0].seq_type = SENSOR_VIO;
+	power_info->power_setting[0].seq_val = CAM_VIO;
+	power_info->power_setting[0].config_val = 1;
+	power_info->power_setting[0].delay = 2;
+	power_info->power_setting[1].seq_type = SENSOR_CUSTOM_REG2;
+	power_info->power_setting[1].seq_val = 0;
+	power_info->power_setting[1].config_val = 1;
+	power_info->power_setting[1].delay = 0;
+
+	power_info->power_down_setting_size = 2;
+	power_info->power_down_setting =
+		kzalloc(sizeof(struct cam_sensor_power_setting) * 2,
+			GFP_KERNEL);
+	if (!power_info->power_down_setting) {
+		rc = -ENOMEM;
+		goto free_power_settings;
+	}
+
+	power_info->power_down_setting[0].seq_type = SENSOR_CUSTOM_REG2;
+	power_info->power_down_setting[0].seq_val = 0;
+	power_info->power_down_setting[0].config_val = 0;
+	power_info->power_down_setting[1].seq_type = SENSOR_VIO;
+	power_info->power_down_setting[1].seq_val = CAM_VIO;
+	power_info->power_down_setting[1].config_val = 0;
+
+	return rc;
+
+free_power_settings:
+	kfree(power_info->power_setting);
+	power_info->power_setting = NULL;
+	power_info->power_setting_size = 0;
+	return rc;
+}
+
+int cam_flash_fill_vreg_setting(struct cam_flash_ctrl *fctrl)
+{
+	int rc = 0;
+
+	rc = cam_flash_construct_power_vio_setting(
+					&fctrl->power_info);
+	if (rc) {
+		CAM_ERR(CAM_FLASH, "Failed Flash Power VIO Setting: rc=%d\n", rc);
+		return rc;
+	}
+	rc = msm_camera_fill_vreg_params(&fctrl->soc_info,
+					fctrl->power_info.power_setting,
+					fctrl->power_info.power_setting_size);
+	if(rc)
+	{
+		CAM_ERR(CAM_FLASH, "Failed Flash Fill Power Up Params: rc=%d\n", rc);
+		return rc;
+	}
+	rc = msm_camera_fill_vreg_params(&fctrl->soc_info,
+				fctrl->power_info.power_down_setting,
+				fctrl->power_info.power_down_setting_size);
+	if(rc)
+	{
+		CAM_ERR(CAM_FLASH, "Failed Flash Fill Power Down Params: rc=%d\n", rc);
+		return rc;
+	}
+	return rc;
+}
+
+int cam_flash_fill_i2c_default_setting(struct cam_flash_ctrl *fctrl, uint32_t slave_addr)
+{
+	int rc = 0;
+
+	struct cam_cmd_i2c_info  i2c_info={0};
+	i2c_info.slave_addr = slave_addr;
+	i2c_info.i2c_freq_mode = I2C_STANDARD_MODE;
+
+	rc = cam_flash_slaveInfo_pkt_parser(
+					fctrl, (uint32_t *)&i2c_info, sizeof(struct cam_cmd_i2c_info));
+	if (rc < 0) {
+		CAM_ERR(CAM_FLASH,
+		"Failed parsing slave info: rc: %d",
+		rc);
+	}
+	return rc;
+}
+#endif

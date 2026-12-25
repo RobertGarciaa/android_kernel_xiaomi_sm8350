@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2019-2020, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/slab.h>
@@ -149,6 +149,16 @@ enum cam_isp_resource_type
 		return CAM_ISP_RESOURCE_PIX_PATH;
 	default:
 		return CAM_ISP_RESOURCE_MAX;
+	}
+}
+
+static void cam_custom_mgr_count_functional_hws(uint32_t *num_custom_functional)
+{
+	int i;
+
+	for (i = 0; i < CAM_CUSTOM_CSID_HW_MAX; i++) {
+		if (g_custom_hw_mgr.custom_hw[i])
+			(*num_custom_functional)++;
 	}
 }
 
@@ -945,7 +955,7 @@ static int cam_custom_hw_mgr_acquire_get_unified_dev_str(
 		return rc;
 	}
 
-	port_info = kzalloc(
+	port_info = CAM_MEM_ZALLOC(
 		sizeof(struct cam_isp_in_port_generic_info), GFP_KERNEL);
 
 	if (!port_info)
@@ -976,7 +986,7 @@ static int cam_custom_hw_mgr_acquire_get_unified_dev_str(
 	port_info->num_out_res     =  in->num_out_res;
 	port_info->num_bytes_out   =  in->num_bytes_out;
 
-	port_info->data = kcalloc(in->num_out_res,
+	port_info->data = CAM_MEM_ZALLOC_ARRAY(in->num_out_res,
 		sizeof(struct cam_isp_out_port_generic_info),
 		GFP_KERNEL);
 	if (port_info->data == NULL) {
@@ -993,7 +1003,8 @@ static int cam_custom_hw_mgr_acquire_get_unified_dev_str(
 	return 0;
 
 release_port_mem:
-	kfree(port_info);
+	CAM_MEM_FREE(port_info);
+	port_info = NULL;
 	return rc;
 }
 
@@ -1097,8 +1108,9 @@ static int cam_custom_mgr_acquire_hw(
 			goto free_mem;
 		}
 
-		kfree(gen_port_info->data);
-		kfree(gen_port_info);
+		CAM_MEM_FREE(gen_port_info->data);
+		gen_port_info->data = NULL;
+		CAM_MEM_FREE(gen_port_info);
 		gen_port_info = NULL;
 	}
 
@@ -1110,8 +1122,10 @@ static int cam_custom_mgr_acquire_hw(
 	return 0;
 
 free_mem:
-	kfree(gen_port_info->data);
-	kfree(gen_port_info);
+	CAM_MEM_FREE(gen_port_info->data);
+	gen_port_info->data = NULL;
+	CAM_MEM_FREE(gen_port_info);
+	gen_port_info = NULL;
 free_res:
 	cam_custom_hw_mgr_release_hw_for_ctx(custom_ctx);
 	cam_custom_hw_mgr_put_ctx(&custom_hw_mgr->free_ctx_list, &custom_ctx);
@@ -1476,6 +1490,7 @@ int cam_custom_hw_mgr_init(struct device_node *of_node,
 	int rc = 0;
 	int i, j;
 	struct cam_custom_hw_mgr_ctx *ctx_pool;
+	uint32_t num_custom_available, num_custom_functional = 0;
 
 	memset(&g_custom_hw_mgr, 0, sizeof(g_custom_hw_mgr));
 	mutex_init(&g_custom_hw_mgr.ctx_mutex);
@@ -1553,6 +1568,13 @@ int cam_custom_hw_mgr_init(struct device_node *of_node,
 
 	if (iommu_hdl)
 		*iommu_hdl = g_custom_hw_mgr.img_iommu_hdl;
+
+	cam_custom_get_num_hws(&num_custom_available);
+	cam_custom_mgr_count_functional_hws(&num_custom_functional);
+	rc = cam_cpas_prepare_subpart_info(CAM_CUSTOM_HW_IDX, num_custom_available,
+		num_custom_functional);
+	if (rc)
+		CAM_ERR(CAM_CUSTOM, "Failed to populate num_custom, rc: %d", rc);
 
 	CAM_DBG(CAM_CUSTOM, "HW manager initialized");
 	return 0;

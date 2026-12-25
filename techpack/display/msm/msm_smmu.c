@@ -1,6 +1,6 @@
 /*
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
- * Copyright (c) 2015-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
  * Copyright (C) 2013 Red Hat
  * Author: Rob Clark <robdclark@gmail.com>
  *
@@ -20,8 +20,10 @@
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
+#include <linux/qcom-dma-mapping.h>
 #include <linux/msm_dma_iommu_mapping.h>
 #include <linux/dma-mapping.h>
+#include <linux/qcom-iommu-util.h>
 
 #include <soc/qcom/secure_buffer.h>
 
@@ -82,9 +84,9 @@ static int msm_smmu_attach(struct msm_mmu *mmu, const char * const *names,
 		dev_dbg(client->dev, "iommu domain ops restored\n");
 	}
 
-	rc = iommu_attach_device(client->domain, client->dev);
+	rc = qcom_iommu_sid_switch(client->dev, SID_ACQUIRE);
 	if (rc) {
-		dev_err(client->dev, "iommu attach dev failed (%d)\n", rc);
+		DISP_DEV_ERR(client->dev, "iommu sid switch failed (%d)\n", rc);
 		return rc;
 	}
 
@@ -100,6 +102,7 @@ static void msm_smmu_detach(struct msm_mmu *mmu, const char * const *names,
 {
 	struct msm_smmu *smmu = to_msm_smmu(mmu);
 	struct msm_smmu_client *client = msm_smmu_to_client(smmu);
+	int rc;
 
 	if (!client) {
 		pr_err("undefined smmu client\n");
@@ -111,7 +114,9 @@ static void msm_smmu_detach(struct msm_mmu *mmu, const char * const *names,
 
 	pm_runtime_get_sync(mmu->dev);
 	msm_dma_unmap_all_for_dev(client->dev);
-	iommu_detach_device(client->domain, client->dev);
+	rc = qcom_iommu_sid_switch(client->dev, SID_RELEASE);
+	if (rc)
+		DRM_ERROR("iommu sid switch failed (%d)\n", rc);
 
 	client->dma_ops = get_dma_ops(client->dev);
 	if (client->dma_ops) {
@@ -125,6 +130,23 @@ static void msm_smmu_detach(struct msm_mmu *mmu, const char * const *names,
 	dev_dbg(client->dev, "iommu domain detached\n");
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+static int msm_enable_smmu_translations(struct msm_mmu *mmu)
+{
+	struct msm_smmu *smmu = to_msm_smmu(mmu);
+	struct msm_smmu_client *client = msm_smmu_to_client(smmu);
+	int ret = 0;
+
+	if (!client || !client->domain)
+		return -ENODEV;
+
+	ret = qcom_iommu_enable_s1_translation(client->domain);
+	if (ret)
+		DRM_ERROR("enable iommu s1 translations failed:%d\n", ret);
+
+	return ret;
+}
+#else
 static int msm_smmu_set_attribute(struct msm_mmu *mmu,
 		enum iommu_attr attr, void *data)
 {
@@ -141,6 +163,7 @@ static int msm_smmu_set_attribute(struct msm_mmu *mmu,
 
 	return ret;
 }
+#endif
 
 static int msm_smmu_one_to_one_unmap(struct msm_mmu *mmu,
 				uint32_t dest_address, uint32_t size)
@@ -169,8 +192,8 @@ static int msm_smmu_one_to_one_map(struct msm_mmu *mmu, uint32_t iova,
 	if (!client || !client->domain)
 		return -ENODEV;
 
-	ret = iommu_map(client->domain, dest_address, dest_address,
-			size, prot);
+	ret = iommu_map(client->domain, iova, dest_address,
+			size, prot, GFP_KERNEL);
 	if (ret)
 		pr_err("smmu map failed\n");
 
@@ -186,7 +209,7 @@ static int msm_smmu_map(struct msm_mmu *mmu, uint64_t iova,
 
 	if (sgt && sgt->sgl) {
 		ret = iommu_map_sg(client->domain, iova, sgt->sgl,
-				sgt->nents, prot);
+				sgt->orig_nents, prot, GFP_KERNEL);
 		WARN_ON((int)ret < 0);
 		DRM_DEBUG("%pad/0x%x/0x%x/\n", &sgt->sgl->dma_address,
 				sgt->sgl->dma_length, prot);
@@ -212,10 +235,6 @@ static void msm_smmu_destroy(struct msm_mmu *mmu)
 {
 	struct msm_smmu *smmu = to_msm_smmu(mmu);
 	struct platform_device *pdev = to_platform_device(smmu->client_dev);
-	struct iommu_domain *domain = iommu_get_domain_for_dev(smmu->client_dev);
-
-	if (domain)
-		iommu_set_fault_handler(domain, NULL, NULL);
 
 	if (smmu->client_dev)
 		platform_device_unregister(pdev);
@@ -241,9 +260,6 @@ static int msm_smmu_map_dma_buf(struct msm_mmu *mmu, struct sg_table *sgt,
 		DRM_ERROR("sg table is invalid\n");
 		return -ENOMEM;
 	}
-
-	if (flags & MSM_BO_KEEPATTRS)
-		attrs |= DMA_ATTR_IOMMU_USE_LLC_NWA;
 
 	/*
 	 * For import buffer type, dma_map_sg_attrs is called during
@@ -310,7 +326,11 @@ static const struct msm_mmu_funcs funcs = {
 	.unmap_dma_buf = msm_smmu_unmap_dma_buf,
 	.destroy = msm_smmu_destroy,
 	.is_domain_secure = msm_smmu_is_domain_secure,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+	.enable_smmu_translations = msm_enable_smmu_translations,
+#else
 	.set_attribute = msm_smmu_set_attribute,
+#endif
 	.one_to_one_map = msm_smmu_one_to_one_map,
 	.one_to_one_unmap = msm_smmu_one_to_one_unmap,
 	.get_dev = msm_smmu_get_dev,
@@ -396,7 +416,7 @@ static struct device *msm_smmu_device_add(struct device *dev,
 
 	smmu->client = msm_smmu_get_smmu(compat);
 	if (IS_ERR_OR_NULL(smmu->client)) {
-		DRM_ERROR("unable to find domain %d compat: %s\n", domain,
+		DRM_DEBUG("unable to find domain %d compat: %s\n", domain,
 				compat);
 		return ERR_PTR(-ENODEV);
 	}
@@ -442,8 +462,8 @@ static int msm_smmu_fault_handler(struct iommu_domain *domain,
 
 	/* see iommu.h for fault flags definition */
 	SDE_EVT32(iova, flags);
-	DRM_ERROR("trigger dump, iova=0x%08lx, flags=0x%x\n", iova, flags);
-	DRM_ERROR("SMMU device:%s", client->dev ? client->dev->kobj.name : "");
+	DRM_ERROR_RATELIMITED("trigger dump, iova=0x%08lx, flags=0x%x, SMMU device:%s\n",
+			iova, flags, client->dev ? client->dev->kobj.name : "");
 
 	/*
 	 * return -ENOSYS to allow smmu driver to dump out useful
@@ -498,13 +518,13 @@ static int msm_smmu_probe(struct platform_device *pdev)
 
 	match = of_match_device(msm_smmu_dt_match, &pdev->dev);
 	if (!match || !match->data) {
-		dev_err(&pdev->dev, "probe failed as match data is invalid\n");
+		DISP_DEV_ERR(&pdev->dev, "probe failed as match data is invalid\n");
 		return -EINVAL;
 	}
 
 	domain = match->data;
 	if (!domain) {
-		dev_err(&pdev->dev, "no matching device found\n");
+		DISP_DEV_ERR(&pdev->dev, "no matching device found\n");
 		return -EINVAL;
 	}
 
@@ -517,7 +537,7 @@ static int msm_smmu_probe(struct platform_device *pdev)
 	client->dev = &pdev->dev;
 	client->domain = iommu_get_domain_for_dev(client->dev);
 	if (!client->domain) {
-		dev_err(&pdev->dev, "iommu get domain for dev failed\n");
+		DISP_DEV_ERR(&pdev->dev, "iommu get domain for dev failed\n");
 		return -EINVAL;
 	}
 	client->compat = match->compatible;
@@ -549,7 +569,7 @@ static int msm_smmu_probe(struct platform_device *pdev)
 	return ret;
 }
 
-static int msm_smmu_remove(struct platform_device *pdev)
+static void msm_smmu_remove(struct platform_device *pdev)
 {
 	struct msm_smmu_client *client;
 	struct msm_smmu_client *curr, *next;
@@ -565,8 +585,6 @@ static int msm_smmu_remove(struct platform_device *pdev)
 		}
 	}
 	mutex_unlock(&smmu_list_lock);
-
-	return 0;
 }
 
 static struct platform_driver msm_smmu_driver = {
@@ -597,3 +615,6 @@ void __exit msm_smmu_driver_cleanup(void)
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("MSM SMMU driver");
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+MODULE_IMPORT_NS("DMA_BUF");
+#endif

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2015-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2015-2019, 2021, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/dma-noncoherent.h>
+#include <linux/dma-map-ops.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/slab.h>
@@ -14,6 +14,7 @@
 #include <asm/barrier.h>
 
 #include <linux/msm_dma_iommu_mapping.h>
+#include <linux/qcom-dma-mapping.h>
 
 /**
  * struct msm_iommu_map - represents a mapping of an ion buffer to an iommu
@@ -251,8 +252,7 @@ static inline int __msm_dma_map_sg(struct device *dev, struct scatterlist *sg,
 				dma_sync_sg_for_device(dev, iommu_map->sgl,
 					iommu_map->nents, iommu_map->dir);
 
-			if (dev_is_dma_coherent(dev) ||
-			    (attrs & DMA_ATTR_FORCE_COHERENT))
+			if (dev_is_dma_coherent(dev))
 				/*
 				 * Ensure all outstanding changes for coherent
 				 * buffers are applied to the cache before any

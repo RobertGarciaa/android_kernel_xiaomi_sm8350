@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2013-2014, 2017-2020, The Linux Foundation.
+ * Copyright (c) 2013-2014, 2017-2021, The Linux Foundation.
  * All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/export.h>
@@ -16,6 +17,7 @@
 #include <linux/interconnect.h>
 #include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
+#include <linux/mfd/syscon.h>
 
 #include "common.h"
 #include "clk-opp.h"
@@ -24,6 +26,7 @@
 #include "reset.h"
 #include "gdsc.h"
 #include "vdd-level.h"
+#include "clk-debug.h"
 
 struct qcom_cc {
 	struct qcom_reset_controller reset;
@@ -32,6 +35,73 @@ struct qcom_cc {
 	struct clk_hw **clk_hws;
 	size_t num_clk_hws;
 };
+
+int qcom_clk_crm_init(struct device *dev, struct clk_crm *crm)
+{
+	char prop_name[32];
+
+	if (!crm)
+		return -EINVAL;
+
+	if (!crm->initialized) {
+		snprintf(prop_name, sizeof(prop_name), "qcom,%s-crmc", crm->name);
+
+		if (of_find_property(dev->of_node, prop_name, NULL)) {
+			crm->regmap_crmc =
+				syscon_regmap_lookup_by_phandle(dev->of_node,
+								prop_name);
+			if (IS_ERR(crm->regmap_crmc)) {
+				dev_err(dev, "%s regmap error\n", prop_name);
+				return PTR_ERR(crm->regmap_crmc);
+			}
+		}
+
+		if (crm->name) {
+			crm->dev = crm_get_device(crm->name);
+			if (IS_ERR(crm->dev)) {
+				pr_err("%s Failed to get crm dev=%s, ret=%d\n",
+				       __func__, crm->name, PTR_ERR(crm->dev));
+				return PTR_ERR(crm->dev);
+			}
+		}
+
+		crm->initialized = true;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(qcom_clk_crm_init);
+
+static int qcom_find_freq_index(const struct freq_tbl *f, unsigned long rate)
+{
+	int index;
+
+	for (index = 0; f->freq; f++, index++) {
+		if (rate <= f->freq)
+			return index;
+	}
+
+	return index - 1;
+}
+
+int qcom_find_crm_freq_index(const struct freq_tbl *f, unsigned long rate)
+{
+	if (!f || !f->freq)
+		return -EINVAL;
+
+	/*
+	 * If rate is 0 return PERF_OL 0 index
+	 */
+	if (!rate)
+		return 0;
+
+	/*
+	 * Return PERF_OL index + 1 as PERF_OL 0 is
+	 * treated as CLK OFF as per LUT population
+	 */
+	return qcom_find_freq_index(f, rate) + 1;
+}
+EXPORT_SYMBOL(qcom_find_crm_freq_index);
 
 const
 struct freq_tbl *qcom_find_freq(const struct freq_tbl *f, unsigned long rate)
@@ -95,11 +165,9 @@ struct regmap *
 qcom_cc_map(struct platform_device *pdev, const struct qcom_cc_desc *desc)
 {
 	void __iomem *base;
-	struct resource *res;
 	struct device *dev = &pdev->dev;
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	base = devm_ioremap_resource(dev, res);
+	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
 		return ERR_CAST(base);
 
@@ -158,7 +226,7 @@ static int _qcom_cc_register_board_clk(struct device *dev, const char *path,
 	if (!node) {
 		fixed = devm_kzalloc(dev, sizeof(*fixed), GFP_KERNEL);
 		if (!fixed)
-			return -EINVAL;
+			return -ENOMEM;
 
 		fixed->fixed_rate = rate;
 		fixed->hw.init = &init_data;
@@ -175,7 +243,7 @@ static int _qcom_cc_register_board_clk(struct device *dev, const char *path,
 	if (add_factor) {
 		factor = devm_kzalloc(dev, sizeof(*factor), GFP_KERNEL);
 		if (!factor)
-			return -EINVAL;
+			return -ENOMEM;
 
 		factor->mult = factor->div = 1;
 		factor->hw.init = &init_data;
@@ -224,7 +292,7 @@ static void qcom_cc_drop_protected(struct device *dev, struct qcom_cc *cc)
 	const __be32 *p;
 	u32 i;
 
-	of_property_for_each_u32(np, "protected-clocks", prop, p, i) {
+	of_property_for_each_u32(np, "protected-clocks", i) {
 		if (i >= cc->num_rclks)
 			continue;
 
@@ -243,7 +311,7 @@ static void qcom_cc_set_critical(struct device *dev, struct qcom_cc *cc)
 	u32 i;
 	int cnt;
 
-	of_property_for_each_u32(dev->of_node, "qcom,critical-clocks", prop, p, i) {
+	of_property_for_each_u32(dev->of_node, "qcom,critical-clocks", i) {
 		if (i >= cc->num_rclks)
 			continue;
 
@@ -251,27 +319,30 @@ static void qcom_cc_set_critical(struct device *dev, struct qcom_cc *cc)
 			cc->rclks[i]->flags |= QCOM_CLK_IS_CRITICAL;
 	}
 
-	of_property_for_each_u32(dev->of_node, "qcom,critical-devices", prop, p, i) {
-		np = of_find_node_by_phandle(i);
-		if (!np)
-			continue;
-
-		cnt = of_count_phandle_with_args(np, "clocks", "#clock-cells");
-
-		for (i = 0; i < cnt; i++) {
-			of_parse_phandle_with_args(np, "clocks", "#clock-cells",
-						   i, &args);
-			clock_idx = args.args[0];
-
-			if (args.np != dev->of_node || clock_idx >= cc->num_rclks)
+	of_property_for_each_u32(dev->of_node, "qcom,critical-devices", i) {
+		for (np = of_find_node_by_phandle(i); np; np = of_get_parent(np)) {
+			if (!of_property_read_bool(np, "clocks")) {
+				of_node_put(np);
 				continue;
+			}
 
-			if (cc->rclks[clock_idx])
-				cc->rclks[clock_idx]->flags |= QCOM_CLK_IS_CRITICAL;
-			of_node_put(args.np);
+			cnt = of_count_phandle_with_args(np, "clocks", "#clock-cells");
+
+			for (i = 0; i < cnt; i++) {
+				of_parse_phandle_with_args(np, "clocks", "#clock-cells",
+							   i, &args);
+				clock_idx = args.args[0];
+
+				if (args.np != dev->of_node || clock_idx >= cc->num_rclks)
+					continue;
+
+				if (cc->rclks[clock_idx])
+					cc->rclks[clock_idx]->flags |= QCOM_CLK_IS_CRITICAL;
+				of_node_put(args.np);
+			}
+
+			of_node_put(np);
 		}
-
-		of_node_put(np);
 	}
 }
 
@@ -323,28 +394,30 @@ int qcom_cc_really_probe(struct platform_device *pdev,
 
 	ret = clk_vdd_proxy_vote(&pdev->dev, desc);
 	if (ret)
-		return ret;
+		goto deinit_clk_regulator;
 
 	if (desc->num_resets) {
 		ret = devm_reset_controller_register(dev, &reset->rcdev);
 		if (ret)
-			return ret;
+			goto proxy_unvote;
 	}
 
 	if (desc->gdscs && desc->num_gdscs) {
 		scd = devm_kzalloc(dev, sizeof(*scd), GFP_KERNEL);
-		if (!scd)
-			return -ENOMEM;
+		if (!scd) {
+			ret = -ENOMEM;
+			goto proxy_unvote;
+		}
 		scd->dev = dev;
 		scd->scs = desc->gdscs;
 		scd->num = desc->num_gdscs;
 		ret = gdsc_register(scd, &reset->rcdev, regmap);
 		if (ret)
-			return ret;
+			goto proxy_unvote;
 		ret = devm_add_action_or_reset(dev, qcom_cc_gdsc_unregister,
 					       scd);
 		if (ret)
-			return ret;
+			goto proxy_unvote;
 	}
 
 	cc->rclks = rclks;
@@ -361,7 +434,7 @@ int qcom_cc_really_probe(struct platform_device *pdev,
 
 		ret = devm_clk_hw_register(dev, clk_hws[i]);
 		if (ret)
-			return ret;
+			goto proxy_unvote;
 	}
 
 	for (i = 0; i < num_clks; i++) {
@@ -370,7 +443,7 @@ int qcom_cc_really_probe(struct platform_device *pdev,
 
 		ret = devm_clk_register_regmap(dev, rclks[i]);
 		if (ret)
-			return ret;
+			goto proxy_unvote;
 
 		clk_hw_populate_clock_opp_table(dev->of_node, &rclks[i]->hw);
 
@@ -385,9 +458,15 @@ int qcom_cc_really_probe(struct platform_device *pdev,
 
 	ret = devm_of_clk_add_hw_provider(dev, qcom_cc_clk_hw_get, cc);
 	if (ret)
-		return ret;
+		goto proxy_unvote;
 
 	return 0;
+
+proxy_unvote:
+	clk_vdd_proxy_unvote(dev, desc);
+deinit_clk_regulator:
+	clk_regulator_deinit(desc);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_cc_really_probe);
 
@@ -407,13 +486,11 @@ int qcom_cc_probe_by_index(struct platform_device *pdev, int index,
 			   const struct qcom_cc_desc *desc)
 {
 	struct regmap *regmap;
-	struct resource *res;
 	void __iomem *base;
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, index);
-	base = devm_ioremap_resource(&pdev->dev, res);
+	base = devm_platform_ioremap_resource(pdev, index);
 	if (IS_ERR(base))
-		return -ENOMEM;
+		return PTR_ERR(base);
 
 	regmap = devm_regmap_init_mmio(&pdev->dev, base, desc->config);
 	if (IS_ERR(regmap))
@@ -432,6 +509,35 @@ void qcom_cc_sync_state(struct device *dev, const struct qcom_cc_desc *desc)
 }
 EXPORT_SYMBOL(qcom_cc_sync_state);
 
+int qcom_clk_crm_set_rate(struct clk *clk,
+			  enum crm_drv_type client_type, u32 client_idx,
+			  u32 pwr_st, unsigned long rate)
+{
+	struct clk_hw *hw;
+	int ret;
+
+	if (!clk)
+		return -EINVAL;
+
+	do {
+		hw = __clk_get_hw(clk);
+
+		if (clk_is_regmap_clk(hw)) {
+			struct clk_regmap *rclk = to_clk_regmap(hw);
+
+			if (rclk->ops && rclk->ops->set_crm_rate) {
+				ret = rclk->ops->set_crm_rate(hw, client_type,
+							      client_idx, pwr_st, rate);
+				return ret;
+			}
+		}
+
+	} while ((clk = clk_get_parent(hw->clk)));
+
+	return -EINVAL;
+}
+EXPORT_SYMBOL(qcom_clk_crm_set_rate);
+
 int qcom_clk_get_voltage(struct clk *clk, unsigned long rate)
 {
 	struct clk_regmap *rclk;
@@ -446,7 +552,7 @@ int qcom_clk_get_voltage(struct clk *clk, unsigned long rate)
 	if (vdd_level < 0)
 		return vdd_level;
 
-	return rclk->vdd_data.vdd_class->vdd_uv[vdd_level];
+	return clk_get_vdd_voltage(&rclk->vdd_data, vdd_level);
 }
 EXPORT_SYMBOL(qcom_clk_get_voltage);
 
@@ -496,7 +602,8 @@ int qcom_cc_runtime_init(struct platform_device *pdev,
 	if (IS_ERR(desc->path)) {
 		if (PTR_ERR(desc->path) != -EPROBE_DEFER)
 			dev_err(dev, "error getting path\n");
-		return PTR_ERR(desc->path);
+		ret = PTR_ERR(desc->path);
+		goto deinit_clk_regulator;
 	}
 
 	platform_set_drvdata(pdev, desc);
@@ -520,6 +627,8 @@ destroy_pm_clk:
 disable_pm_runtime:
 	pm_runtime_disable(dev);
 	icc_put(desc->path);
+deinit_clk_regulator:
+	clk_regulator_deinit(desc);
 
 	return ret;
 }
@@ -592,4 +701,11 @@ int qcom_cc_runtime_suspend(struct device *dev)
 }
 EXPORT_SYMBOL(qcom_cc_runtime_suspend);
 
+static void __exit qcom_clk_exit(void)
+{
+	clk_debug_exit();
+}
+module_exit(qcom_clk_exit);
+
+MODULE_DESCRIPTION("Common QCOM clock control library");
 MODULE_LICENSE("GPL v2");

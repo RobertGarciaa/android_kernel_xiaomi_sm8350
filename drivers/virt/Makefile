@@ -4,5 +4,13 @@
 #
 
 obj-$(CONFIG_FSL_HV_MANAGER)	+= fsl_hypervisor.o
+obj-$(CONFIG_VMGENID)		+= vmgenid.o
 obj-y				+= vboxguest/
-obj-y				+= haven/
+
+obj-$(CONFIG_NITRO_ENCLAVES)	+= nitro_enclaves/
+obj-$(CONFIG_ACRN_HSM)		+= acrn/
+obj-y				+= coco/
+obj-y				+= gunyah/
+
+# tundra (from seventeen-6.1)
+obj-$(CONFIG_GUNYAH_DRIVERS)	+= gunyah/

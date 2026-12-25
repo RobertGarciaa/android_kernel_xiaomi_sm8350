@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2002,2008-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/debugfs.h>
@@ -9,24 +9,11 @@
 
 #include "kgsl_debugfs.h"
 #include "kgsl_device.h"
+#include "kgsl_pool.h"
 #include "kgsl_sharedmem.h"
 
-struct dentry *kgsl_debugfs_dir;
+struct dentry *kgsl_debugfs_dir, *mempools_debugfs;
 static struct dentry *proc_d_debugfs;
-
-static int _strict_set(void *data, u64 val)
-{
-	kgsl_sharedmem_set_noretry(val ? true : false);
-	return 0;
-}
-
-static int _strict_get(void *data, u64 *val)
-{
-	*val = kgsl_sharedmem_get_noretry();
-	return 0;
-}
-
-DEFINE_DEBUGFS_ATTRIBUTE(_strict_fops, _strict_get, _strict_set, "%llu\n");
 
 static void kgsl_qdss_gfx_register_probe(struct kgsl_device *device)
 {
@@ -66,7 +53,7 @@ static int _isdb_get(void *data, u64 *val)
 
 DEFINE_DEBUGFS_ATTRIBUTE(_isdb_fops, _isdb_get, _isdb_set, "%llu\n");
 
-static int globals_print(struct seq_file *s, void *unused)
+static int globals_show(struct seq_file *s, void *unused)
 {
 	struct kgsl_device *device = s->private;
 	struct kgsl_global_memdesc *md;
@@ -92,23 +79,47 @@ static int globals_print(struct seq_file *s, void *unused)
 	return 0;
 }
 
-static int globals_open(struct inode *inode, struct file *file)
+DEFINE_SHOW_ATTRIBUTE(globals);
+
+static int _pool_size_get(void *data, u64 *val)
 {
-	return single_open(file, globals_print, inode->i_private);
+	*val = (u64) kgsl_pool_size_total();
+	return 0;
 }
 
-static int globals_release(struct inode *inode, struct file *file)
+DEFINE_DEBUGFS_ATTRIBUTE(_pool_size_fops, _pool_size_get, NULL, "%llu\n");
+
+DEFINE_DEBUGFS_ATTRIBUTE(_reserved_fops,
+					kgsl_pool_reserved_get, NULL, "%llu\n");
+DEFINE_DEBUGFS_ATTRIBUTE(_page_count_fops,
+					kgsl_pool_page_count_get, NULL, "%llu\n");
+
+void kgsl_pool_init_debugfs(struct dentry *pool_debugfs,
+					char *name, void *pool)
 {
-	return single_release(inode, file);
+	struct dentry *dentry;
+
+	pool_debugfs = debugfs_create_dir(name, mempools_debugfs);
+
+	if (IS_ERR_OR_NULL(pool_debugfs)) {
+		WARN((pool_debugfs == NULL),
+			"Unable to create debugfs dir for %s\n", name);
+		pool_debugfs = NULL;
+		return;
+	}
+
+	dentry = debugfs_create_file("reserved", 0444,
+		pool_debugfs, pool, &_reserved_fops);
+
+	WARN((IS_ERR_OR_NULL(dentry)),
+		"Unable to create 'reserved' file for %s\n", name);
+
+	dentry = debugfs_create_file("count", 0444,
+		pool_debugfs, pool, &_page_count_fops);
+
+	WARN((IS_ERR_OR_NULL(dentry)),
+		"Unable to create 'count' file for %s\n", name);
 }
-
-static const struct file_operations global_fops = {
-	.open = globals_open,
-	.read = seq_read,
-	.llseek = seq_lseek,
-	.release = globals_release,
-};
-
 
 void kgsl_device_debugfs_init(struct kgsl_device *device)
 {
@@ -121,7 +132,7 @@ void kgsl_device_debugfs_init(struct kgsl_device *device)
 						       kgsl_debugfs_dir);
 
 	debugfs_create_file("globals", 0444, device->d_debugfs, device,
-		&global_fops);
+		&globals_fops);
 
 	snapshot_dir = debugfs_create_dir("snapshot", kgsl_debugfs_dir);
 	debugfs_create_file("break_isdb", 0644, snapshot_dir, device,
@@ -173,7 +184,7 @@ static int print_mem_entry(void *data, void *ptr)
 {
 	struct seq_file *s = data;
 	struct kgsl_mem_entry *entry = ptr;
-	char flags[10];
+	char flags[11];
 	char usage[16];
 	struct kgsl_memdesc *m = &entry->memdesc;
 	unsigned int usermem_type = kgsl_memdesc_usermem_type(m);
@@ -191,7 +202,8 @@ static int print_mem_entry(void *data, void *ptr)
 	flags[6] = map_count ? 'Y' : 'N';
 	flags[7] = kgsl_memdesc_is_secured(m) ?  's' : '-';
 	flags[8] = '-';
-	flags[9] = '\0';
+	flags[9] = m->flags & KGSL_MEMFLAGS_VBO ? 'v' : '-';
+	flags[10] = '\0';
 
 	kgsl_get_memory_usage(usage, sizeof(usage), m->flags);
 
@@ -207,7 +219,7 @@ static int print_mem_entry(void *data, void *ptr)
 			 * Show zero for the useraddr - we can't reliably track
 			 * that value for multiple vmas anyway
 			 */
-			0, m->size, entry->id, flags,
+			NULL, m->size, entry->id, flags,
 			memtype_str(usermem_type),
 			usage, (m->sgt ? m->sgt->nents : 0), map_count,
 			egl_surface_count, egl_image_count, inode_number);
@@ -334,6 +346,52 @@ static const struct file_operations process_mem_fops = {
 	.release = process_mem_release,
 };
 
+
+static int print_vbo_ranges(int id, void *ptr, void *data)
+{
+	kgsl_memdesc_print_vbo_ranges(ptr, data);
+	return 0;
+}
+
+static int vbo_print(struct seq_file *s, void *unused)
+{
+	struct kgsl_process_private *private = s->private;
+
+	seq_puts(s, "id    child range\n");
+
+	spin_lock(&private->mem_lock);
+	idr_for_each(&private->mem_idr, print_vbo_ranges, s);
+	spin_unlock(&private->mem_lock);
+
+	return 0;
+}
+
+static int vbo_open(struct inode *inode, struct file *file)
+{
+	pid_t pid = (pid_t) (unsigned long) inode->i_private;
+	struct kgsl_process_private *private;
+	int ret;
+
+	private = kgsl_process_private_find(pid);
+
+	if (!private)
+		return -ENODEV;
+
+	ret = single_open(file, vbo_print, private);
+	if (ret)
+		kgsl_process_private_put(private);
+
+	return ret;
+}
+
+static const struct file_operations vbo_fops = {
+	.open = vbo_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	/* Reuse the same release function */
+	.release = process_mem_release,
+};
+
 /**
  * kgsl_process_init_debugfs() - Initialize debugfs for a process
  * @private: Pointer to process private structure created for the process
@@ -352,17 +410,8 @@ void kgsl_process_init_debugfs(struct kgsl_process_private *private)
 
 	private->debug_root = debugfs_create_dir(name, proc_d_debugfs);
 
-	/*
-	 * Both debugfs_create_dir() and debugfs_create_file() return
-	 * ERR_PTR(-ENODEV) if debugfs is disabled in the kernel but return
-	 * NULL on error when it is enabled. For both usages we need to check
-	 * for ERROR or NULL and only print a warning on an actual failure
-	 * (i.e. - when the return value is NULL)
-	 */
-
-	if (IS_ERR_OR_NULL(private->debug_root)) {
-		WARN((private->debug_root == NULL),
-			"Unable to create debugfs dir for %s\n", name);
+	if (IS_ERR(private->debug_root)) {
+		WARN_ONCE("Unable to create debugfs dir for %s\n", name);
 		private->debug_root = NULL;
 		return;
 	}
@@ -370,14 +419,16 @@ void kgsl_process_init_debugfs(struct kgsl_process_private *private)
 	dentry = debugfs_create_file("mem", 0444, private->debug_root,
 		(void *) ((unsigned long) pid_nr(private->pid)), &process_mem_fops);
 
-	if (IS_ERR_OR_NULL(dentry))
-		WARN((dentry == NULL),
-			"Unable to create 'mem' file for %s\n", name);
+	if (IS_ERR(dentry))
+		WARN_ONCE("Unable to create 'mem' file for %s\n", name);
+
+	debugfs_create_file("vbos", 0444, private->debug_root,
+		(void *) ((unsigned long) pid_nr(private->pid)), &vbo_fops);
 }
 
 void kgsl_core_debugfs_init(void)
 {
-	struct dentry *debug_dir;
+	struct dentry *debug_dir, *dentry;
 
 	kgsl_debugfs_dir = debugfs_create_dir("kgsl", NULL);
 	if (IS_ERR_OR_NULL(kgsl_debugfs_dir))
@@ -385,10 +436,21 @@ void kgsl_core_debugfs_init(void)
 
 	debug_dir = debugfs_create_dir("debug", kgsl_debugfs_dir);
 
-	debugfs_create_file("strict_memory", 0644, debug_dir, NULL,
-		&_strict_fops);
-
 	proc_d_debugfs = debugfs_create_dir("proc", kgsl_debugfs_dir);
+
+	debugfs_create_bool("strict_memory", 0644, debug_dir,
+		&kgsl_sharedmem_noretry_flag);
+
+	mempools_debugfs = debugfs_create_dir("mempools", kgsl_debugfs_dir);
+
+	if (IS_ERR_OR_NULL(mempools_debugfs))
+		return;
+
+	dentry = debugfs_create_file("pool_size", 0444,
+		mempools_debugfs, NULL, &_pool_size_fops);
+
+	WARN((IS_ERR_OR_NULL(dentry)),
+		"Unable to create 'pool_size' file for mempools\n");
 }
 
 void kgsl_core_debugfs_close(void)

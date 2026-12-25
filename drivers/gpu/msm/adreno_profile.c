@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2013-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/ctype.h>
+#include <linux/vmalloc.h>
 #include <linux/debugfs.h>
 #include <linux/sched/signal.h>
 
 #include "adreno.h"
+#include "adreno_hwsched.h"
 #include "adreno_profile.h"
 #include "adreno_pm4types.h"
+#include "adreno_ringbuffer.h"
 
 #define ASSIGNS_STR_FORMAT "%.8s:%u "
 
@@ -90,23 +94,11 @@ static inline uint _ib_cmd_reg_to_mem(struct adreno_device *adreno_dev,
 	return cmds - start;
 }
 
-static inline int _create_ib_ref(struct adreno_device *adreno_dev,
-		struct kgsl_memdesc *memdesc, unsigned int *cmd,
-		unsigned int cnt, unsigned int off)
-{
-	unsigned int *start = cmd;
-
-	*cmd++ = cp_mem_packet(adreno_dev, CP_INDIRECT_BUFFER_PFE, 2, 1);
-	cmd += cp_gpuaddr(adreno_dev, cmd, (memdesc->gpuaddr + off));
-	*cmd++ = cnt;
-
-	return cmd - start;
-}
-
-static int _build_pre_ib_cmds(struct adreno_device *adreno_dev,
+static u64 _build_pre_ib_cmds(struct adreno_device *adreno_dev,
 		struct adreno_profile *profile,
-		unsigned int *rbcmds, unsigned int head,
-		unsigned int timestamp, struct adreno_context *drawctxt)
+		unsigned int head, unsigned int timestamp,
+		struct adreno_context *drawctxt,
+		u32 *dwords)
 {
 	struct adreno_profile_assigns_list *entry;
 	unsigned int *start, *ibcmds;
@@ -156,13 +148,13 @@ static int _build_pre_ib_cmds(struct adreno_device *adreno_dev,
 
 	ibcmds += cp_identifier(adreno_dev, ibcmds, END_PROFILE_IDENTIFIER);
 
-	return _create_ib_ref(adreno_dev, profile->shared_buffer, rbcmds,
-			ibcmds - start, ib_offset * sizeof(unsigned int));
+	*dwords = (ibcmds - start);
+	return profile->shared_buffer->gpuaddr + (ib_offset * sizeof(u32));
 }
 
-static int _build_post_ib_cmds(struct adreno_device *adreno_dev,
-		struct adreno_profile *profile,
-		unsigned int *rbcmds, unsigned int head)
+static u64 _build_post_ib_cmds(struct adreno_device *adreno_dev,
+		struct adreno_profile *profile, unsigned int head,
+		u32 *dwords)
 {
 	struct adreno_profile_assigns_list *entry;
 	unsigned int *start, *ibcmds;
@@ -195,8 +187,8 @@ static int _build_post_ib_cmds(struct adreno_device *adreno_dev,
 	/* end of profile identifier */
 	ibcmds += cp_identifier(adreno_dev, ibcmds, END_PROFILE_IDENTIFIER);
 
-	return _create_ib_ref(adreno_dev, profile->shared_buffer, rbcmds,
-			ibcmds - start, ib_offset * sizeof(unsigned int));
+	*dwords = (ibcmds - start);
+	return profile->shared_buffer->gpuaddr + (ib_offset * sizeof(u32));
 }
 
 static bool shared_buf_empty(struct adreno_profile *profile)
@@ -306,7 +298,7 @@ static bool _add_to_assignments_list(struct adreno_profile *profile,
 	entry->offset = offset;
 	entry->offset_hi = offset_hi;
 
-	strlcpy(entry->name, str, sizeof(entry->name));
+	strscpy(entry->name, str, sizeof(entry->name));
 
 	profile->assignment_count++;
 
@@ -318,10 +310,12 @@ static bool results_available(struct adreno_device *adreno_dev,
 {
 	unsigned int global_eop;
 	unsigned int off = profile->shared_tail;
-	unsigned int *shared_ptr = (unsigned int *)
-		profile->shared_buffer->hostptr;
+	unsigned int *shared_ptr;
 	unsigned int ts, cnt;
 	int ts_cmp;
+
+	if (IS_ERR(profile->shared_buffer))
+		return false;
 
 	/*
 	 * If shared_buffer empty or Memstore EOP timestamp is less than
@@ -330,6 +324,7 @@ static bool results_available(struct adreno_device *adreno_dev,
 	if (shared_buf_empty(profile))
 		return false;
 
+	shared_ptr = (unsigned int *)profile->shared_buffer->hostptr;
 	if (adreno_rb_readtimestamp(adreno_dev,
 			adreno_dev->cur_rb,
 			KGSL_TIMESTAMP_RETIRED, &global_eop))
@@ -702,7 +697,8 @@ static ssize_t profile_assignments_write(struct file *filep,
 	 * all it's work.  This helps to synchronize the work flow to the
 	 * GPU and avoid racey conditions.
 	 */
-	if (adreno_idle(device)) {
+	ret = adreno_idle(device);
+	if (ret) {
 		size = -ETIMEDOUT;
 		goto error_put;
 	}
@@ -950,7 +946,7 @@ static ssize_t profile_pipe_print(struct file *filep, char __user *ubuf,
 	return status;
 }
 
-static int profile_groups_print(struct seq_file *s, void *unused)
+static int profile_groups_show(struct seq_file *s, void *unused)
 {
 	struct kgsl_device *device = (struct kgsl_device *) s->private;
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
@@ -980,18 +976,7 @@ static int profile_groups_print(struct seq_file *s, void *unused)
 	return 0;
 }
 
-static int profile_groups_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, profile_groups_print, inode->i_private);
-}
-
-static const struct file_operations profile_groups_fops = {
-	.owner = THIS_MODULE,
-	.open = profile_groups_open,
-	.read = seq_read,
-	.llseek = noop_llseek,
-	.release = single_release,
-};
+DEFINE_SHOW_ATTRIBUTE(profile_groups);
 
 static const struct file_operations profile_pipe_fops = {
 	.owner = THIS_MODULE,
@@ -1019,6 +1004,9 @@ void adreno_profile_init(struct adreno_device *adreno_dev)
 	struct dentry *profile_dir;
 
 	profile->enabled = false;
+
+	if (adreno_dev->hwsched_enabled)
+		return;
 
 	/* allocate shared_buffer, which includes pre_ib and post_ib */
 	profile->shared_size = ADRENO_PROFILE_SHARED_BUF_SIZE_DWORDS;
@@ -1052,6 +1040,9 @@ void adreno_profile_close(struct adreno_device *adreno_dev)
 	struct adreno_profile *profile = &adreno_dev->profile;
 	struct adreno_profile_assigns_list *entry, *tmp;
 
+	if (adreno_dev->hwsched_enabled)
+		return;
+
 	profile->enabled = false;
 	vfree(profile->log_buffer);
 	profile->log_buffer = NULL;
@@ -1063,6 +1054,10 @@ void adreno_profile_close(struct adreno_device *adreno_dev)
 
 	profile->assignment_count = 0;
 
+	/* Return if list is not initialized */
+	if (!profile->assignments_list.next)
+		return;
+
 	list_for_each_entry_safe(entry, tmp, &profile->assignments_list, list) {
 		list_del(&entry->list);
 		kfree(entry);
@@ -1073,6 +1068,9 @@ int adreno_profile_process_results(struct adreno_device *adreno_dev)
 {
 	struct adreno_profile *profile = &adreno_dev->profile;
 	unsigned int shared_buf_tail = profile->shared_tail;
+
+	if (adreno_dev->hwsched_enabled)
+		return 0;
 
 	if (!results_available(adreno_dev, profile, &shared_buf_tail))
 		return 0;
@@ -1086,23 +1084,20 @@ int adreno_profile_process_results(struct adreno_device *adreno_dev)
 	return 1;
 }
 
-void adreno_profile_preib_processing(struct adreno_device *adreno_dev,
-		struct adreno_context *drawctxt, unsigned int *cmd_flags,
-		unsigned int **rbptr)
+u64 adreno_profile_preib_processing(struct adreno_device *adreno_dev,
+		struct adreno_context *drawctxt, u32 *dwords)
 {
 	struct adreno_profile *profile = &adreno_dev->profile;
 	int count = profile->assignment_count;
 	unsigned int entry_head = profile->shared_head;
 	unsigned int *shared_ptr;
 	struct adreno_ringbuffer *rb = ADRENO_CURRENT_RINGBUFFER(adreno_dev);
-	unsigned int rbcmds[4];
-	unsigned int *ptr = *rbptr;
-	unsigned int i, ret = 0;
 
-	*cmd_flags &= ~KGSL_CMD_FLAGS_PROFILE;
+	if (adreno_dev->hwsched_enabled)
+		return 0;
 
-	if (!adreno_profile_assignments_ready(profile))
-		goto done;
+	if (!drawctxt || !adreno_profile_assignments_ready(profile))
+		return 0;
 
 	/*
 	 * check if space available, include the post_ib in space available
@@ -1110,7 +1105,7 @@ void adreno_profile_preib_processing(struct adreno_device *adreno_dev,
 	 * ringbuffer in the case where only the post_ib fails enough space
 	 */
 	if (SIZE_SHARED_ENTRY(count) >= shared_buf_available(profile))
-		goto done;
+		return 0;
 
 	if (entry_head + SIZE_SHARED_ENTRY(count) >= profile->shared_size) {
 		/* entry_head would wrap, start entry_head at 0 in buffer */
@@ -1120,7 +1115,7 @@ void adreno_profile_preib_processing(struct adreno_device *adreno_dev,
 
 		/* recheck space available */
 		if (SIZE_SHARED_ENTRY(count) >= shared_buf_available(profile))
-			goto done;
+			return 0;
 	}
 
 	/* zero out the counter area of shared_buffer entry_head */
@@ -1133,48 +1128,24 @@ void adreno_profile_preib_processing(struct adreno_device *adreno_dev,
 			SIZE_SHARED_ENTRY(count));
 
 	/* create the shared ibdesc */
-	ret = _build_pre_ib_cmds(adreno_dev, profile, rbcmds, entry_head,
-			rb->timestamp + 1, drawctxt);
-
-	/* set flag to sync with post ib commands */
-	*cmd_flags |= KGSL_CMD_FLAGS_PROFILE;
-
-done:
-	/* write the ibdesc to the ringbuffer */
-	for (i = 0; i < ret; i++)
-		*ptr++ = rbcmds[i];
-
-	*rbptr = ptr;
+	return _build_pre_ib_cmds(adreno_dev, profile, entry_head,
+			rb->timestamp + 1, drawctxt, dwords);
 }
 
-void adreno_profile_postib_processing(struct adreno_device *adreno_dev,
-		unsigned int *cmd_flags, unsigned int **rbptr)
+u64 adreno_profile_postib_processing(struct adreno_device *adreno_dev,
+		struct adreno_context *drawctxt, u32 *dwords)
 {
 	struct adreno_profile *profile = &adreno_dev->profile;
 	int count = profile->assignment_count;
 	unsigned int entry_head = profile->shared_head -
 		SIZE_SHARED_ENTRY(count);
-	unsigned int *ptr = *rbptr;
-	unsigned int rbcmds[4];
-	int ret = 0, i;
 
-	if (!adreno_profile_assignments_ready(profile))
-		goto done;
+	if (adreno_dev->hwsched_enabled)
+		return 0;
 
-	if (!(*cmd_flags & KGSL_CMD_FLAGS_PROFILE))
-		goto done;
+	if (!drawctxt || !adreno_profile_assignments_ready(profile))
+		return 0;
 
 	/* create the shared ibdesc */
-	ret = _build_post_ib_cmds(adreno_dev, profile, rbcmds, entry_head);
-
-done:
-	/* write the ibdesc to the ringbuffer */
-	for (i = 0; i < ret; i++)
-		*ptr++ = rbcmds[i];
-
-	*rbptr = ptr;
-
-	/* reset the sync flag */
-	*cmd_flags &= ~KGSL_CMD_FLAGS_PROFILE;
+	return _build_post_ib_cmds(adreno_dev, profile, entry_head, dwords);
 }
-

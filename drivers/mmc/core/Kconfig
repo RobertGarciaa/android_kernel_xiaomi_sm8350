@@ -15,7 +15,7 @@ config PWRSEQ_EMMC
 
 config PWRSEQ_SD8787
 	tristate "HW reset support for SD8787 BT + Wifi module"
-	depends on OF && (MWIFIEX || BT_MRVL_SDIO || LIBERTAS_SDIO)
+	depends on OF && (MWIFIEX != n || BT_MRVL_SDIO != n || LIBERTAS_SDIO != n || WILC1000_SDIO != n)
 	help
 	  This selects hardware reset support for the SD8787 BT + Wifi
 	  module. By default this option is set to n.
@@ -37,6 +37,8 @@ config PWRSEQ_SIMPLE
 config MMC_BLOCK
 	tristate "MMC block device driver"
 	depends on BLOCK
+	depends on RPMB || !RPMB
+	imply IOSCHED_BFQ
 	default y
 	help
 	  Say Y here to enable the MMC block device driver support.
@@ -80,26 +82,6 @@ config MMC_TEST
 
 	  This driver is only of interest to those developing or
 	  testing a host driver. Most people should say N here.
-
-config MMC_IPC_LOGGING
-	bool "MMC_IPC_LOGGING"
-	depends on MMC
-	help
-	  This enables the IPC logging of significant events for mmc
-	  driver to provide command history for debugging purpose.
-
-	  This enables the IPC tracing events for for mmc driver to
-	  trace significant events used for debugging purpose.
-
-	  If unsure, say N here.
-
-config SDC_QTI
-	tristate "Enable QTI specific code in MMC upstream driver"
-	depends on QGKI && MMC_SDHCI_MSM
-	default n
-	help
-	  This configuration flag allows adding QTI code in
-	  MMC upstream driver.
 
 config MMC_CRYPTO
 	bool "MMC Crypto Engine Support"

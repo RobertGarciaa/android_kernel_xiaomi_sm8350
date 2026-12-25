@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt)	"[sde_rsc:%s:%d]: " fmt, __func__, __LINE__
@@ -15,11 +15,12 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/of_platform.h>
+#include <linux/delay.h>
+#include <linux/uaccess.h>
 #include <linux/module.h>
 
 #include <soc/qcom/rpmh.h>
-#include <drm/drmP.h>
-#include <drm/drm_irq.h>
+#include "msm_drv.h"
 #include "sde_rsc_priv.h"
 #include "sde_dbg.h"
 #include "sde_trace.h"
@@ -29,6 +30,9 @@
 
 #define SINGLE_TCS_EXECUTION_TIME_V1	1064000
 #define SINGLE_TCS_EXECUTION_TIME_V2	930000
+#define SINGLE_TCS_EXECUTION_TIME_V3	930000
+#define SINGLE_TCS_EXECUTION_TIME_V4	930000
+#define SINGLE_TCS_EXECUTION_TIME_V5	650000
 
 #define RSC_MODE_INSTRUCTION_TIME	100
 #define RSC_MODE_THRESHOLD_OVERHEAD	2700
@@ -60,6 +64,10 @@
 #define PRIMARY_VBLANK_WORST_CASE_MS 34
 
 #define DEFAULT_PANEL_MIN_V_PREFILL	35
+
+/* add 10ms constant for low fps cases and use default timeout for existing cases */
+#define RSC_VSYNC_TIMEOUT_MS(x) ((x && x->cmd_config.fps < 30) ? \
+		((1000 / x->cmd_config.fps) + 10) : PRIMARY_VBLANK_WORST_CASE_MS)
 
 static struct sde_rsc_priv *rsc_prv_list[MAX_RSC_COUNT];
 static struct device *rpmh_dev[MAX_RSC_COUNT];
@@ -106,7 +114,7 @@ struct sde_rsc_client *sde_rsc_client_create(u32 rsc_index, char *client_name,
 		return ERR_PTR(-ENOMEM);
 
 	mutex_lock(&rsc->client_lock);
-	strlcpy(client->name, client_name, MAX_RSC_CLIENT_NAME_LEN);
+	strscpy(client->name, client_name, MAX_RSC_CLIENT_NAME_LEN);
 	client->current_state = SDE_RSC_IDLE_STATE;
 	client->rsc_index = rsc_index;
 	client->id = id;
@@ -168,7 +176,7 @@ void sde_rsc_client_destroy(struct sde_rsc_client *client)
 			SDE_EVT32(client->id, state, rsc->current_state,
 					client->crtc_id, wait_vblank_crtc_id,
 					SDE_EVTLOG_ERROR);
-			msleep(PRIMARY_VBLANK_WORST_CASE_MS);
+			msleep(RSC_VSYNC_TIMEOUT_MS(rsc));
 		}
 	}
 	mutex_lock(&rsc->client_lock);
@@ -311,7 +319,7 @@ static u32 sde_rsc_timer_calculate(struct sde_rsc_priv *rsc,
 
 	default_prefill_lines = (rsc->cmd_config.fps *
 		DEFAULT_PANEL_MIN_V_PREFILL) / DEFAULT_PANEL_FPS;
-	if ((state != SDE_RSC_VID_STATE) || !rsc->cmd_config.prefill_lines)
+	if (!rsc->cmd_config.prefill_lines)
 		rsc->cmd_config.prefill_lines = default_prefill_lines;
 
 	pr_debug("frame fps:%d jitter_numer:%d jitter_denom:%d vtotal:%d prefill lines:%d\n",
@@ -333,7 +341,6 @@ static u32 sde_rsc_timer_calculate(struct sde_rsc_priv *rsc,
 	prefill_time_ns = line_time_ns * rsc->cmd_config.prefill_lines;
 
 	total = frame_time_ns - frame_jitter - prefill_time_ns;
-
 	if (total < 0) {
 		pr_err("invalid total time period time:%llu jiter_time:%llu blanking time:%llu\n",
 			frame_time_ns, frame_jitter, prefill_time_ns);
@@ -348,8 +355,6 @@ static u32 sde_rsc_timer_calculate(struct sde_rsc_priv *rsc,
 	pr_debug("line time:%llu prefill time ps:%llu\n",
 			line_time_ns, prefill_time_ns);
 	pr_debug("static wakeup time:%lld cxo:%u\n", total, cxo_period_ns);
-
-	SDE_EVT32(rsc->cmd_config.fps, rsc->cmd_config.vtotal, total);
 
 	pdc_backoff_time_ns = rsc_backoff_time_ns;
 	rsc_backoff_time_ns = div_u64(rsc_backoff_time_ns, cxo_period_ns);
@@ -540,7 +545,7 @@ vsync_wait:
 			SDE_EVT32(caller_client->id, rsc->current_state,
 					caller_client->crtc_id,
 					wait_vblank_crtc_id, SDE_EVTLOG_ERROR);
-			msleep(PRIMARY_VBLANK_WORST_CASE_MS);
+			msleep(RSC_VSYNC_TIMEOUT_MS(rsc));
 		} else {
 			*wait_vblank_crtc_id = rsc->primary_client->crtc_id;
 		}
@@ -587,7 +592,7 @@ static int sde_rsc_switch_to_clk(struct sde_rsc_priv *rsc,
 			rsc->hw_ops.hw_vsync(rsc, VSYNC_ENABLE, NULL, 0, 0);
 		if (!wait_vblank_crtc_id) {
 			pr_err("invalid crtc id wait pointer provided\n");
-			msleep(PRIMARY_VBLANK_WORST_CASE_MS);
+			msleep(RSC_VSYNC_TIMEOUT_MS(rsc));
 		} else {
 			*wait_vblank_crtc_id = rsc->primary_client->crtc_id;
 
@@ -602,7 +607,7 @@ static int sde_rsc_switch_to_clk(struct sde_rsc_priv *rsc,
 		/* Wait for the vsync, if the refcount is set */
 		rc = wait_event_timeout(rsc->rsc_vsync_waitq,
 			atomic_read(&rsc->rsc_vsync_wait) == 0,
-			msecs_to_jiffies(PRIMARY_VBLANK_WORST_CASE_MS*2));
+			msecs_to_jiffies(RSC_VSYNC_TIMEOUT_MS(rsc) * 2));
 		if (!rc) {
 			pr_err("Timeout waiting for vsync\n");
 			rc = -ETIMEDOUT;
@@ -688,7 +693,7 @@ vsync_wait:
 			SDE_EVT32(caller_client->id, rsc->current_state,
 					caller_client->crtc_id,
 					wait_vblank_crtc_id, SDE_EVTLOG_ERROR);
-			msleep(PRIMARY_VBLANK_WORST_CASE_MS);
+			msleep(RSC_VSYNC_TIMEOUT_MS(rsc));
 		} else {
 			*wait_vblank_crtc_id = rsc->primary_client->crtc_id;
 		}
@@ -854,6 +859,11 @@ static int sde_rsc_hw_init(struct sde_rsc_priv *rsc)
 {
 	int ret;
 
+	ret = regulator_set_mode(rsc->fs, REGULATOR_MODE_NORMAL);
+	if (ret)
+		pr_err("current vvd reg mode:%d, vdd reg normal mode set failed ret:%d\n",
+				regulator_get_mode(rsc->fs), ret);
+
 	ret = regulator_enable(rsc->fs);
 	if (ret) {
 		pr_err("sde rsc: fs on failed ret:%d\n", ret);
@@ -927,9 +937,11 @@ int sde_rsc_client_state_update(struct sde_rsc_client *caller_client,
 		__builtin_return_address(0), rsc->current_state,
 		caller_client->name, state);
 
+	if ((state == SDE_RSC_VID_STATE) && (rsc->version >= SDE_RSC_REV_3))
+		state = SDE_RSC_CLK_STATE;
+
 	/* hw init is required after hibernation */
-	if (rsc->hw_reinit && rsc->need_hwinit &&
-				state != SDE_RSC_IDLE_STATE) {
+	if (rsc->need_hwinit && state != SDE_RSC_IDLE_STATE) {
 		sde_rsc_hw_init(rsc);
 		rsc->need_hwinit = false;
 	}
@@ -945,8 +957,6 @@ int sde_rsc_client_state_update(struct sde_rsc_client *caller_client,
 			(caller_client == rsc->primary_client))
 		sde_rsc_timer_calculate(rsc, config, state);
 
-	if ((state == SDE_RSC_VID_STATE) && (rsc->version >= SDE_RSC_REV_3))
-		state = SDE_RSC_CLK_STATE;
 
 	caller_client->crtc_id = crtc_id;
 	caller_client->current_state = state;
@@ -1068,7 +1078,6 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 {
 	int rc = 0, rsc_index, i;
 	struct sde_rsc_priv *rsc;
-	bool bw_increase = false;
 
 	if (caller_client && caller_client->rsc_index >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
@@ -1080,6 +1089,9 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 	if (!rsc)
 		return -EINVAL;
 
+	if (rsc->bwi_update == BW_NO_CHANGE && !delta_vote && rsc->version >= SDE_RSC_REV_5)
+		return 0;
+
 	pr_debug("client:%s trigger bw delta vote:%d\n",
 		caller_client ? caller_client->name : "unknown", delta_vote);
 
@@ -1089,10 +1101,11 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 			(rsc->current_state == SDE_RSC_CLK_STATE))
 		goto end;
 
+	rsc->bwi_update = BW_HIGH_TO_LOW;
 	for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX && delta_vote; i++) {
 		if (rsc->bw_config.new_ab_vote[i] > rsc->bw_config.ab_vote[i] ||
 		    rsc->bw_config.new_ib_vote[i] > rsc->bw_config.ib_vote[i])
-			bw_increase = true;
+			rsc->bwi_update = BW_LOW_TO_HIGH;
 
 		rsc->bw_config.ab_vote[i] = rsc->bw_config.new_ab_vote[i];
 		rsc->bw_config.ib_vote[i] = rsc->bw_config.new_ib_vote[i];
@@ -1118,13 +1131,16 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 			sde_power_data_bus_set_quota(&rsc->phandle,
 				i, rsc->bw_config.ab_vote[i],
 				rsc->bw_config.ib_vote[i]);
-		rpmh_flush(rsc->rpmh_dev);
+		rpmh_write_sleep_and_wake(rsc->rpmh_dev);
 	}
+
+	if (rsc->version >= SDE_RSC_REV_5 && !delta_vote)
+		rsc->bwi_update = BW_NO_CHANGE;
 
 	if (rsc->hw_ops.bwi_status &&
 	    (rsc->current_state == SDE_RSC_CMD_STATE ||
 	     rsc->current_state == SDE_RSC_VID_STATE))
-		rsc->hw_ops.bwi_status(rsc, bw_increase);
+		rsc->hw_ops.bwi_status(rsc);
 	else if (rsc->hw_ops.tcs_use_ok)
 		rsc->hw_ops.tcs_use_ok(rsc);
 
@@ -1628,6 +1644,28 @@ static void sde_rsc_deinit(struct platform_device *pdev,
 }
 
 /**
+ * sde_rsc_get_io_resources - collect register ranges for the device to
+ *                            perform access control on TUI transition
+ * @io_res:	io resource list
+ * @data:	payload data provided during msm_register_vm_event
+ * Returns:	zero on success
+ */
+static int sde_rsc_get_io_resources(struct msm_io_res *io_res, void *data)
+{
+	int rc = 0;
+	struct sde_rsc_priv *rsc = (struct sde_rsc_priv *)data;
+	struct platform_device *pdev = to_platform_device(rsc->dev);
+
+	rc = msm_dss_get_io_mem(pdev, &io_res->mem);
+	if (rc) {
+		pr_err("failed to get rsc io mem, rc = %d\n", rc);
+		return rc;
+	}
+
+	return 0;
+}
+
+/**
  * sde_rsc_bind - bind rsc device with controlling device
  * @dev:        Pointer to base of platform device
  * @master:     Pointer to container of drm device
@@ -1641,6 +1679,9 @@ static int sde_rsc_bind(struct device *dev,
 	struct sde_rsc_priv *rsc;
 	struct drm_device *drm;
 	struct platform_device *pdev = to_platform_device(dev);
+	struct msm_vm_ops vm_event_ops = {
+		.vm_get_io_resources = sde_rsc_get_io_resources,
+	};
 
 	if (!dev || !pdev || !master) {
 		pr_err("invalid param(s), dev %pK, pdev %pK, master %pK\n",
@@ -1657,9 +1698,12 @@ static int sde_rsc_bind(struct device *dev,
 	}
 
 	sde_dbg_reg_register_base(SDE_RSC_DRV_DBG_NAME, rsc->drv_io.base,
-							rsc->drv_io.len);
-	sde_dbg_reg_register_base(SDE_RSC_WRAPPER_DBG_NAME,
-				rsc->wrapper_io.base, rsc->wrapper_io.len);
+			rsc->drv_io.len, msm_get_phys_addr(pdev, "drv"), SDE_DBG_RSC);
+	sde_dbg_reg_register_base(SDE_RSC_WRAPPER_DBG_NAME, rsc->wrapper_io.base,
+			rsc->wrapper_io.len, msm_get_phys_addr(pdev, "wrapper"), SDE_DBG_RSC);
+
+	msm_register_vm_event(master, dev, &vm_event_ops, (void *)rsc);
+
 	return 0;
 }
 
@@ -1685,6 +1729,8 @@ static void sde_rsc_unbind(struct device *dev,
 		pr_err("invalid display rsc\n");
 		return;
 	}
+
+	msm_unregister_vm_event(master, dev);
 }
 
 static const struct component_ops sde_rsc_comp_ops = {
@@ -1713,16 +1759,27 @@ static int sde_rsc_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, rsc);
 	rsc->dev = &pdev->dev;
-	rsc->hw_reinit = of_property_read_bool(pdev->dev.of_node,
-						"qcom,sde-rsc-need-hw-reinit");
-
 	of_property_read_u32(pdev->dev.of_node, "qcom,sde-rsc-version",
 								&rsc->version);
 
-	if (rsc->version >= SDE_RSC_REV_2)
-		rsc->single_tcs_execution_time = SINGLE_TCS_EXECUTION_TIME_V2;
-	else
+	switch (rsc->version) {
+	case SDE_RSC_REV_1:
 		rsc->single_tcs_execution_time = SINGLE_TCS_EXECUTION_TIME_V1;
+		break;
+	case SDE_RSC_REV_2:
+		rsc->single_tcs_execution_time = SINGLE_TCS_EXECUTION_TIME_V2;
+		break;
+	case SDE_RSC_REV_3:
+		rsc->single_tcs_execution_time = SINGLE_TCS_EXECUTION_TIME_V3;
+		break;
+	case SDE_RSC_REV_4:
+		rsc->single_tcs_execution_time = SINGLE_TCS_EXECUTION_TIME_V4;
+		break;
+	case SDE_RSC_REV_5:
+	default:
+		rsc->single_tcs_execution_time = SINGLE_TCS_EXECUTION_TIME_V5;
+		break;
+	}
 
 	if (rsc->version >= SDE_RSC_REV_3) {
 		rsc->time_slot_0_ns = rsc->single_tcs_execution_time
@@ -1822,7 +1879,6 @@ static int sde_rsc_pm_freeze_late(struct device *dev)
 	struct sde_rsc_priv *rsc = platform_get_drvdata(pdev);
 
 	rsc->need_hwinit = true;
-
 	return 0;
 }
 
@@ -1830,12 +1886,11 @@ static const struct dev_pm_ops sde_rsc_pm_ops = {
 	.freeze_late = sde_rsc_pm_freeze_late,
 };
 
-static int sde_rsc_remove(struct platform_device *pdev)
+static void sde_rsc_remove(struct platform_device *pdev)
 {
 	struct sde_rsc_priv *rsc = platform_get_drvdata(pdev);
 
 	sde_rsc_deinit(pdev, rsc);
-	return 0;
 }
 
 static int sde_rsc_rpmh_probe(struct platform_device *pdev)
@@ -1856,14 +1911,12 @@ static int sde_rsc_rpmh_probe(struct platform_device *pdev)
 	return 0;
 }
 
-int sde_rsc_rpmh_remove(struct platform_device *pdev)
+void sde_rsc_rpmh_remove(struct platform_device *pdev)
 {
 	int i;
 
 	for (i = 0; i < MAX_RSC_COUNT; i++)
 		rpmh_dev[i] = NULL;
-
-	return 0;
 }
 
 static const struct of_device_id dt_match[] = {

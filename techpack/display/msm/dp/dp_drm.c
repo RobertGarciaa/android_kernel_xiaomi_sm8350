@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
  */
 
@@ -41,7 +41,6 @@ void convert_to_drm_mode(const struct dp_display_mode *dp_mode,
 			      dp_mode->timing.v_sync_width;
 	drm_mode->vtotal = drm_mode->vsync_end + dp_mode->timing.v_back_porch;
 
-	drm_mode->vrefresh = dp_mode->timing.refresh_rate;
 	drm_mode->clock = dp_mode->timing.pixel_clk_khz;
 
 	if (dp_mode->timing.h_active_low)
@@ -60,7 +59,8 @@ void convert_to_drm_mode(const struct dp_display_mode *dp_mode,
 	drm_mode_set_name(drm_mode);
 }
 
-static int dp_bridge_attach(struct drm_bridge *dp_bridge)
+static int dp_bridge_attach(struct drm_bridge *dp_bridge,
+				enum drm_bridge_attach_flags flags)
 {
 	struct dp_bridge *bridge = to_dp_bridge(dp_bridge);
 
@@ -150,9 +150,6 @@ static void dp_bridge_enable(struct drm_bridge *drm_bridge)
 	if (rc)
 		DP_ERR("[%d] DP display post enable failed, rc=%d\n",
 		       bridge->id, rc);
-
-	if (dp->is_edp)
-		sde_connector_helper_bridge_enable(bridge->connector);
 }
 
 static void dp_bridge_disable(struct drm_bridge *drm_bridge)
@@ -260,6 +257,8 @@ static void dp_bridge_mode_set(struct drm_bridge *drm_bridge,
 
 	dp->convert_to_dp_mode(dp, bridge->dp_panel, adjusted_mode,
 			&bridge->dp_mode);
+
+	dp->clear_reservation(dp, bridge->dp_panel);
 }
 
 static bool dp_bridge_mode_fixup(struct drm_bridge *drm_bridge,
@@ -293,6 +292,7 @@ static bool dp_bridge_mode_fixup(struct drm_bridge *drm_bridge,
 	dp = bridge->display;
 
 	dp->convert_to_dp_mode(dp, bridge->dp_panel, mode, &dp_mode);
+	dp->clear_reservation(dp, bridge->dp_panel);
 	convert_to_drm_mode(&dp_mode, adjusted_mode);
 end:
 	return ret;
@@ -307,6 +307,47 @@ static const struct drm_bridge_funcs dp_bridge_ops = {
 	.post_disable = dp_bridge_post_disable,
 	.mode_set     = dp_bridge_mode_set,
 };
+
+int dp_connector_add_custom_mode(struct drm_connector *conn, struct dp_display_mode *dp_mode)
+{
+	struct drm_display_mode *m, drm_mode;
+
+	memset(&drm_mode, 0x0, sizeof(drm_mode));
+	convert_to_drm_mode(dp_mode, &drm_mode);
+	m = drm_mode_duplicate(conn->dev, &drm_mode);
+	if (!m) {
+		DP_ERR("failed to add mode %ux%u\n", drm_mode.hdisplay, drm_mode.vdisplay);
+		return 0;
+	}
+	m->width_mm = conn->display_info.width_mm;
+	m->height_mm = conn->display_info.height_mm;
+	drm_mode_probed_add(conn, m);
+
+	return 1;
+}
+
+void init_failsafe_mode(struct dp_display_mode *dp_mode)
+{
+	static const struct dp_panel_info fail_safe = {
+		.h_active = 640,
+		.v_active = 480,
+		.h_back_porch = 48,
+		.h_front_porch = 16,
+		.h_sync_width = 96,
+		.h_active_low = 1,
+		.v_back_porch = 33,
+		.v_front_porch = 10,
+		.v_sync_width = 2,
+		.v_active_low = 1,
+		.h_skew = 0,
+		.refresh_rate = 60,
+		.pixel_clk_khz = 25175,
+		.bpp = 24,
+		.widebus_en = true,
+	};
+
+	memcpy(&dp_mode->timing, &fail_safe, sizeof(fail_safe));
+}
 
 int dp_connector_config_hdr(struct drm_connector *connector, void *display,
 	struct sde_connector_state *c_state)
@@ -329,27 +370,6 @@ int dp_connector_config_hdr(struct drm_connector *connector, void *display,
 			c_state->dyn_hdr_meta.dynamic_hdr_update);
 }
 
-int dp_connector_set_backlight(struct drm_connector *connector,
-	void *display, u32 bl_lvl)
-{
-	struct dp_display *dp_display = display;
-	struct sde_connector *sde_conn;
-
-	if (!dp_display || !connector) {
-		DP_ERR("invalid dp display\n");
-		return -EINVAL;
-	}
-
-	sde_conn = to_sde_connector(connector);
-	if (!sde_conn->drv_panel) {
-		DP_ERR("invalid dp panel\n");
-		return -EINVAL;
-	}
-
-	return dp_display->set_backlight(dp_display,
-		sde_conn->drv_panel, bl_lvl);
-}
-
 int dp_connector_set_colorspace(struct drm_connector *connector,
 	void *display)
 {
@@ -361,7 +381,7 @@ int dp_connector_set_colorspace(struct drm_connector *connector,
 
 	sde_conn = to_sde_connector(connector);
 	if (!sde_conn->drv_panel) {
-		DP_ERR("invalid dp panel\n");
+		pr_err("invalid dp panel\n");
 		return -EINVAL;
 	}
 
@@ -371,7 +391,7 @@ int dp_connector_set_colorspace(struct drm_connector *connector,
 
 int dp_connector_post_init(struct drm_connector *connector, void *display)
 {
-	int rc;
+	int rc = 0;
 	struct dp_display *dp_display = display;
 	struct sde_connector *sde_conn;
 
@@ -381,13 +401,17 @@ int dp_connector_post_init(struct drm_connector *connector, void *display)
 	dp_display->base_connector = connector;
 	dp_display->bridge->connector = connector;
 
+	sde_conn = to_sde_connector(connector);
+
+	if (sde_conn->capabilities & BIT(8))
+		goto end;
+
 	if (dp_display->post_init) {
 		rc = dp_display->post_init(dp_display);
 		if (rc)
 			goto end;
 	}
 
-	sde_conn = to_sde_connector(connector);
 	dp_display->bridge->dp_panel = sde_conn->drv_panel;
 
 	rc = dp_mst_init(dp_display);
@@ -401,6 +425,7 @@ end:
 
 int dp_connector_get_mode_info(struct drm_connector *connector,
 		const struct drm_display_mode *drm_mode,
+		struct msm_sub_mode *sub_mode,
 		struct msm_mode_info *mode_info,
 		void *display, const struct msm_resource_caps_info *avail_res)
 {
@@ -413,7 +438,8 @@ int dp_connector_get_mode_info(struct drm_connector *connector,
 	struct dp_display *dp_disp = display;
 	struct msm_drm_private *priv;
 	struct msm_resource_caps_info avail_dp_res;
-	int rc = 0;
+	int rc = 0, active_stream_count;
+	bool mst_cap = false;
 
 	if (!drm_mode || !mode_info || !avail_res ||
 			!avail_res->max_mixer_width || !connector || !display ||
@@ -444,17 +470,43 @@ int dp_connector_get_mode_info(struct drm_connector *connector,
 		return rc;
 	}
 
+	mst_cap = dp_panel->read_mst_cap(dp_panel);
+	active_stream_count = dp_disp->get_active_stream_count(dp_disp);
+
+	if (mst_cap && dp_disp->dp_mst_lm_merge_enable && avail_res->num_lm) {
+		if (avail_res->num_lm == 1) {
+			/* if only 1 lm is available, assign it */
+			topology->num_lm = 1;
+		} else {
+			if (active_stream_count) {
+				/* no streams left, assign from available lm */
+				topology->num_lm = min(topology->num_lm,
+							avail_res->num_lm);
+			} else {
+				/* keep at least 1 lm for second stream, assign from rest */
+				topology->num_lm = min(topology->num_lm,
+							avail_res->num_lm - 1);
+			}
+		}
+	}
+
+	/* reset dp connector lm_mask for every connection event and
+	 * this will get re-populated in resource manager based on
+	 * resolution and topology of dp display.
+	 */
+	sde_conn->lm_mask = 0;
+
 	topology->num_enc = no_enc;
 	topology->num_intf = single_intf;
 
-	mode_info->frame_rate = drm_mode->vrefresh;
+	mode_info->frame_rate = drm_mode_vrefresh(drm_mode);
 	mode_info->vtotal = drm_mode->vtotal;
 
 	mode_info->wide_bus_en = dp_panel->widebus_en;
 
 	dp_disp->convert_to_dp_mode(dp_disp, dp_panel, drm_mode, &dp_mode);
 
-	if (dp_mode.timing.comp_info.comp_ratio > 1) {
+	if (dp_mode.timing.comp_info.enabled) {
 		memcpy(&mode_info->comp_info,
 			&dp_mode.timing.comp_info,
 			sizeof(mode_info->comp_info));
@@ -470,8 +522,6 @@ int dp_connector_get_info(struct drm_connector *connector,
 		struct msm_display_info *info, void *data)
 {
 	struct dp_display *display = data;
-	const char *display_type = NULL;
-	u32 conn_disp_type = SDE_CONNECTOR_PRIMARY;
 
 	if (!info || !display || !display->drm_dev) {
 		DP_ERR("invalid params\n");
@@ -480,30 +530,12 @@ int dp_connector_get_info(struct drm_connector *connector,
 
 	info->intf_type = DRM_MODE_CONNECTOR_DisplayPort;
 
-	display->get_display_type(display, &display_type);
-	if (display_type) {
-		if (!strcmp(display_type, "primary"))
-			conn_disp_type = SDE_CONNECTOR_PRIMARY;
-		else if (!strcmp(display_type, "secondary"))
-			conn_disp_type = SDE_CONNECTOR_SECONDARY;
-	}
-
 	info->num_of_h_tiles = 1;
 	info->h_tile_instance[0] = 0;
 	info->is_connected = display->is_sst_connected;
 	info->curr_panel_mode = MSM_DISPLAY_VIDEO_MODE;
-	info->capabilities = MSM_DISPLAY_CAP_VID_MODE | MSM_DISPLAY_CAP_EDID;
-
-	if (display && display->is_edp) {
-		info->intf_type = DRM_MODE_CONNECTOR_eDP;
-		info->display_type = conn_disp_type;
-		if (display->ext_hpd_en)
-			info->capabilities |= MSM_DISPLAY_CAP_HOT_PLUG;
-		else
-			info->is_connected = true;
-	} else {
-		info->capabilities |= MSM_DISPLAY_CAP_HOT_PLUG;
-	}
+	info->capabilities = MSM_DISPLAY_CAP_VID_MODE | MSM_DISPLAY_CAP_EDID |
+		MSM_DISPLAY_CAP_HOT_PLUG;
 
 	return 0;
 }
@@ -514,13 +546,11 @@ enum drm_connector_status dp_connector_detect(struct drm_connector *conn,
 {
 	enum drm_connector_status status = connector_status_unknown;
 	struct msm_display_info info;
-	struct dp_display *dp_disp;
 	int rc;
 
 	if (!conn || !display)
 		return status;
 
-	dp_disp = display;
 	/* get display dp_info */
 	memset(&info, 0x0, sizeof(info));
 	rc = dp_connector_get_info(conn, &info, display);
@@ -529,18 +559,12 @@ enum drm_connector_status dp_connector_detect(struct drm_connector *conn,
 		return connector_status_disconnected;
 	}
 
-	if (info.capabilities & MSM_DISPLAY_CAP_HOT_PLUG) {
+	if (info.capabilities & MSM_DISPLAY_CAP_HOT_PLUG)
 		status = (info.is_connected ? connector_status_connected :
 					      connector_status_disconnected);
-	} else {
+	else
 		status = connector_status_connected;
 
-		rc = dp_disp->edp_detect(dp_disp);
-		if (rc) {
-			DP_ERR("error in turning on panel power sequence rc:%d\n", rc);
-			return connector_status_unknown;
-		}
-	}
 	conn->display_info.width_mm = info.width_mm;
 	conn->display_info.height_mm = info.height_mm;
 
@@ -601,7 +625,6 @@ int dp_connector_get_modes(struct drm_connector *connector,
 	int rc = 0;
 	struct dp_display *dp;
 	struct dp_display_mode *dp_mode = NULL;
-	struct drm_display_mode *m, drm_mode;
 	struct sde_connector *sde_conn;
 
 	if (!connector || !display)
@@ -621,25 +644,19 @@ int dp_connector_get_modes(struct drm_connector *connector,
 
 	/* pluggable case assumes EDID is read when HPD */
 	if (dp->is_sst_connected) {
+		/*
+		 * 1. for test request, rc = 1, and dp_mode will have test mode populated
+		 * 2. During normal operation, dp_mode will be untouched
+		 *    a. if mode query succeeds rc >= 0, valid modes will be added to connector
+		 *    b. if edid read failed, then connector mode list will be empty and rc <= 0
+		 */
 		rc = dp->get_modes(dp, sde_conn->drv_panel, dp_mode);
-		if (!rc)
-			DP_ERR("failed to get DP sink modes, rc=%d\n", rc);
-
-		if (dp_mode->timing.pixel_clk_khz) { /* valid DP mode */
-			memset(&drm_mode, 0x0, sizeof(drm_mode));
-			convert_to_drm_mode(dp_mode, &drm_mode);
-			m = drm_mode_duplicate(connector->dev, &drm_mode);
-			if (!m) {
-				DP_ERR("failed to add mode %ux%u\n",
-				       drm_mode.hdisplay,
-				       drm_mode.vdisplay);
-				kfree(dp_mode);
-				return 0;
-			}
-			m->width_mm = connector->display_info.width_mm;
-			m->height_mm = connector->display_info.height_mm;
-			drm_mode_probed_add(connector, m);
+		if (!rc) {
+			DP_WARN("failed to get DP sink modes, adding failsafe");
+			init_failsafe_mode(dp_mode);
 		}
+		if (dp_mode->timing.pixel_clk_khz) /* valid DP mode */
+			rc = dp_connector_add_custom_mode(connector, dp_mode);
 	} else {
 		DP_ERR("No sink connected\n");
 	}
@@ -656,9 +673,6 @@ int dp_connector_set_info_blob(struct drm_connector *connector,
 
 	dp_display->get_display_type(dp_display, &display_type);
 	sde_kms_info_add_keystr(info, "display type", display_type);
-
-        if((dp_display->is_edp) && (dp_display->ext_hpd_en))
-	        sde_kms_info_add_keystr(info, "ext bridge hpd support", "true");
 
 	return 0;
 }
@@ -685,7 +699,7 @@ int dp_drm_bridge_init(void *data, struct drm_encoder *encoder,
 
 	priv = dev->dev_private;
 
-	rc = drm_bridge_attach(encoder, &bridge->base, NULL);
+	rc = drm_bridge_attach(encoder, &bridge->base, NULL, 0);
 	if (rc) {
 		DP_ERR("failed to attach bridge, rc=%d\n", rc);
 		goto error_free_bridge;
@@ -694,10 +708,9 @@ int dp_drm_bridge_init(void *data, struct drm_encoder *encoder,
 	rc = display->request_irq(display);
 	if (rc) {
 		DP_ERR("request_irq failed, rc=%d\n", rc);
-		goto error;
+		goto error_free_bridge;
 	}
 
-	encoder->bridge = &bridge->base;
 	priv->bridges[priv->num_bridges++] = &bridge->base;
 	display->bridge = bridge;
 	display->max_mixer_count = max_mixer_count;
@@ -715,20 +728,18 @@ void dp_drm_bridge_deinit(void *data)
 	struct dp_display *display = data;
 	struct dp_bridge *bridge = display->bridge;
 
-	if (bridge && bridge->base.encoder)
-		bridge->base.encoder->bridge = NULL;
-
 	kfree(bridge);
 }
 
 enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
-		struct drm_display_mode *mode, void *display,
+		const struct drm_display_mode *mode, void *display,
 		const struct msm_resource_caps_info *avail_res)
 {
-	int rc = 0;
+	int rc = 0, vrefresh;
 	struct dp_display *dp_disp;
 	struct sde_connector *sde_conn;
 	struct msm_resource_caps_info avail_dp_res;
+	struct dp_panel *dp_panel;
 
 	if (!mode || !display || !connector) {
 		DP_ERR("invalid params\n");
@@ -742,7 +753,9 @@ enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
 	}
 
 	dp_disp = display;
-	mode->vrefresh = drm_mode_vrefresh(mode);
+	dp_panel = sde_conn->drv_panel;
+
+	vrefresh = drm_mode_vrefresh(mode);
 
 	rc = dp_disp->get_available_dp_resources(dp_disp, avail_res,
 			&avail_dp_res);
@@ -751,6 +764,17 @@ enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
 		return MODE_ERROR;
 	}
 
+	/* As per spec, failsafe mode should always be present */
+	if ((mode->hdisplay == 640) && (mode->vdisplay == 480) && (mode->clock == 25175))
+		goto validate_mode;
+
+	if (dp_panel->mode_override && (mode->hdisplay != dp_panel->hdisplay ||
+			mode->vdisplay != dp_panel->vdisplay ||
+			vrefresh != dp_panel->vrefresh ||
+			mode->picture_aspect_ratio != dp_panel->aspect_ratio))
+		return MODE_BAD;
+
+validate_mode:
 	return dp_disp->validate_mode(dp_disp, sde_conn->drv_panel,
 			mode, &avail_dp_res);
 }

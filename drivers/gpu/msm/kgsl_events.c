@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2011-2019, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022, 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2011-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/debugfs.h>
@@ -9,6 +9,7 @@
 
 #include "kgsl_debugfs.h"
 #include "kgsl_device.h"
+#include "kgsl_eventlog.h"
 #include "kgsl_trace.h"
 
 /*
@@ -39,6 +40,9 @@ static void _kgsl_event_worker(struct kthread_work *work)
 
 	trace_kgsl_fire_event(id, event->timestamp, event->result,
 		jiffies - event->created, event->func);
+
+	log_kgsl_fire_event(id, event->timestamp, event->result,
+		jiffies - event->created);
 
 	event->func(event->device, event->group, event->priv, event->result);
 
@@ -76,7 +80,7 @@ static void _process_event_group(struct kgsl_device *device,
 	context = group->context;
 
 	/*
-	 * Sanity check to be sure that we we aren't racing with the context
+	 * Sanity check to be sure that we aren't racing with the context
 	 * getting destroyed
 	 */
 	if (WARN_ON(context != NULL && !_kgsl_context_get(context)))
@@ -186,8 +190,10 @@ void kgsl_cancel_event(struct kgsl_device *device,
 
 	list_for_each_entry_safe(event, tmp, &group->events, node) {
 		if (timestamp == event->timestamp && func == event->func &&
-			event->priv == priv)
+			event->priv == priv) {
 			signal_event(device, event, KGSL_EVENT_CANCELLED);
+			break;
+		}
 	}
 
 	spin_unlock(&group->lock);
@@ -373,7 +379,7 @@ static void events_debugfs_print_group(struct seq_file *s,
 	spin_unlock(&group->lock);
 }
 
-static int events_debugfs_print(struct seq_file *s, void *unused)
+static int events_show(struct seq_file *s, void *unused)
 {
 	struct kgsl_device *device = s->private;
 	struct kgsl_event_group *group;
@@ -391,17 +397,7 @@ static int events_debugfs_print(struct seq_file *s, void *unused)
 	return 0;
 }
 
-static int events_debugfs_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, events_debugfs_print, inode->i_private);
-}
-
-static const struct file_operations events_fops = {
-	.open = events_debugfs_open,
-	.read = seq_read,
-	.llseek = seq_lseek,
-	.release = single_release,
-};
+DEFINE_SHOW_ATTRIBUTE(events);
 
 void kgsl_device_events_remove(struct kgsl_device *device)
 {

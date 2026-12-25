@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+ *
+ * Copyright (c) 2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include "ipa_i.h"
 #include <linux/if_ether.h>
 #include <linux/log2.h>
 #include <linux/debugfs.h>
-#include <linux/ipa_wigig.h>
+#include "ipa_wigig.h"
 
 #define IPA_WIGIG_DESC_RING_EL_SIZE	32
 #define IPA_WIGIG_STATUS_RING_EL_SIZE	16
@@ -82,6 +84,17 @@ int ipa3_wigig_init_i(void)
 	IPADBG("\n");
 
 	ipa3_uc_register_ready_cb(&uc_loaded_notifier);
+
+	IPADBG("exit\n");
+
+	return 0;
+}
+
+int ipa3_wigig_deinit_i(void)
+{
+	IPADBG("\n");
+
+	ipa3_uc_unregister_ready_cb(&uc_loaded_notifier);
 
 	IPADBG("exit\n");
 
@@ -674,9 +687,9 @@ static int ipa3_wigig_config_gsi(bool Rx,
 	memset(&gsi_scratch, 0, sizeof(gsi_scratch));
 
 	if (Rx)
-		channel_props.dir = GSI_CHAN_DIR_TO_GSI;
+		channel_props.dir = CHAN_DIR_TO_GSI;
 	else
-		channel_props.dir = GSI_CHAN_DIR_FROM_GSI;
+		channel_props.dir = CHAN_DIR_FROM_GSI;
 
 	channel_props.re_size = GSI_CHAN_RE_SIZE_16B;
 	channel_props.prot = GSI_CHAN_PROT_11AD;
@@ -888,13 +901,13 @@ static int ipa3_wigig_config_uc(bool init,
 			(struct IpaHwOffloadSetUpCmdData_t_v4_0 *)cmd.base;
 
 		cmd_data->protocol = IPA_HW_PROTOCOL_11ad;
-		cmd_data->SetupCh_params.W11AdSetupCh_params.dir =
+		cmd_data->SetupCh_params.w11ad_params.dir =
 			Rx ? W11AD_RX : W11AD_TX;
-		cmd_data->SetupCh_params.W11AdSetupCh_params.gsi_ch = gsi_ch;
-		cmd_data->SetupCh_params.W11AdSetupCh_params.wifi_ch = wifi_ch;
-		cmd_data->SetupCh_params.W11AdSetupCh_params.wifi_hp_addr_msb =
+		cmd_data->SetupCh_params.w11ad_params.gsi_ch = gsi_ch;
+		cmd_data->SetupCh_params.w11ad_params.wifi_ch = wifi_ch;
+		cmd_data->SetupCh_params.w11ad_params.wifi_hp_addr_msb =
 			IPA_WIGIG_MSB(HWHEAD);
-		cmd_data->SetupCh_params.W11AdSetupCh_params.wifi_hp_addr_lsb =
+		cmd_data->SetupCh_params.w11ad_params.wifi_hp_addr_lsb =
 			IPA_WIGIG_LSB(HWHEAD);
 		command = IPA_CPU_2_HW_CMD_OFFLOAD_CHANNEL_SET_UP;
 
@@ -913,8 +926,8 @@ static int ipa3_wigig_config_uc(bool init,
 			(struct IpaHwOffloadCommonChCmdData_t_v4_0 *)cmd.base;
 
 		cmd_data->protocol = IPA_HW_PROTOCOL_11ad;
-		cmd_data->CommonCh_params.W11AdCommonCh_params.gsi_ch = gsi_ch;
-		command = IPA_CPU_2_HW_CMD_OFFLOAD_TEAR_DOWN;
+		cmd_data->CommonCh_params.w11ad_params.gsi_ch = gsi_ch;
+		command = IPA_CPU_2_HW_CMD_OFFLOAD_CHANNEL_TEAR_DOWN;
 	}
 
 	IPA_ACTIVE_CLIENTS_INC_SIMPLE();
@@ -959,7 +972,7 @@ int ipa3_conn_wigig_rx_pipe_i(void *in, struct ipa_wigig_conn_out_params *out,
 
 	ipa_ep_idx = ipa_get_ep_mapping(rx_client);
 	if (ipa_ep_idx == IPA_EP_NOT_ALLOCATED ||
-		ipa_ep_idx >= IPA3_MAX_NUM_PIPES) {
+		ipa_ep_idx >= ipa3_get_max_num_pipes()) {
 		IPAERR("fail to get ep (IPA_CLIENT_WIGIG_PROD) %d.\n",
 			ipa_ep_idx);
 		return -EFAULT;
@@ -977,7 +990,7 @@ int ipa3_conn_wigig_rx_pipe_i(void *in, struct ipa_wigig_conn_out_params *out,
 		return -EFAULT;
 	}
 
-	ep_gsi = ipa3_get_gsi_ep_info(rx_client);
+	ep_gsi = ipa_get_gsi_ep_info(rx_client);
 	if (!ep_gsi) {
 		IPAERR("Failed getting GSI EP info for client=%d\n",
 			rx_client);
@@ -1253,7 +1266,7 @@ int ipa3_conn_wigig_client_i(void *in,
 
 	ipa_ep_idx = ipa_get_ep_mapping(tx_client);
 	if (ipa_ep_idx == IPA_EP_NOT_ALLOCATED ||
-		ipa_ep_idx >= IPA3_MAX_NUM_PIPES) {
+		ipa_ep_idx >= ipa3_get_max_num_pipes()) {
 		IPAERR("fail to get ep (%d) %d.\n",
 			tx_client, ipa_ep_idx);
 		return -EFAULT;
@@ -1271,7 +1284,7 @@ int ipa3_conn_wigig_client_i(void *in,
 		return -EFAULT;
 	}
 
-	ep_gsi = ipa3_get_gsi_ep_info(tx_client);
+	ep_gsi = ipa_get_gsi_ep_info(tx_client);
 	if (!ep_gsi) {
 		IPAERR("Failed getting GSI EP info for client=%d\n",
 			tx_client);
@@ -1393,7 +1406,7 @@ int ipa3_disconn_wigig_pipe_i(enum ipa_client_type client,
 
 	ipa_ep_idx = ipa_get_ep_mapping(client);
 	if (ipa_ep_idx == IPA_EP_NOT_ALLOCATED ||
-		ipa_ep_idx >= IPA3_MAX_NUM_PIPES) {
+		ipa_ep_idx >= ipa3_get_max_num_pipes()) {
 		IPAERR("fail to get ep (%d) %d.\n",
 			client, ipa_ep_idx);
 		return -EFAULT;
@@ -1405,7 +1418,7 @@ int ipa3_disconn_wigig_pipe_i(enum ipa_client_type client,
 		return -EFAULT;
 	}
 
-	ep_gsi = ipa3_get_gsi_ep_info(client);
+	ep_gsi = ipa_get_gsi_ep_info(client);
 	if (!ep_gsi) {
 		IPAERR("Failed getting GSI EP info for client=%d\n",
 			client);
@@ -1661,7 +1674,7 @@ int ipa3_enable_wigig_pipe_i(enum ipa_client_type client)
 
 	ipa_ep_idx = ipa_get_ep_mapping(client);
 	if (ipa_ep_idx == IPA_EP_NOT_ALLOCATED ||
-		ipa_ep_idx >= IPA3_MAX_NUM_PIPES) {
+		ipa_ep_idx >= ipa3_get_max_num_pipes()) {
 		IPAERR("fail to get ep (%d) %d.\n",
 			client, ipa_ep_idx);
 		return -EFAULT;
@@ -1687,7 +1700,7 @@ int ipa3_enable_wigig_pipe_i(enum ipa_client_type client)
 		goto fail_enable_datapath;
 
 	memset(&ep_cfg_ctrl, 0, sizeof(struct ipa_ep_cfg_ctrl));
-	ipa3_cfg_ep_ctrl(ipa_ep_idx, &ep_cfg_ctrl);
+	ipa_cfg_ep_ctrl(ipa_ep_idx, &ep_cfg_ctrl);
 
 	/* ring the event db (outside the ring boundary)*/
 	val = ep->gsi_mem_info.evt_ring_base_addr +
@@ -1747,7 +1760,7 @@ int ipa3_enable_wigig_pipe_i(enum ipa_client_type client)
 	return 0;
 
 fail_ring_ch:
-	res = ipa3_stop_gsi_channel(ipa_ep_idx);
+	res = ipa_stop_gsi_channel(ipa_ep_idx);
 	if (res != 0 && res != -GSI_STATUS_AGAIN &&
 		res != -GSI_STATUS_TIMED_OUT) {
 		IPAERR("failed to stop channel res = %d\n", res);
@@ -1778,18 +1791,18 @@ int ipa3_disable_wigig_pipe_i(enum ipa_client_type client)
 	struct ipa_ep_cfg_ctrl ep_cfg_ctrl;
 	bool disable_force_clear = false;
 	u32 source_pipe_bitmask = 0;
+	u32 source_pipe_reg_idx = 0;
 	int retry_cnt = 0;
 
 	IPADBG("\n");
 
 	ipa_ep_idx = ipa_get_ep_mapping(client);
-	if (ipa_ep_idx == IPA_EP_NOT_ALLOCATED ||
-		ipa_ep_idx >= IPA3_MAX_NUM_PIPES) {
+	if (ipa_ep_idx == IPA_EP_NOT_ALLOCATED) {
 		IPAERR("fail to get ep (%d) %d.\n",
 			client, ipa_ep_idx);
 		return -EFAULT;
 	}
-	if (ipa_ep_idx >= IPA3_MAX_NUM_PIPES) {
+	if (ipa_ep_idx >= ipa3_get_max_num_pipes()) {
 		IPAERR("ep %d out of range.\n", ipa_ep_idx);
 		return -EFAULT;
 	}
@@ -1810,9 +1823,11 @@ int ipa3_disable_wigig_pipe_i(enum ipa_client_type client)
 
 	IPADBG("pipe %d\n", ipa_ep_idx);
 	if (IPA_CLIENT_IS_PROD(ep->client)) {
-		source_pipe_bitmask = 1 << ipa_ep_idx;
+		source_pipe_bitmask = ipahal_get_ep_bit(ipa_ep_idx);
+		source_pipe_reg_idx = ipahal_get_ep_reg_idx(ipa_ep_idx);
 		res = ipa3_enable_force_clear(ipa_ep_idx,
-				false, source_pipe_bitmask);
+				false, source_pipe_bitmask,
+						source_pipe_reg_idx);
 		if (res) {
 			/*
 			 * assuming here modem SSR, AP can remove
@@ -1835,7 +1850,7 @@ int ipa3_disable_wigig_pipe_i(enum ipa_client_type client)
 		}
 	}
 retry_gsi_stop:
-	res = ipa3_stop_gsi_channel(ipa_ep_idx);
+	res = ipa_stop_gsi_channel(ipa_ep_idx);
 	if (res != 0 && res != -GSI_STATUS_AGAIN &&
 		res != -GSI_STATUS_TIMED_OUT) {
 		IPAERR("failed to stop channel res = %d\n", res);
@@ -1870,7 +1885,7 @@ retry_gsi_stop:
 	if (IPA_CLIENT_IS_PROD(ep->client)) {
 		memset(&ep_cfg_ctrl, 0, sizeof(struct ipa_ep_cfg_ctrl));
 		ep_cfg_ctrl.ipa_ep_delay = true;
-		ipa3_cfg_ep_ctrl(ipa_ep_idx, &ep_cfg_ctrl);
+		ipa_cfg_ep_ctrl(ipa_ep_idx, &ep_cfg_ctrl);
 	}
 
 	ep->gsi_offload_state &= ~IPA_WIGIG_ENABLED;
@@ -1904,7 +1919,7 @@ int ipa_wigig_send_wlan_msg(enum ipa_wlan_event msg_type,
 	wlan_msg = kzalloc(sizeof(*wlan_msg), GFP_KERNEL);
 	if (wlan_msg == NULL)
 		return -ENOMEM;
-	strlcpy(wlan_msg->name, netdev_name, IPA_RESOURCE_NAME_MAX);
+	strscpy(wlan_msg->name, netdev_name, IPA_RESOURCE_NAME_MAX);
 	memcpy(wlan_msg->mac_addr, mac, IPA_MAC_ADDR_SIZE);
 	msg_meta.msg_len = sizeof(struct ipa_wlan_msg);
 	msg_meta.msg_type = msg_type;
@@ -1932,7 +1947,7 @@ int ipa_wigig_send_msg(int msg_type,
 	wigig_msg = kzalloc(sizeof(struct ipa_wigig_msg), GFP_KERNEL);
 	if (wigig_msg == NULL)
 		return -ENOMEM;
-	strlcpy(wigig_msg->name, netdev_name, IPA_RESOURCE_NAME_MAX);
+	strscpy(wigig_msg->name, netdev_name, IPA_RESOURCE_NAME_MAX);
 	memcpy(wigig_msg->client_mac_addr, mac, IPA_MAC_ADDR_SIZE);
 	if (msg_type == WIGIG_CLIENT_CONNECT)
 		wigig_msg->u.ipa_client = client;
@@ -1958,7 +1973,6 @@ int ipa3_wigig_init_debugfs_i(struct dentry *parent) { return 0; }
 int ipa3_wigig_init_debugfs_i(struct dentry *parent)
 {
 	const mode_t read_write_mode = 0664;
-	struct dentry *file = NULL;
 	struct dentry *dent;
 
 	dent = debugfs_create_dir("ipa_wigig", parent);
@@ -1969,38 +1983,18 @@ int ipa3_wigig_init_debugfs_i(struct dentry *parent)
 
 	wigig_dent = dent;
 
-	file = debugfs_create_u8("modc", read_write_mode, dent,
+	debugfs_create_u8("modc", read_write_mode, dent,
 		&int_modc);
-	if (IS_ERR_OR_NULL(file)) {
-		IPAERR("fail to create file modc\n");
-		goto fail;
-	}
 
-	file = debugfs_create_u16("modt", read_write_mode, dent,
+	debugfs_create_u16("modt", read_write_mode, dent,
 		&int_modt);
-	if (IS_ERR_OR_NULL(file)) {
-		IPAERR("fail to create file modt\n");
-		goto fail;
-	}
 
-	file = debugfs_create_u8("rx_mod_th", read_write_mode, dent,
+	debugfs_create_u8("rx_mod_th", read_write_mode, dent,
 		&rx_hwtail_mod_threshold);
-	if (IS_ERR_OR_NULL(file)) {
-		IPAERR("fail to create file rx_mod_th\n");
-		goto fail;
-	}
 
-	file = debugfs_create_u8("tx_mod_th", read_write_mode, dent,
+	debugfs_create_u8("tx_mod_th", read_write_mode, dent,
 		&tx_hwtail_mod_threshold);
-	if (IS_ERR_OR_NULL(file)) {
-		IPAERR("fail to create file tx_mod_th\n");
-		goto fail;
-	}
 
 	return 0;
-fail:
-	debugfs_remove_recursive(dent);
-	wigig_dent = NULL;
-	return -EFAULT;
 }
 #endif

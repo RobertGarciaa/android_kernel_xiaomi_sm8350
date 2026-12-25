@@ -5,8 +5,8 @@
 #ifndef __KGSL_COMPAT_H
 #define __KGSL_COMPAT_H
 
-#include <uapi/linux/msm_kgsl.h>
 #include <linux/compat.h>
+#include <uapi/linux/msm_kgsl.h>
 
 #ifdef CONFIG_COMPAT
 

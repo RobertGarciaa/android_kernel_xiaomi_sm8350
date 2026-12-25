@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (c) 2014-2021, The Linux Foundation. All rights reserved.*/
+/* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries. */
 
 #ifndef __MSM_PCIE_H
 #define __MSM_PCIE_H
@@ -13,6 +13,7 @@ enum msm_pcie_config {
 	MSM_PCIE_CONFIG_NO_RECOVERY = BIT(1),
 	MSM_PCIE_CONFIG_NO_L1SS_TO = BIT(2),
 	MSM_PCIE_CONFIG_NO_DRV_PC = BIT(3),
+	MSM_PCIE_CONFIG_FORCE_SUSP = BIT(4),
 };
 
 enum msm_pcie_pm_opt {
@@ -23,6 +24,7 @@ enum msm_pcie_pm_opt {
 	MSM_PCIE_ENABLE_PC,
 	MSM_PCIE_HANDLE_LINKDOWN,
 	MSM_PCIE_DRV_PC_CTRL,
+	MSM_PCIE_ENABLE_ASPM,
 };
 
 enum msm_pcie_event {
@@ -62,6 +64,7 @@ struct msm_pcie_register_event {
 void msm_msi_config_access(struct irq_domain *domain, bool allow);
 void msm_msi_config(struct irq_domain *domain);
 int msm_msi_init(struct device *dev);
+void msm_msi_deinit(struct device *dev);
 
 #if IS_ENABLED(CONFIG_PCI_MSM)
 
@@ -70,6 +73,7 @@ int msm_msi_init(struct device *dev);
  * link up with
  * @rc_idx:		root complex port number that endpoint is connected to
  * @target_link_speed:	new target link speed PCIe can link up with
+ * @force:		override DT specified link speed
  *
  * Provide PCIe clients the option to control upper bound of GEN speed PCIe
  * can link up with. Clients may choose only GEN speed within root complex's
@@ -81,7 +85,8 @@ int msm_msi_init(struct device *dev);
  *
  * Return 0 on success, negative value on error
  */
-int msm_pcie_set_target_link_speed(u32 rc_idx, u32 target_link_speed);
+int msm_pcie_set_target_link_speed(u32 rc_idx, u32 target_link_speed,
+				   bool force);
 
 /**
  * msm_pcie_allow_l1 - allow PCIe link to re-enter L1
@@ -89,8 +94,10 @@ int msm_pcie_set_target_link_speed(u32 rc_idx, u32 target_link_speed);
  *
  * This function gives PCIe clients the control to allow the link to re-enter
  * L1. Should only be used after msm_pcie_prevent_l1 has been called.
+ *
+ * Return 0 on success, negative value on error
  */
-void msm_pcie_allow_l1(struct pci_dev *pci_dev);
+int msm_pcie_allow_l1(struct pci_dev *pci_dev);
 
 /**
  * msm_pcie_prevent_l1 - keeps PCIe link out of L1
@@ -184,6 +191,16 @@ int msm_pcie_deregister_event(struct msm_pcie_register_event *reg);
  */
 int msm_pcie_enumerate(u32 rc_idx);
 
+/**
+ * msm_pcie_deenumerate - deenumerates the Endpoints.
+ * @rc_idx:	RC that Endpoints connect to.
+ *
+ * This function de-enumerates Endpoints connected to RC.
+ *
+ * Return: 0 on success, negative value on error
+ */
+int msm_pcie_deenumerate(u32 rc_idx);
+
 /*
  * msm_pcie_debug_info - run a PCIe specific debug testcase.
  * @dev:	pci device structure
@@ -223,6 +240,17 @@ int msm_pcie_reg_dump(struct pci_dev *pci_dev, u8 *buff, u32 len);
  */
 int msm_pcie_dsp_link_control(struct pci_dev *pci_dev,
 				    bool link_enable);
+
+/*
+ * msm_pcie_fmd_enable - deassert perst and enable FMD bit
+ * @pci_dev:	pci device structure
+ *
+ * This function will de-assert PERST if PERST is already in assert state
+ * and set fmd_enable  bit, after that no further perst assert/de-assert
+ * are allowed.
+ */
+int msm_pcie_fmd_enable(struct pci_dev *pci_dev);
+
 #else /* !CONFIG_PCI_MSM */
 static inline int msm_pcie_pm_control(enum msm_pcie_pm_opt pm_opt, u32 busnr,
 			void *user, void *data, u32 options)
@@ -236,12 +264,16 @@ static inline int msm_pcie_set_target_link_speed(u32 rc_idx,
 	return -ENODEV;
 }
 
-static inline void msm_pcie_allow_l1(struct pci_dev *pci_dev)
+static inline int msm_pcie_allow_l1(struct pci_dev *pci_dev)
 {
+	return -ENODEV;
 }
 
 static inline int msm_pcie_prevent_l1(struct pci_dev *pci_dev)
 {
+#if IS_ENABLED(CONFIG_PCIE_QCOM_ECAM)
+	return 0;
+#endif
 	return -ENODEV;
 }
 
@@ -270,6 +302,11 @@ static inline int msm_pcie_enumerate(u32 rc_idx)
 	return -ENODEV;
 }
 
+static inline int msm_pcie_deenumerate(u32 rc_idx)
+{
+	return -ENODEV;
+}
+
 static inline int msm_pcie_debug_info(struct pci_dev *dev, u32 option, u32 base,
 			u32 offset, u32 mask, u32 value)
 {
@@ -283,6 +320,11 @@ static inline int msm_pcie_reg_dump(struct pci_dev *pci_dev, u8 *buff, u32 len)
 
 static inline int msm_pcie_dsp_link_control(struct pci_dev *pci_dev,
 						  bool link_enable)
+{
+	return -ENODEV;
+}
+
+static inline int msm_pcie_fmd_enable(struct pci_dev *pci_dev)
 {
 	return -ENODEV;
 }

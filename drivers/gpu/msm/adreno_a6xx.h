@@ -1,25 +1,33 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _ADRENO_A6XX_H_
 #define _ADRENO_A6XX_H_
 
 #include <linux/delay.h>
-#include <linux/iopoll.h>
 
 #include "a6xx_reg.h"
 #include "adreno_a6xx_gmu.h"
 #include "adreno_a6xx_rgmu.h"
 
-/* Snapshot section size of each CP preemption record for A6XX  */
-#define A6XX_SNAPSHOT_CP_CTXRECORD_SIZE_IN_BYTES (64 * 1024)
-
 extern const struct adreno_power_ops a6xx_gmu_power_ops;
 extern const struct adreno_power_ops a6xx_rgmu_power_ops;
 extern const struct adreno_power_ops a630_gmu_power_ops;
 extern const struct adreno_power_ops a6xx_hwsched_power_ops;
+
+struct a6xx_gpudev {
+	struct adreno_gpudev base;
+	int (*hfi_probe)(struct adreno_device *adreno_dev);
+	void (*hfi_remove)(struct adreno_device *adreno_dev);
+	void (*handle_watchdog)(struct adreno_device *adreno_dev);
+};
+
+extern const struct a6xx_gpudev adreno_a630_gpudev;
+extern const struct a6xx_gpudev adreno_a6xx_gmu_gpudev;
+extern const struct a6xx_gpudev adreno_a6xx_hwsched_gpudev;
 
 /**
  * struct a6xx_device - Container for the a6xx_device
@@ -31,26 +39,6 @@ struct a6xx_device {
 	struct a6xx_rgmu_device rgmu;
 	/** @adreno_dev: Container for the generic adreno device */
 	struct adreno_device adreno_dev;
-};
-
-/**
- * struct a6xx_protected_regs - container for a protect register span
- */
-struct a6xx_protected_regs {
-	/** @reg: Physical protected mode register to write to */
-	u32 reg;
-	/** @start: Dword offset of the starting register in the range */
-	u32 start;
-	/**
-	 * @end: Dword offset of the ending register in the range
-	 * (inclusive)
-	 */
-	u32 end;
-	/**
-	 * @noaccess: 1 if the register should not be accessible from
-	 * userspace, 0 if it can be read (but not written)
-	 */
-	u32 noaccess;
 };
 
 /**
@@ -72,11 +60,11 @@ struct adreno_a6xx_core {
 	/** @zap_name: Name of the CPZ zap file */
 	const char *zap_name;
 	/** @hwcg: List of registers and values to write for HWCG */
-	const struct adreno_reglist *hwcg;
+	const struct kgsl_regmap_list *hwcg;
 	/** @hwcg_count: Number of registers in @hwcg */
 	u32 hwcg_count;
 	/** @vbif: List of registers and values to write for VBIF */
-	const struct adreno_reglist *vbif;
+	const struct kgsl_regmap_list *vbif;
 	/** @vbif_count: Number of registers in @vbif */
 	u32 vbif_count;
 	/** @veto_fal10: veto status for fal10 feature */
@@ -86,7 +74,7 @@ struct adreno_a6xx_core {
 	/** @hang_detect_cycles: Hang detect counter timeout value */
 	u32 hang_detect_cycles;
 	/** @protected_regs: Array of protected registers for the target */
-	const struct a6xx_protected_regs *protected_regs;
+	const struct adreno_protected_regs *protected_regs;
 	/** @disable_tseskip: True if TSESkip logic is disabled */
 	bool disable_tseskip;
 	/** @gx_cpr_toggle: True to toggle GX CPR FSM to avoid CPR stalls */
@@ -95,7 +83,15 @@ struct adreno_a6xx_core {
 	u32 highest_bank_bit;
 	/** @ctxt_record_size: Size of the preemption record in bytes */
 	u64 ctxt_record_size;
+	/** @gmu_hub_clk_freq: Gmu hub interface clock frequency */
+	u64 gmu_hub_clk_freq;
 };
+
+#define SPTPRAC_POWERON_CTRL_MASK	0x00778000
+#define SPTPRAC_POWEROFF_CTRL_MASK	0x00778001
+#define SPTPRAC_POWEROFF_STATUS_MASK	BIT(2)
+#define SPTPRAC_POWERON_STATUS_MASK	BIT(3)
+#define A6XX_RETAIN_FF_ENABLE_ENABLE_MASK BIT(11)
 
 #define CP_CLUSTER_FE		0x0
 #define CP_CLUSTER_SP_VS	0x1
@@ -157,24 +153,6 @@ struct a6xx_cp_smmu_info {
 
 #define A6XX_CP_SMMU_INFO_MAGIC_REF     0x241350D5UL
 
-/**
- * struct cpu_gpu_spinlock - CP spinlock structure for power up list
- * @flag_ucode: flag value set by CP
- * @flag_kmd: flag value set by KMD
- * @turn: turn variable set by both CP and KMD
- * @list_length: this tells CP the last dword in the list:
- * 16 + (4 * (List_Length - 1))
- * @list_offset: this tells CP the start of preemption only list:
- * 16 + (4 * List_Offset)
- */
-struct cpu_gpu_lock {
-	uint32_t flag_ucode;
-	uint32_t flag_kmd;
-	uint32_t turn;
-	uint16_t list_length;
-	uint16_t list_offset;
-};
-
 #define A6XX_CP_CTXRECORD_MAGIC_REF     0xAE399D6EUL
 /* Size of each CP preemption record */
 #define A6XX_CP_CTXRECORD_SIZE_IN_BYTES     (2112 * 1024)
@@ -187,7 +165,7 @@ struct cpu_gpu_lock {
 		(ilog2(KGSL_RB_DWORDS >> 1) & 0x3F))
 
 /* Size of the CP_INIT pm4 stream in dwords */
-#define A6XX_CP_INIT_DWORDS 12
+#define A6XX_CP_INIT_DWORDS 11
 
 #define A6XX_INT_MASK \
 	((1 << A6XX_INT_CP_AHB_ERROR) |			\
@@ -208,7 +186,6 @@ struct cpu_gpu_lock {
 #define A6XX_HWSCHED_INT_MASK \
 	((1 << A6XX_INT_CP_AHB_ERROR) |			\
 	 (1 << A6XX_INT_ATB_ASYNCFIFO_OVERFLOW) |	\
-	 (1 << A6XX_INT_RBBM_GPC_ERROR) |		\
 	 (1 << A6XX_INT_RBBM_ATB_BUS_OVERFLOW) |	\
 	 (1 << A6XX_INT_UCHE_OOB_ACCESS) |		\
 	 (1 << A6XX_INT_UCHE_TRAP_INTR) |		\
@@ -229,75 +206,33 @@ to_a6xx_core(struct adreno_device *adreno_dev)
 	return container_of(core, struct adreno_a6xx_core, base);
 }
 
-/**
- * timed_poll_check() - polling *gmu* register at given offset until
- * its value changed to match expected value. The function times
- * out and returns after given duration if register is not updated
- * as expected.
- *
- * @device: Pointer to KGSL device
- * @offset: Register offset in dwords
- * @expected_ret: expected register value that stops polling
- * @timeout_ms: time in milliseconds to poll the register
- * @mask: bitmask to filter register value to match expected_ret
- */
-static inline int timed_poll_check(struct kgsl_device *device,
-		unsigned int offset, unsigned int expected_ret,
-		unsigned int timeout_ms, unsigned int mask)
-{
-	u32 val;
-	void __iomem *addr = device->gmu_core.reg_virt +
-		((offset - device->gmu_core.gmu2gpu_offset) << 2);
-
-	if (WARN(!gmu_core_is_register_offset(device, offset),
-		"Out of bounds register read: 0x%x\n", offset))
-		return -EINVAL;
-
-	if (readl_poll_timeout(addr, val, (val & mask) == expected_ret, 100,
-		timeout_ms * 1000))
-		return -ETIMEDOUT;
-
-	return 0;
-}
-
-/**
- * a6xx_is_smmu_stalled() - Check whether smmu is stalled or not
- * @device: Pointer to KGSL device
- *
- * Return - True if smmu is stalled or false otherwise
- */
-static inline bool a6xx_is_smmu_stalled(struct kgsl_device *device)
-{
-	u32 val;
-
-	kgsl_regread(device, A6XX_RBBM_STATUS3, &val);
-
-	return val & BIT(24);
-}
-
-/**
- * a6xx_cx_regulator_disable_wait - Disable a cx regulator and wait for it
- * @reg: A &struct regulator handle
- * @device: kgsl device struct
- * @timeout: Time to wait (in milliseconds)
- *
- * Disable the regulator and wait @timeout milliseconds for it to enter the
- * disabled state.
- */
-void a6xx_cx_regulator_disable_wait(struct regulator *reg,
-				struct kgsl_device *device, u32 timeout);
-
 /* Preemption functions */
-void a6xx_preemption_trigger(struct adreno_device *adreno_dev);
+void a6xx_preemption_trigger(struct adreno_device *adreno_dev, bool atomic);
 void a6xx_preemption_schedule(struct adreno_device *adreno_dev);
 void a6xx_preemption_start(struct adreno_device *adreno_dev);
 int a6xx_preemption_init(struct adreno_device *adreno_dev);
 
-unsigned int a6xx_preemption_post_ibsubmit(struct adreno_device *adreno_dev,
-		unsigned int *cmds);
-unsigned int a6xx_preemption_pre_ibsubmit(struct adreno_device *adreno_dev,
-		struct adreno_ringbuffer *rb,
-		unsigned int *cmds, struct kgsl_context *context);
+/**
+ * a6xx_preemption_post_ibsubmit - Insert commands following a submission
+ * @adreno_dev: Adreno GPU handle
+ * @cmds: Pointer to the ringbuffer to insert opcodes
+ *
+ * Return: The number of dwords written to @cmds
+ */
+u32 a6xx_preemption_post_ibsubmit(struct adreno_device *adreno_dev, u32 *cmds);
+
+/**
+ * a6xx_preemption_post_ibsubmit - Insert opcodes before a submission
+ * @adreno_dev: Adreno GPU handle
+ * @rb: The ringbuffer being written
+ * @drawctxt: The draw context being written
+ * @cmds: Pointer to the ringbuffer to insert opcodes
+ *
+ * Return: The number of dwords written to @cmds
+ */
+u32 a6xx_preemption_pre_ibsubmit(struct adreno_device *adreno_dev,
+		struct adreno_ringbuffer *rb, struct adreno_context *drawctxt,
+		u32 *cmds);
 
 unsigned int a6xx_set_marker(unsigned int *cmds,
 		enum adreno_cp_marker_type type);
@@ -313,12 +248,8 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 void a6xx_crashdump_init(struct adreno_device *adreno_dev);
 int a6xx_gmu_sptprac_enable(struct adreno_device *adreno_dev);
 void a6xx_gmu_sptprac_disable(struct adreno_device *adreno_dev);
-int a6xx_holi_gmu_sptprac_enable(struct adreno_device *adreno_dev);
-void a6xx_holi_gmu_sptprac_disable(struct adreno_device *adreno_dev);
-
 bool a6xx_gmu_sptprac_is_on(struct adreno_device *adreno_dev);
-bool a6xx_holi_gmu_sptprac_is_on(struct adreno_device *adreno_dev);
-
+bool a619_holi_gx_is_on(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_read_alwayson - Read the current always on clock value
@@ -336,15 +267,6 @@ u64 a6xx_read_alwayson(struct adreno_device *adreno_dev);
  * time we boot the gpu
  */
 void a6xx_start(struct adreno_device *adreno_dev);
-
-/**
- * a6xx_sqe_unhalt - Unhalt the SQE engine
- * @adreno_dev: An Adreno GPU handle
- *
- * Points the hardware to the microcode location in memory and then
- * unhalts the SQE so that it can fetch instructions from DDR
- */
-void a6xx_unhalt_sqe(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_init - Initialize a6xx resources
@@ -422,9 +344,19 @@ void a6xx_spin_idle_debug(struct adreno_device *adreno_dev,
 int a6xx_perfcounter_update(struct adreno_device *adreno_dev,
 	struct adreno_perfcount_register *reg, bool update_reg);
 
+/*
+ * a6xx_ringbuffer_init - Initialize the ringbuffers
+ * @adreno_dev: An Adreno GPU handle
+ *
+ * Initialize the ringbuffer(s) for a6xx.
+ * Return: 0 on success or negative on failure
+ */
+int a6xx_ringbuffer_init(struct adreno_device *adreno_dev);
+
 extern const struct adreno_perfcounters adreno_a630_perfcounters;
 extern const struct adreno_perfcounters adreno_a6xx_perfcounters;
 extern const struct adreno_perfcounters adreno_a6xx_legacy_perfcounters;
+extern const struct adreno_perfcounters adreno_a6xx_hwsched_perfcounters;
 
 /**
  * a6xx_rdpm_mx_freq_update - Update the mx frequency
@@ -443,4 +375,76 @@ void a6xx_rdpm_mx_freq_update(struct a6xx_gmu_device *gmu, u32 freq);
  * This function communicates GPU cx frequency(in Mhz) changes to rdpm.
  */
 void a6xx_rdpm_cx_freq_update(struct a6xx_gmu_device *gmu, u32 freq);
+
+/**
+ * a6xx_ringbuffer_addcmds - Submit a command to the ringbuffer
+ * @adreno_dev: An Adreno GPU handle
+ * @rb: Pointer to the ringbuffer to submit on
+ * @drawctxt: Pointer to the draw context for the submission, or NULL for
+ * internal submissions
+ * @flags: Flags for the submission
+ * @in: Commands to write to the ringbuffer
+ * @dwords: Size of @in (in dwords)
+ * @timestamp: Timestamp for the submission
+ * @time: Optional pointer to a submit time structure
+ *
+ * Submit a command to the ringbuffer.
+ * Return: 0 on success or negative on failure
+ */
+int a6xx_ringbuffer_addcmds(struct adreno_device *adreno_dev,
+		struct adreno_ringbuffer *rb, struct adreno_context *drawctxt,
+		u32 flags, u32 *in, u32 dwords, u32 timestamp,
+		struct adreno_submit_time *time);
+/**
+ * a6xx_ringbuffer_submitcmd - Submit a user command to the ringbuffer
+ * @adreno_dev: An Adreno GPU handle
+ * @cmdobj: Pointer to a user command object
+ * @flags: Internal submit flags
+ * @time: Optional pointer to a adreno_submit_time container
+ *
+ * Return: 0 on success or negative on failure
+ */
+int a6xx_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
+		struct kgsl_drawobj_cmd *cmdobj, u32 flags,
+		struct adreno_submit_time *time);
+
+
+int a6xx_fenced_write(struct adreno_device *adreno_dev, u32 offset,
+		u32 value, u32 mask);
+
+int a6xx_ringbuffer_submit(struct adreno_ringbuffer *rb,
+		struct adreno_submit_time *time, bool sync);
+
+void a6xx_cp_init_cmds(struct adreno_device *adreno_dev, u32 *cmds);
+
+int a6xx_gmu_hfi_probe(struct adreno_device *adreno_dev);
+
+static inline const struct a6xx_gpudev *
+to_a6xx_gpudev(const struct adreno_gpudev *gpudev)
+{
+	return container_of(gpudev, struct a6xx_gpudev, base);
+}
+
+/**
+ * a6xx_reset_preempt_records - Reset the preemption buffers
+ * @adreno_dev: Handle to the adreno device
+ *
+ * Reset the preemption records at the time of hard reset
+ */
+void a6xx_reset_preempt_records(struct adreno_device *adreno_dev);
+
+/**
+ * a6xx_irq_pending - Check if there is any gpu irq pending
+ * @adreno_dev: Handle to the adreno device
+ *
+ * Return true if there is any gpu irq pending
+ */
+bool a6xx_irq_pending(struct adreno_device *adreno_dev);
+
+#ifdef CONFIG_QCOM_KGSL_CORESIGHT
+void a6xx_coresight_init(struct adreno_device *device);
+#else
+static inline void a6xx_coresight_init(struct adreno_device *device) { }
+#endif
+
 #endif

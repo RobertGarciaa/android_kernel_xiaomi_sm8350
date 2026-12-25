@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
  */
+
+#define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 
 #include <linux/list_sort.h>
 #include "linux/sde_rsc.h"
@@ -12,11 +15,11 @@
 #include "sde_crtc.h"
 #include "sde_vm_msgq.h"
 
-struct hh_notify_vmid_desc *sde_vm_populate_vmid(hh_vmid_t vmid)
+struct gh_notify_vmid_desc *sde_vm_populate_vmid(gh_vmid_t vmid)
 {
-	struct hh_notify_vmid_desc *vmid_desc;
+	struct gh_notify_vmid_desc *vmid_desc;
 
-	vmid_desc = kzalloc(offsetof(struct hh_notify_vmid_desc,
+	vmid_desc = kzalloc(offsetof(struct gh_notify_vmid_desc,
 					vmid_entries[1]), GFP_KERNEL);
 	if (!vmid_desc)
 		return ERR_PTR(ENOMEM);
@@ -27,25 +30,40 @@ struct hh_notify_vmid_desc *sde_vm_populate_vmid(hh_vmid_t vmid)
 	return vmid_desc;
 }
 
-struct hh_acl_desc *sde_vm_populate_acl(enum hh_vm_names vm_name)
+struct gh_acl_desc *sde_vm_populate_acl(enum gh_vm_names vm_name)
 {
-	struct hh_acl_desc *acl_desc;
-	hh_vmid_t vmid;
+	struct gh_acl_desc *acl_desc;
+	gh_vmid_t vmid;
 
-	hh_rm_get_vmid(vm_name, &vmid);
+#if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
+	ghd_rm_get_vmid(vm_name, &vmid);
+#else
+	gh_rm_get_vmid(vm_name, &vmid);
+#endif
 
-	acl_desc = kzalloc(offsetof(struct hh_acl_desc, acl_entries[1]),
+	acl_desc = kzalloc(offsetof(struct gh_acl_desc, acl_entries[1]),
 			   GFP_KERNEL);
 	if (!acl_desc)
 		return ERR_PTR(ENOMEM);
 
 	acl_desc->n_acl_entries = 1;
 	acl_desc->acl_entries[0].vmid = vmid;
-	acl_desc->acl_entries[0].perms = HH_RM_ACL_R | HH_RM_ACL_W;
+	acl_desc->acl_entries[0].perms = GH_RM_ACL_R | GH_RM_ACL_W;
 
 	return acl_desc;
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+int __mem_sort_cmp(void *priv, const struct list_head *a, const struct list_head *b)
+{
+	const struct msm_io_mem_entry *left =
+		container_of(a, struct msm_io_mem_entry, list);
+	const struct msm_io_mem_entry *right =
+		container_of(b, struct msm_io_mem_entry, list);
+
+	return (left->base - right->base);
+}
+#else
 int __mem_sort_cmp(void *priv, struct list_head *a, struct list_head *b)
 {
 	struct msm_io_mem_entry *left =
@@ -55,6 +73,7 @@ int __mem_sort_cmp(void *priv, struct list_head *a, struct list_head *b)
 
 	return (left->base - right->base);
 }
+#endif
 
 bool __merge_on_overlap(struct msm_io_mem_entry *res,
 		const struct msm_io_mem_entry *left,
@@ -101,13 +120,13 @@ void _sde_vm_sort_and_align(struct list_head *mem)
 	}
 
 	list_for_each_entry(entry, mem, list)
-		SDE_DEBUG("base: 0x%x - size: 0x%x\n",
+		SDE_DEBUG("base: 0x%llx - size: 0x%llx\n",
 				entry->base, entry->size);
 }
 
-struct hh_sgl_desc *sde_vm_populate_sgl(struct msm_io_res *io_res)
+struct gh_sgl_desc *sde_vm_populate_sgl(struct msm_io_res *io_res)
 {
-	struct hh_sgl_desc *sgl_desc;
+	struct gh_sgl_desc *sgl_desc;
 	struct msm_io_mem_entry *mem;
 	u32 i = 0, num_mem_entry = 0;
 
@@ -116,7 +135,7 @@ struct hh_sgl_desc *sde_vm_populate_sgl(struct msm_io_res *io_res)
 	list_for_each_entry(mem, &io_res->mem, list)
 		num_mem_entry++;
 
-	sgl_desc = kzalloc(offsetof(struct hh_sgl_desc,
+	sgl_desc = kzalloc(offsetof(struct gh_sgl_desc,
 			   sgl_entries[num_mem_entry]), GFP_KERNEL);
 	if (!sgl_desc)
 		return ERR_PTR(ENOMEM);
@@ -294,20 +313,20 @@ int sde_vm_request_valid(struct sde_kms *sde_kms,
 			  enum sde_crtc_vm_req old_state,
 			  enum sde_crtc_vm_req new_state)
 {
-	struct sde_vm_ops *vm_ops;
 	int rc = 0;
-
-	vm_ops = &sde_kms->vm->vm_ops;
+	bool vm_owns_hw = sde_vm_owns_hw(sde_kms);
 
 	switch (new_state) {
 	case VM_REQ_RELEASE:
 	case VM_REQ_NONE:
-		if ((old_state == VM_REQ_RELEASE) ||
-			!vm_ops->vm_owns_hw(sde_kms))
+		if ((old_state == VM_REQ_RELEASE) || !vm_owns_hw)
 			rc = -EINVAL;
 		break;
 	case VM_REQ_ACQUIRE:
-		if (old_state != VM_REQ_RELEASE)
+		if ((old_state == VM_REQ_ACQUIRE) && sde_in_trusted_vm(sde_kms))
+			rc = 0;
+		else if ((old_state != VM_REQ_RELEASE) ||
+			(vm_owns_hw && !sde_in_trusted_vm(sde_kms)))
 			rc = -EINVAL;
 		break;
 	default:
@@ -316,9 +335,8 @@ int sde_vm_request_valid(struct sde_kms *sde_kms,
 	};
 
 	SDE_DEBUG("old req: %d new req: %d owns_hw: %d, rc: %d\n",
-			old_state, new_state,
-			vm_ops->vm_owns_hw(sde_kms), rc);
-	SDE_EVT32(old_state, new_state, vm_ops->vm_owns_hw(sde_kms), rc);
+			old_state, new_state, vm_owns_hw, rc);
+	SDE_EVT32(old_state, new_state, vm_owns_hw, rc);
 
 	return rc;
 }

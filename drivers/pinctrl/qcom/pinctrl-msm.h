@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2013, Sony Mobile Communications AB.
+ * Copyright (c) 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __PINCTRL_MSM_H__
 #define __PINCTRL_MSM_H__
 
 #include <linux/pinctrl/qcom-pinctrl.h>
-#include <linux/gpio/driver.h>
 
 struct pinctrl_pin_desc;
 
@@ -39,9 +40,11 @@ struct msm_function {
  * @intr_target_reg:      Offset of the register specifying routing of the interrupts
  *                        from this group.
  * @dir_conn_reg:         Offset of the register hmss setup in tile.
+ * @reg_size_4k:          Size of the group register space in 4k granularity.
  * @mux_bit:              Offset in @ctl_reg for the pinmux function selection.
  * @pull_bit:             Offset in @ctl_reg for the bias configuration.
  * @drv_bit:              Offset in @ctl_reg for the drive strength configuration.
+ * @od_bit:               Offset in @ctl_reg for controlling open drain.
  * @oe_bit:               Offset in @ctl_reg for controlling output enable.
  * @in_bit:               Offset in @io_reg for the input bit value.
  * @out_bit:              Offset in @io_reg for the output bit value.
@@ -49,6 +52,7 @@ struct msm_function {
  * @intr_status_bit:      Offset in @intr_status_reg for reading and acking the interrupt
  *                        status.
  * @intr_target_bit:      Offset in @intr_target_reg for configuring the interrupt routing.
+ * @intr_target_width:    Number of bits used for specifying interrupt routing target.
  * @intr_target_kpss_val: Value in @intr_target_bit for specifying that the interrupt from
  *                        this gpio should get routed to the KPSS processor.
  * @intr_raw_status_bit:  Offset in @intr_cfg_reg for the raw status bit.
@@ -75,6 +79,7 @@ struct msm_pingroup {
 	u32 intr_status_reg;
 	u32 intr_target_reg;
 	u32 dir_conn_reg;
+	unsigned int reg_size_4k:5;
 
 	unsigned int tile:2;
 
@@ -83,6 +88,7 @@ struct msm_pingroup {
 	unsigned pull_bit:5;
 	unsigned drv_bit:5;
 
+	unsigned od_bit:5;
 	unsigned egpio_enable:5;
 	unsigned egpio_present:5;
 	unsigned oe_bit:5;
@@ -94,6 +100,9 @@ struct msm_pingroup {
 	unsigned intr_ack_high:1;
 
 	unsigned intr_target_bit:5;
+	unsigned intr_target_width:5;
+	unsigned intr_wakeup_enable_bit:5;
+	unsigned intr_wakeup_present_bit:5;
 	unsigned intr_target_kpss_val:5;
 	unsigned intr_raw_status_bit:5;
 	unsigned intr_polarity_bit:5;
@@ -106,9 +115,19 @@ struct msm_pingroup {
 };
 
 /**
+ * struct msm_gpio_wakeirq_map - Map of GPIOs and their wakeup pins
+ * @gpio:          The GPIOs that are wakeup capable
+ * @wakeirq:       The interrupt at the always-on interrupt controller
+ */
+struct msm_gpio_wakeirq_map {
+	unsigned int gpio;
+	unsigned int wakeirq;
+};
+
+/**
  * struct msm_dir_conn - TLMM Direct GPIO connect configuration
- * @gpio:	GPIO pin number
- * @irq:	The GIC interrupt that the pin is connected to
+ * @gpio:      GPIO pin number
+ * @irq:       The GIC interrupt that the pin is connected to
  */
 struct msm_dir_conn {
 	int gpio;
@@ -136,16 +155,6 @@ struct msm_spare_tlmm {
 };
 
 /**
- * struct msm_gpio_wakeirq_map - Map of GPIOs and their wakeup pins
- * @gpio:          The GPIOs that are wakeup capable
- * @wakeirq:       The interrupt at the always-on interrupt controller
- */
-struct msm_gpio_wakeirq_map {
-	unsigned int gpio;
-	unsigned int wakeirq;
-};
-
-/**
  * struct msm_pinctrl_soc_data - Qualcomm pin controller driver configuration
  * @pins:	    An array describing all pins the pin controller affects.
  * @npins:	    The number of entries in @pins.
@@ -156,10 +165,19 @@ struct msm_gpio_wakeirq_map {
  * @ngpio:	    The number of pingroups the driver should expose as GPIOs.
  * @pull_no_keeper: The SoC does not support keeper bias.
  * @wakeirq_map:    The map of wakeup capable GPIOs and the pin at PDC/MPM
- * @nwakeirq_map:   The number of entries in @hierarchy_map
- * @no_wake_gpios:  The list of non-wakeup capable GPIOs
- * @n_no_wake_gpios:The number of entries in non-wakeup capable gpios
+ * @nwakeirq_map:   The number of entries in @wakeirq_map
  * @dir_conn:       An array describing all the pins directly connected to GIC.
+ * @wakeirq_dual_edge_errata: If true then GPIOs using the wakeirq_map need
+ *                            to be aware that their parent can't handle dual
+ *                            edge interrupts.
+ * @gpio_func: Which function number is GPIO (usually 0).
+ * @egpio_func: If non-zero then this SoC supports eGPIO. Even though in
+ *              hardware this is a mux 1-level above the TLMM, we'll treat
+ *              it as if this is just another mux state of the TLMM. Since
+ *              it doesn't really map to hardware, we'll allocate a virtual
+ *              function number for eGPIO and any time we see that function
+ *              number used we'll treat it as a request to mux away from
+ *              our TLMM towards another owner.
  */
 struct msm_pinctrl_soc_data {
 	const struct pinctrl_pin_desc *pins;
@@ -175,19 +193,22 @@ struct msm_pinctrl_soc_data {
 	const int *reserved_gpios;
 	const struct msm_gpio_wakeirq_map *wakeirq_map;
 	unsigned int nwakeirq_map;
-	unsigned int *no_wake_gpios;
-	unsigned int n_no_wake_gpios;
+	bool wakeirq_dual_edge_errata;
 	struct pinctrl_qup *qup_regs;
 	unsigned int nqup_regs;
+	unsigned int gpio_func;
+	unsigned int egpio_func;
+	u32 *dir_conn_addr;
 	const struct msm_spare_tlmm *spare_regs;
 	unsigned int nspare_regs;
 	struct msm_dir_conn *dir_conn;
 };
 
 extern const struct dev_pm_ops msm_pinctrl_dev_pm_ops;
+extern const struct dev_pm_ops noirq_msm_pinctrl_dev_pm_ops;
 
 int msm_pinctrl_probe(struct platform_device *pdev,
 		      const struct msm_pinctrl_soc_data *soc_data);
-int msm_pinctrl_remove(struct platform_device *pdev);
+void msm_pinctrl_remove(struct platform_device *pdev);
 
 #endif

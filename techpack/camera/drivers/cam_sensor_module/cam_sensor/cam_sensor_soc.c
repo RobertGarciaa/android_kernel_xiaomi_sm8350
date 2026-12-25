@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/of.h>
@@ -11,6 +12,7 @@
 #include <cam_req_mgr_util.h>
 #include "cam_sensor_soc.h"
 #include "cam_soc_util.h"
+#include "cam_mem_mgr_api.h"
 
 int32_t cam_sensor_get_sub_module_index(struct device_node *of_node,
 	struct cam_sensor_board_info *s_info)
@@ -103,7 +105,7 @@ static int32_t cam_sensor_driver_get_dt_data(struct cam_sensor_ctrl_t *s_ctrl)
 	struct device_node *of_parent = NULL;
 	struct cam_hw_soc_info *soc_info = &s_ctrl->soc_info;
 
-	s_ctrl->sensordata = kzalloc(sizeof(*sensordata), GFP_KERNEL);
+	s_ctrl->sensordata = CAM_MEM_ZALLOC(sizeof(*sensordata), GFP_KERNEL);
 	if (!s_ctrl->sensordata)
 		return -ENOMEM;
 
@@ -187,6 +189,15 @@ static int32_t cam_sensor_driver_get_dt_data(struct cam_sensor_ctrl_t *s_ctrl)
 		CAM_DBG(CAM_SENSOR, "cci-index %d", s_ctrl->cci_num);
 	}
 
+#ifdef CONFIG_CAMERA_CCI_MASTER_CHANGE
+	if (of_property_read_bool(of_node, "need-change-cci-master")) {
+		CAM_DBG(CAM_SENSOR, "need-change-cci-master found in this imgsensor");
+		s_ctrl->need_change_cci_master = true;
+	} else {
+		s_ctrl->need_change_cci_master = false;
+	}
+#endif
+
 	if (of_property_read_u32(of_node, "sensor-position-pitch",
 		&sensordata->pos_pitch) < 0) {
 		CAM_DBG(CAM_SENSOR, "Invalid sensor position");
@@ -206,7 +217,8 @@ static int32_t cam_sensor_driver_get_dt_data(struct cam_sensor_ctrl_t *s_ctrl)
 	return rc;
 
 FREE_SENSOR_DATA:
-	kfree(sensordata);
+	CAM_MEM_FREE(sensordata);
+	sensordata = NULL;
 	return rc;
 }
 

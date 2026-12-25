@@ -1,6 +1,27 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2012-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
+ *
+ * Copyright (c) 2008 Keith Packard
+ *
+ * Permission to use, copy, modify, distribute, and sell this software and its
+ * documentation for any purpose is hereby granted without fee, provided that
+ * the above copyright notice appear in all copies and that both that copyright
+ * notice and this permission notice appear in supporting documentation, and
+ * that the name of the copyright holders not be used in advertising or
+ * publicity pertaining to distribution of the software without specific,
+ * written prior permission.  The copyright holders make no representations
+ * about the suitability of this software for any purpose.  It is provided "as
+ * is" without express or implied warranty.
+ *
+ * THE COPYRIGHT HOLDERS DISCLAIM ALL WARRANTIES WITH REGARD TO THIS SOFTWARE,
+ * INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO
+ * EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY SPECIAL, INDIRECT OR
+ * CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
+ * DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+ * OF THIS SOFTWARE.
  */
 
 #ifndef _DP_LINK_H_
@@ -12,11 +33,31 @@
 #define DP_TEST_BIT_DEPTH_UNKNOWN 0xFFFFFFFF
 #define DP_LINK_ENUM_STR(x)		#x
 
+#define DP_PHY_TEST_PATTERN_CP2520_2	0x6
+#define DP_PHY_TEST_PATTERN_CP2520_3	0x7
+
+struct drm_dp_aux;
+
+#define DP_LINK_CAP_ENHANCED_FRAMING (1 << 0)
+#define DP_LINK_CAP_CRC (1 << 1)
+
+struct drm_dp_link {
+	unsigned char revision;
+	unsigned int rate;
+	unsigned int num_lanes;
+	unsigned long capabilities;
+};
+
+int dp_link_probe(struct drm_dp_aux *aux, struct drm_dp_link *link);
+int dp_link_power_up(struct drm_dp_aux *aux, struct drm_dp_link *link);
+int dp_link_power_down(struct drm_dp_aux *aux, struct drm_dp_link *link);
+int dp_link_configure(struct drm_dp_aux *aux, struct drm_dp_link *link);
+
 enum dp_link_voltage_level {
 	DP_LINK_VOLTAGE_LEVEL_0,
 	DP_LINK_VOLTAGE_LEVEL_1,
 	DP_LINK_VOLTAGE_LEVEL_2,
-	DP_LINK_VOLTAGE_MAX = DP_LINK_VOLTAGE_LEVEL_2,
+	DP_LINK_VOLTAGE_LEVEL_3,
 };
 
 enum dp_link_preemaphasis_level {
@@ -24,7 +65,6 @@ enum dp_link_preemaphasis_level {
 	DP_LINK_PRE_EMPHASIS_LEVEL_1,
 	DP_LINK_PRE_EMPHASIS_LEVEL_2,
 	DP_LINK_PRE_EMPHASIS_LEVEL_3,
-	DP_LINK_PRE_EMPHASIS_MAX = DP_LINK_PRE_EMPHASIS_LEVEL_3,
 };
 
 struct dp_link_sink_count {
@@ -73,6 +113,8 @@ struct dp_link_phy_params {
 	u32 phy_test_pattern_sel;
 	u8 v_level;
 	u8 p_level;
+	u8 max_v_level;
+	u8 max_p_level;
 };
 
 struct dp_link_params {
@@ -127,25 +169,25 @@ struct dp_link {
 static inline char *dp_link_get_phy_test_pattern(u32 phy_test_pattern_sel)
 {
 	switch (phy_test_pattern_sel) {
-	case DP_TEST_PHY_PATTERN_NONE:
-		return DP_LINK_ENUM_STR(DP_TEST_PHY_PATTERN_NONE);
-	case DP_TEST_PHY_PATTERN_D10_2_NO_SCRAMBLING:
+	case DP_PHY_TEST_PATTERN_NONE:
+		return DP_LINK_ENUM_STR(DP_PHY_TEST_PATTERN_NONE);
+	case DP_PHY_TEST_PATTERN_D10_2:
 		return DP_LINK_ENUM_STR(
-			DP_TEST_PHY_PATTERN_D10_2_NO_SCRAMBLING);
-	case DP_TEST_PHY_PATTERN_SYMBOL_ERR_MEASUREMENT_CNT:
+			DP_PHY_TEST_PATTERN_D10_2);
+	case DP_PHY_TEST_PATTERN_ERROR_COUNT:
 		return DP_LINK_ENUM_STR(
-			DP_TEST_PHY_PATTERN_SYMBOL_ERR_MEASUREMENT_CNT);
-	case DP_TEST_PHY_PATTERN_PRBS7:
-		return DP_LINK_ENUM_STR(DP_TEST_PHY_PATTERN_PRBS7);
-	case DP_TEST_PHY_PATTERN_80_BIT_CUSTOM_PATTERN:
+			DP_PHY_TEST_PATTERN_ERROR_COUNT);
+	case DP_PHY_TEST_PATTERN_PRBS7:
+		return DP_LINK_ENUM_STR(DP_PHY_TEST_PATTERN_PRBS7);
+	case DP_PHY_TEST_PATTERN_80BIT_CUSTOM:
 		return DP_LINK_ENUM_STR(
-			DP_TEST_PHY_PATTERN_80_BIT_CUSTOM_PATTERN);
-	case DP_TEST_PHY_PATTERN_CP2520_PATTERN_1:
-		return DP_LINK_ENUM_STR(DP_TEST_PHY_PATTERN_CP2520_PATTERN_1);
-	case DP_TEST_PHY_PATTERN_CP2520_PATTERN_2:
-		return DP_LINK_ENUM_STR(DP_TEST_PHY_PATTERN_CP2520_PATTERN_2);
-	case DP_TEST_PHY_PATTERN_CP2520_PATTERN_3:
-		return DP_LINK_ENUM_STR(DP_TEST_PHY_PATTERN_CP2520_PATTERN_3);
+			DP_PHY_TEST_PATTERN_80BIT_CUSTOM);
+	case DP_PHY_TEST_PATTERN_CP2520:
+		return DP_LINK_ENUM_STR(DP_PHY_TEST_PATTERN_CP2520);
+	case DP_PHY_TEST_PATTERN_CP2520_2:
+		return DP_LINK_ENUM_STR(DP_PHY_TEST_PATTERN_CP2520_2);
+	case DP_PHY_TEST_PATTERN_CP2520_3:
+		return DP_LINK_ENUM_STR(DP_PHY_TEST_PATTERN_CP2520_3);
 	default:
 		return "unknown";
 	}
@@ -193,7 +235,7 @@ static inline u32 dp_link_bit_depth_to_bpp(u32 tbd)
  *
  * return: a pointer to dp_link struct
  */
-struct dp_link *dp_link_get(struct device *dev, struct dp_aux *aux);
+struct dp_link *dp_link_get(struct device *dev, struct dp_aux *aux, u32 dp_core_revision);
 
 /**
  * dp_link_put() - releases the dp test module's resources

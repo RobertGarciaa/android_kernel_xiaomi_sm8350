@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2002,2007-2020, The Linux Foundation. All rights reserved.
- * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2002,2007-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/debugfs.h>
 
 #include "adreno.h"
-#include "adreno_iommu.h"
 #include "adreno_trace.h"
 
 static void wait_callback(struct kgsl_device *device,
@@ -22,7 +21,7 @@ static int _check_context_timestamp(struct kgsl_device *device,
 		struct kgsl_context *context, unsigned int timestamp)
 {
 	/* Bail if the drawctxt has been invalidated or destroyed */
-	if (kgsl_context_detached(context) || kgsl_context_invalid(context))
+	if (kgsl_context_is_bad(context))
 		return 1;
 
 	return kgsl_check_timestamp(device, context, timestamp);
@@ -56,8 +55,8 @@ void adreno_drawctxt_dump(struct kgsl_device *device,
 	 * Use Spin trylock because dispatcher can acquire drawctxt->lock
 	 * if context is pending and the fence it is waiting on just got
 	 * signalled. Dispatcher acquires drawctxt->lock and tries to
-	 * delete the sync obj timer using del_timer_sync().
-	 * del_timer_sync() waits till timer and its pending handlers
+	 * delete the sync obj timer using timer_delete_sync().
+	 * timer_delete_sync() waits till timer and its pending handlers
 	 * are deleted. But if the timer expires at the same time,
 	 * timer handler could be waiting on drawctxt->lock leading to a
 	 * deadlock. To prevent this use spin_trylock_bh.
@@ -169,11 +168,11 @@ int adreno_drawctxt_wait(struct adreno_device *adreno_dev,
 			_check_context_timestamp(device, context, timestamp),
 			msecs_to_jiffies(timeout));
 
-	if (ret_temp == 0) {
-		ret = -ETIMEDOUT;
-		goto done;
-	} else if (ret_temp < 0) {
-		ret = (int) ret_temp;
+	if (ret_temp <= 0) {
+		kgsl_cancel_event(device, &context->events, timestamp,
+			wait_callback, (void *)drawctxt);
+
+		ret = ret_temp ? (int)ret_temp : -ETIMEDOUT;
 		goto done;
 	}
 	ret = 0;
@@ -296,6 +295,17 @@ void adreno_drawctxt_invalidate(struct kgsl_device *device,
 	wake_up_all(&drawctxt->timeout);
 }
 
+void adreno_drawctxt_set_guilty(struct kgsl_device *device,
+		struct kgsl_context *context)
+{
+	if (!context)
+		return;
+
+	context->reset_status = KGSL_CTX_STAT_GUILTY_CONTEXT_RESET_EXT;
+
+	adreno_drawctxt_invalidate(device, context);
+}
+
 #define KGSL_CONTEXT_PRIORITY_MED	0x8
 
 /**
@@ -329,12 +339,14 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 		KGSL_CONTEXT_IFH_NOP |
 		KGSL_CONTEXT_SECURE |
 		KGSL_CONTEXT_PREEMPT_STYLE_MASK |
-		KGSL_CONTEXT_NO_SNAPSHOT);
+		KGSL_CONTEXT_LPAC |
+		KGSL_CONTEXT_NO_SNAPSHOT |
+		KGSL_CONTEXT_FAULT_INFO);
 
 	/* Check for errors before trying to initialize */
 
 	/* If preemption is not supported, ignore preemption request */
-	if (!test_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv))
+	if (!adreno_preemption_feature_set(adreno_dev))
 		local &= ~KGSL_CONTEXT_PREEMPT_STYLE_MASK;
 
 	/* We no longer support legacy context switching */
@@ -349,6 +361,17 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 	if (!kgsl_mmu_is_secured(&dev_priv->device->mmu) &&
 			(local & KGSL_CONTEXT_SECURE)) {
 		dev_err_once(device->dev, "Secure context not supported\n");
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+
+	if ((local & KGSL_CONTEXT_LPAC) &&
+			(!(adreno_dev->lpac_enabled))) {
+		dev_err_once(device->dev, "LPAC context not supported\n");
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+
+	if ((local & KGSL_CONTEXT_LPAC) && (local & KGSL_CONTEXT_SECURE)) {
+		dev_err_once(device->dev, "LPAC secure context not supported\n");
 		return ERR_PTR(-EOPNOTSUPP);
 	}
 
@@ -402,12 +425,12 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 
 	adreno_context_debugfs_init(ADRENO_DEVICE(device), drawctxt);
 
-	if (!test_bit(GMU_DISPATCH, &device->gmu_core.flags)) {
-		/* set the context ringbuffer */
-		drawctxt->rb = adreno_ctx_get_rb(adreno_dev, drawctxt);
+	INIT_LIST_HEAD(&drawctxt->active_node);
+	INIT_LIST_HEAD(&drawctxt->hw_fence_list);
+	INIT_LIST_HEAD(&drawctxt->hw_fence_inflight_list);
 
-		INIT_LIST_HEAD(&drawctxt->active_node);
-	}
+	if (adreno_dev->dispatch_ops && adreno_dev->dispatch_ops->setup_context)
+		adreno_dev->dispatch_ops->setup_context(adreno_dev, drawctxt);
 
 	if (gpudev->preemption_context_init) {
 		ret = gpudev->preemption_context_init(&drawctxt->base);
@@ -507,11 +530,9 @@ void adreno_drawctxt_detach(struct kgsl_context *context)
 
 	spin_lock(&drawctxt->lock);
 
-	if (!test_bit(GMU_DISPATCH, &device->gmu_core.flags)) {
-		spin_lock(&adreno_dev->active_list_lock);
-		list_del_init(&drawctxt->active_node);
-		spin_unlock(&adreno_dev->active_list_lock);
-	}
+	spin_lock(&adreno_dev->active_list_lock);
+	list_del_init(&drawctxt->active_node);
+	spin_unlock(&adreno_dev->active_list_lock);
 
 	count = drawctxt_detach_drawobjs(drawctxt, list);
 	spin_unlock(&drawctxt->lock);
@@ -551,11 +572,19 @@ void adreno_drawctxt_detach(struct kgsl_context *context)
 void adreno_drawctxt_destroy(struct kgsl_context *context)
 {
 	struct adreno_context *drawctxt;
+	struct adreno_device *adreno_dev;
+	const struct adreno_gpudev *gpudev;
 
 	if (context == NULL)
 		return;
 
 	drawctxt = ADRENO_CONTEXT(context);
+
+	adreno_dev = ADRENO_DEVICE(context->device);
+	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+
+	if (gpudev->context_destroy)
+		gpudev->context_destroy(adreno_dev, drawctxt);
 	kfree(drawctxt);
 }
 
@@ -568,69 +597,82 @@ static void _drawctxt_switch_wait_callback(struct kgsl_device *device,
 	kgsl_context_put(&drawctxt->base);
 }
 
-/**
- * adreno_drawctxt_switch - switch the current draw context in a given RB
- * @adreno_dev - The 3D device that owns the context
- * @rb: The ringubffer pointer on which the current context is being changed
- * @drawctxt - the 3D context to switch to
- *
- * Switch the current draw context in given RB
- */
+void adreno_put_drawctxt_on_timestamp(struct kgsl_device *device,
+		struct adreno_context *drawctxt,
+		struct adreno_ringbuffer *rb, u32 timestamp)
+{
+	if (!drawctxt)
+		return;
 
-int adreno_drawctxt_switch(struct adreno_device *adreno_dev,
-				struct adreno_ringbuffer *rb,
-				struct adreno_context *drawctxt)
+	if (kgsl_add_event(device, &rb->events, timestamp,
+		_drawctxt_switch_wait_callback, drawctxt))
+		kgsl_context_put(&drawctxt->base);
+}
+
+static void _add_context(struct adreno_device *adreno_dev,
+		struct adreno_context *drawctxt)
+{
+	/* Remove it from the list */
+	list_del_init(&drawctxt->active_node);
+
+	/* And push it to the front */
+	drawctxt->active_time = jiffies;
+	list_add(&drawctxt->active_node, &adreno_dev->active_list);
+}
+
+static int __count_context(struct adreno_context *drawctxt, void *data)
+{
+	unsigned long expires = drawctxt->active_time + msecs_to_jiffies(100);
+
+	return time_after(jiffies, expires) ? 0 : 1;
+}
+
+static int __count_drawqueue_context(struct adreno_context *drawctxt,
+				void *data)
+{
+	unsigned long expires = drawctxt->active_time + msecs_to_jiffies(100);
+
+	if (time_after(jiffies, expires))
+		return 0;
+
+	return (&drawctxt->rb->dispatch_q ==
+			(struct adreno_dispatcher_drawqueue *) data) ? 1 : 0;
+}
+
+static int _adreno_count_active_contexts(struct adreno_device *adreno_dev,
+		int (*func)(struct adreno_context *, void *), void *data)
+{
+	struct adreno_context *ctxt;
+	int count = 0;
+
+	list_for_each_entry(ctxt, &adreno_dev->active_list, active_node) {
+		if (func(ctxt, data) == 0)
+			return count;
+
+		count++;
+	}
+
+	return count;
+}
+
+void adreno_track_context(struct adreno_device *adreno_dev,
+		struct adreno_dispatcher_drawqueue *drawqueue,
+		struct adreno_context *drawctxt)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct kgsl_pagetable *new_pt;
-	int ret = 0;
 
-	/* We always expect a valid rb */
-	if (!rb)
-		return -EINVAL;
+	spin_lock(&adreno_dev->active_list_lock);
 
-	/* already current? */
-	if (rb->drawctxt_active == drawctxt)
-		return ret;
+	_add_context(adreno_dev, drawctxt);
 
-	/*
-	 * Submitting pt switch commands from a detached context can
-	 * lead to a race condition where the pt is destroyed before
-	 * the pt switch commands get executed by the GPU, leading to
-	 * pagefaults.
-	 */
-	if (drawctxt != NULL && kgsl_context_detached(&drawctxt->base))
-		return -ENOENT;
+	device->active_context_count =
+			_adreno_count_active_contexts(adreno_dev,
+					__count_context, NULL);
 
-	/* Get a refcount to the new instance */
-	if (drawctxt) {
-		if (!_kgsl_context_get(&drawctxt->base))
-			return -ENOENT;
+	if (drawqueue)
+		drawqueue->active_context_count =
+				_adreno_count_active_contexts(adreno_dev,
+					__count_drawqueue_context, drawqueue);
 
-		new_pt = drawctxt->base.proc_priv->pagetable;
-	} else {
-		 /* No context - set the default pagetable and thats it. */
-		new_pt = device->mmu.defaultpagetable;
-	}
-
-	ret = adreno_iommu_set_pt_ctx(rb, new_pt, drawctxt);
-	if (ret)
-		goto err;
-
-	if (rb->drawctxt_active) {
-		/* Wait for the timestamp to expire */
-		if (kgsl_add_event(device, &rb->events, rb->timestamp,
-			_drawctxt_switch_wait_callback,
-			rb->drawctxt_active)) {
-			kgsl_context_put(&rb->drawctxt_active->base);
-		}
-	}
-	trace_adreno_drawctxt_switch(rb, drawctxt);
-
-	rb->drawctxt_active = drawctxt;
-	return 0;
-err:
-	if (drawctxt)
-		kgsl_context_put(&drawctxt->base);
-	return ret;
+	spin_unlock(&adreno_dev->active_list_lock);
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef __SDE_VM_H__
@@ -188,6 +189,8 @@ struct sde_vm_ops {
  * @msgq_listener_thread - handle to msgq receiver thread
  * @vm_work - kthread work obj for msgq
  * @msgq_handle - handle to display msgq
+ * @lastclose_in_progress - boolean entry to check if
+ *                          lastclose is in progress
  */
 struct sde_vm {
 	struct mutex vm_res_lock;
@@ -199,6 +202,7 @@ struct sde_vm {
 	struct task_struct *msgq_listener_thread;
 	struct sde_vm_msg_work vm_work;
 	void *msgq_handle;
+	bool lastclose_in_progress;
 };
 
 /**
@@ -220,7 +224,7 @@ struct sde_vm_primary {
 struct sde_vm_trusted {
 	struct sde_vm base;
 	struct sde_vm_irq_desc *irq_desc;
-	struct hh_sgl_desc *sgl_desc;
+	struct gh_sgl_desc *sgl_desc;
 };
 
 #if IS_ENABLED(CONFIG_DRM_SDE_VM)
@@ -285,6 +289,23 @@ static inline struct sde_vm_ops *sde_vm_get_ops(struct sde_kms *sde_kms)
 
 	return &sde_kms->vm->vm_ops;
 }
+
+/**
+ * sde_vm_owns_hw - checks if the executing VM currently has HW ownership (caller must be holding
+ *                  the sde_vm_lock)
+ * @sde_kms - pointer to sde_kms
+ * @return - true if this VM currently owns the HW
+ */
+static inline bool sde_vm_owns_hw(struct sde_kms *sde_kms)
+{
+	struct sde_vm_ops *vm_ops = sde_kms ? sde_vm_get_ops(sde_kms) : NULL;
+
+	if (vm_ops && vm_ops->vm_owns_hw)
+		return vm_ops->vm_owns_hw(sde_kms);
+
+	return true;
+}
+
 #else
 static inline int sde_vm_primary_init(struct sde_kms *kms)
 {
@@ -312,6 +333,11 @@ static inline void sde_vm_unlock(struct sde_kms *sde_kms)
 static inline struct sde_vm_ops *sde_vm_get_ops(struct sde_kms *sde_kms)
 {
 	return NULL;
+}
+
+static inline bool sde_vm_owns_hw(struct sde_kms *sde_kms)
+{
+	return true;
 }
 
 #endif /* IS_ENABLED(CONFIG_DRM_SDE_VM) */

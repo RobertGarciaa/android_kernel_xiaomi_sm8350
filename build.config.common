@@ -1,12 +1,10 @@
-BRANCH=android11-5.4
-KMI_GENERATION=2
+echo 'ERROR: Do not source build.config.common. Instead:
+    - If you need -D__ANDROID_COMMON_KERNEL__ in KCFLAGS, set kernel_build.kcflags.
 
-LLVM=1
-CLANG_PREBUILT_BIN=prebuilts-master/clang/host/linux-x86/clang-r416183b/bin
-DEPMOD=depmod
-BUILDTOOLS_PREBUILT_BIN=build/build-tools/path/linux-x86
-
-KCFLAGS="${KCFLAGS} -D__ANDROID_COMMON_KERNEL__"
-STOP_SHIP_TRACEPRINTK=1
-IN_KERNEL_MODULES=1
-DO_NOT_STRIP_MODULES=1
+    After you clean up the aforementioned build configs:
+    - If you still have build configs, use:
+        . ${ROOT_DIR}/${KERNEL_DIR}/build.config.constants
+      at the top of your build config, and file a bug with your existing build config.
+    - If you do not have any build configs, delete kernel_build.build_config entirely.
+' >&2
+exit 1

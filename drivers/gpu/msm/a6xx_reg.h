@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _A6XX_REG_H
@@ -114,6 +114,8 @@
 #define A6XX_CP_IB2_REM_SIZE             0x92D
 #define A6XX_CP_ALWAYS_ON_COUNTER_LO     0x980
 #define A6XX_CP_ALWAYS_ON_COUNTER_HI     0x981
+#define A6XX_CP_ALWAYS_ON_CONTEXT_LO     0x982
+#define A6XX_CP_ALWAYS_ON_CONTEXT_HI     0x983
 #define A6XX_CP_AHB_CNTL                 0x98D
 #define A6XX_CP_APERTURE_CNTL_HOST       0xA00
 #define A6XX_CP_APERTURE_CNTL_CD         0xA03
@@ -413,6 +415,7 @@
 #define A6XX_RBBM_ISDB_CNT                       0x533
 #define A6XX_RBBM_NC_MODE_CNTL                   0X534
 #define A6XX_RBBM_SNAPSHOT_STATUS                0x535
+#define A6XX_RBBM_LPAC_GBIF_CLIENT_QOS_CNTL      0x5ff
 
 #define A6XX_RBBM_SECVID_TRUST_CNTL              0xF400
 #define A6XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO     0xF800
@@ -549,12 +552,12 @@
 #define A6XX_RBBM_CLOCK_CNTL_FCHE        0x00123
 #define A6XX_RBBM_CLOCK_DELAY_FCHE       0x00124
 #define A6XX_RBBM_CLOCK_HYST_FCHE        0x00125
-#define A6XX_RBBM_CLOCK_CNTL_GLC         0x0012B
-#define A6XX_RBBM_CLOCK_DELAY_GLC        0x00129
-#define A6XX_RBBM_CLOCK_HYST_GLC         0x0012A
 #define A6XX_RBBM_CLOCK_CNTL_MHUB        0x00126
 #define A6XX_RBBM_CLOCK_DELAY_MHUB       0x00127
 #define A6XX_RBBM_CLOCK_HYST_MHUB        0x00128
+#define A6XX_RBBM_CLOCK_DELAY_GLC        0x00129
+#define A6XX_RBBM_CLOCK_HYST_GLC         0x0012a
+#define A6XX_RBBM_CLOCK_CNTL_GLC         0x0012b
 
 #define A6XX_GMUAO_GMU_CGC_MODE_CNTL     0x23b09
 #define A6XX_GMUAO_GMU_CGC_DELAY_CNTL    0x23b0a
@@ -856,6 +859,7 @@
 #define GBIF_AXI1_WRITE_DATA_TOTAL_BEATS   47
 
 /* GBIF registers */
+#define A6XX_GBIF_CX_CONFIG               0x3c00
 #define A6XX_GBIF_SCACHE_CNTL0            0x3c01
 #define A6XX_GBIF_SCACHE_CNTL1            0x3c02
 #define A6XX_GBIF_QSB_SIDE0               0x3c03
@@ -1015,8 +1019,6 @@
 #define A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_8_H	0x1F875
 #define A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_9_L	0x1F876
 #define A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_9_H	0x1F877
-#define A6XX_GMU_CX_GMU_ALWAYS_ON_COUNTER_L	0x1F888
-#define A6XX_GMU_CX_GMU_ALWAYS_ON_COUNTER_H	0x1F889
 #define A6XX_GMU_CX_GMU_PERF_COUNTER_ENABLE	0x1F8A0
 #define A6XX_GMU_CX_GMU_PERF_COUNTER_SELECT_0	0x1F8A1
 #define A6XX_GMU_CX_GMU_PERF_COUNTER_SELECT_1	0x1F8A2
@@ -1077,6 +1079,7 @@
 #define A6XX_GMU_GENERAL_1			0x1F9C6
 #define A6XX_GMU_GENERAL_6			0x1F9CB
 #define A6XX_GMU_GENERAL_7			0x1F9CC
+#define A6XX_GMU_GENERAL_11			0x1F9D0
 
 /* ISENSE registers */
 #define A6XX_GMU_ISENSE_CTRL			0x1F95D
@@ -1119,11 +1122,19 @@
 #define A6XX_GMU_AHB_FENCE_RANGE_0		0x23B11
 #define A6XX_GMU_AHB_FENCE_RANGE_1		0x23B12
 
+/* GMU countables */
+#define A6XX_GMU_CM3_BUSY_CYCLES		0
+
 /* GPUCC registers */
-#define A6XX_GPU_CC_GX_GDSCR                   0x24403
-#define A6XX_GPU_CC_GX_DOMAIN_MISC             0x24542
-#define A6XX_GPU_CC_GX_DOMAIN_MISC3            0x24563
-#define A6XX_GPU_CC_CX_GDSCR                   0x2441B
+#define A6XX_GPU_CC_GX_GDSCR			0x24403
+#define A6XX_GPU_CC_GX_DOMAIN_MISC		0x24542
+#define A6XX_GPU_CC_GX_DOMAIN_MISC3		0x24563
+#define A6XX_GPU_CC_CX_CFG_GDSCR		0x2441C
+
+/* GPUCC offsets are different for A662 */
+#define A662_GPU_CC_GX_GDSCR			0x26417
+#define A662_GPU_CC_GX_DOMAIN_MISC3		0x26541
+#define A662_GPU_CC_CX_CFG_GDSCR		0x26443
 
 /* GPU CPR registers */
 #define A6XX_GPU_CPR_FSM_CTL			0x26801
@@ -1147,6 +1158,12 @@
 #define A6XX_RSCC_TCS1_DRV0_STATUS                      0x003EE
 #define A6XX_RSCC_TCS2_DRV0_STATUS                      0x00496
 #define A6XX_RSCC_TCS3_DRV0_STATUS                      0x0053E
+#define A6XX_RSCC_TCS4_DRV0_STATUS                      0x005E6
+#define A6XX_RSCC_TCS5_DRV0_STATUS                      0x0068E
+#define A6XX_RSCC_TCS6_DRV0_STATUS                      0x00736
+#define A6XX_RSCC_TCS7_DRV0_STATUS                      0x007DE
+#define A6XX_RSCC_TCS8_DRV0_STATUS                      0x00886
+#define A6XX_RSCC_TCS9_DRV0_STATUS                      0x0092E
 
 /* GPU PDC sequencer registers in AOSS.RPMh domain */
 #define PDC_GPU_ENABLE_PDC			0x1140
@@ -1211,6 +1228,15 @@
 #define A6XX_GPUHTW_LLC_SCID_SHIFT		25
 #define A6XX_GPUHTW_LLC_SCID_MASK \
 	(((1 << A6XX_GPU_LLC_SCID_NUM_BITS) - 1) << A6XX_GPUHTW_LLC_SCID_SHIFT)
+
+/* FUSA registers */
+#define A6XX_GPU_FUSA_REG_BASE			0x3FC00
+#define A6XX_GPU_FUSA_REG_ECC_CTRL			0x3FC00
+#define A6XX_GPU_FUSA_REG_CSR_PRIY			0x3FC52
+#define A6XX_GPU_FUSA_DISABLE_NUM_BITS			4
+#define A6XX_GPU_FUSA_DISABLE_BITS			0x5
+#define A6XX_GPU_FUSA_DISABLE_MASK \
+	((1 << A6XX_GPU_FUSA_DISABLE_NUM_BITS) - 1)
 
 #endif /* _A6XX_REG_H */
 

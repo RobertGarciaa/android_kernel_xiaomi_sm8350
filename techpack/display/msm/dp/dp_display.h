@@ -1,61 +1,30 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
- * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _DP_DISPLAY_H_
 #define _DP_DISPLAY_H_
 
 #include <linux/list.h>
-#include <drm/drmP.h>
 #include <drm/sde_drm.h>
 
 #include "dp_panel.h"
-#include "dp_parser.h"
 
-#define DP_MST_SIM_MAX_PORTS	8
-#define MAX_DP_ACTIVE_DISPLAY	8
-#define MAX_DP_ACTIVE_BOOT_DISPLAY 1
-
-#define MAX_CMDLINE_PARAM_LEN 512
 
 enum dp_drv_state {
 	PM_DEFAULT,
 	PM_SUSPEND,
 };
 
-struct dp_mst_hpd_info {
-	bool mst_protocol;
-	bool mst_hpd_sim;
-	u32 mst_port_cnt;
-	u8 *edid;
-	bool mst_sim_add_con;
-	bool mst_sim_remove_con;
-	int mst_sim_remove_con_id;
-};
-
-struct dp_display_info {
-	u32 cell_idx;
-	u32 intf_idx[DP_STREAM_MAX];
-	u32 phy_idx;
-	u32 stream_cnt;
-};
-
-struct dp_display_boot_param {
-	char name[MAX_CMDLINE_PARAM_LEN];
-	char *boot_param;
-	bool boot_disp_en;
-	void *disp;
-};
-
 struct dp_mst_drm_cbs {
 	void (*hpd)(void *display, bool hpd_status);
-	void (*hpd_irq)(void *display, struct dp_mst_hpd_info *info);
+	void (*hpd_irq)(void *display);
 	void (*set_drv_state)(void *dp_display,
 			enum dp_drv_state mst_state);
-	int (*set_mgr_state)(void *dp_display, bool state,
-			struct dp_mst_hpd_info *info);
+	int (*set_mgr_state)(void *dp_display, bool state);
+	void (*set_mst_mode_params)(void *dp_display, struct dp_display_mode *mode);
 };
 
 struct dp_mst_drm_install_info {
@@ -70,19 +39,6 @@ struct dp_mst_caps {
 	struct drm_dp_aux *drm_aux;
 };
 
-struct dp_mst_connector {
-	bool debug_en;
-	int con_id;
-	int hdisplay;
-	int vdisplay;
-	int vrefresh;
-	int aspect_ratio;
-	struct drm_connector *conn;
-	struct mutex lock;
-	struct list_head list;
-	enum drm_connector_status state;
-};
-
 struct dp_display {
 	struct drm_device *drm_dev;
 	struct dp_bridge *bridge;
@@ -90,15 +46,14 @@ struct dp_display {
 	void *base_dp_panel;
 	bool is_sst_connected;
 	bool is_mst_supported;
-	bool is_edp;
+	bool dp_mst_lm_merge_enable;
 	bool dsc_cont_pps;
 	u32 max_pclk_khz;
 	void *dp_mst_prv_info;
 	u32 max_mixer_count;
 	u32 max_dsc_count;
-	bool cont_splash_enabled;
-	bool no_backlight_support;
-	bool ext_hpd_en;
+	void *dp_ipc_log;
+	void *dp_aux_ipc_log;
 
 	int (*enable)(struct dp_display *dp_display, void *panel);
 	int (*post_enable)(struct dp_display *dp_display, void *panel);
@@ -123,8 +78,6 @@ struct dp_display {
 				bool dhdr_update);
 	int (*set_colorspace)(struct dp_display *dp_display, void *panel,
 				u32 colorspace);
-	int (*set_backlight)(struct dp_display *dp_display, void *panel,
-				u32 bl_lvl);
 	int (*post_init)(struct dp_display *dp_display);
 	int (*mst_install)(struct dp_display *dp_display,
 			struct dp_mst_drm_install_info *mst_install_info);
@@ -138,9 +91,6 @@ struct dp_display {
 			struct edid *edid);
 	int (*mst_connector_update_link_info)(struct dp_display *dp_display,
 			struct drm_connector *connector);
-	int (*mst_get_connector_info)(struct dp_display *dp_display,
-			struct drm_connector *connector,
-			struct dp_mst_connector *mst_conn);
 	int (*mst_get_fixed_topology_port)(struct dp_display *dp_display,
 			u32 strm_id, u32 *port_num);
 	int (*get_mst_caps)(struct dp_display *dp_display,
@@ -158,26 +108,24 @@ struct dp_display {
 	int (*get_available_dp_resources)(struct dp_display *dp_display,
 			const struct msm_resource_caps_info *avail_res,
 			struct msm_resource_caps_info *max_dp_avail_res);
+	void (*clear_reservation)(struct dp_display *dp, struct dp_panel *panel);
+	int (*get_mst_pbn_div)(struct dp_display *dp);
+	int (*get_active_stream_count)(struct dp_display *dp_display);
 	int (*get_display_type)(struct dp_display *dp_display,
 			const char **display_type);
 	int (*mst_get_fixed_topology_display_type)(struct dp_display *dp_display,
 			u32 strm_id, const char **display_type);
-	int (*edp_detect)(struct dp_display *dp_display);
 };
+
+void *get_ipc_log_context(void);
 
 #if IS_ENABLED(CONFIG_DRM_MSM_DP)
 int dp_display_get_num_of_displays(void);
-int dp_display_get_num_of_boot_displays(void);
 int dp_display_get_displays(void **displays, int count);
 int dp_display_get_num_of_streams(void);
-int dp_display_get_info(void *dp_display, struct dp_display_info *dp_info);
-int dp_display_cont_splash_config(void *display);
+int dp_display_mmrm_callback(struct mmrm_client_notifier_data *notifier_data);
 #else
 static inline int dp_display_get_num_of_displays(void)
-{
-	return 0;
-}
-static inline int dp_display_get_num_of_boot_displays(void)
 {
 	return 0;
 }
@@ -189,16 +137,12 @@ static inline int dp_display_get_num_of_streams(void)
 {
 	return 0;
 }
-static inline int dp_display_get_info(void *dp_display, struct dp_display_info *dp_info)
-{
-	return 0;
-}
 static inline int dp_connector_update_pps(struct drm_connector *connector,
 		char *pps_cmd, void *display)
 {
 	return 0;
 }
-static inline int dp_display_cont_splash_config(void *display)
+static inline int dp_display_mmrm_callback(struct mmrm_client_notifier_data *notifier_data)
 {
 	return 0;
 }

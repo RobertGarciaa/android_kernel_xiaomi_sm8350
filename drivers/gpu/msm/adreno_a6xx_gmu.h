@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #ifndef __ADRENO_A6XX_GMU_H
 #define __ADRENO_A6XX_GMU_H
@@ -9,131 +10,6 @@
 
 #include "adreno_a6xx_hfi.h"
 #include "kgsl_gmu_core.h"
-
-#define GMU_FREQUENCY   200000000
-
-#define GMU_PWR_LEVELS  2
-#define MAX_GMUFW_SIZE	0x8000	/* in bytes */
-
-#define GMU_VER_MAJOR(ver) (((ver) >> 28) & 0xF)
-#define GMU_VER_MINOR(ver) (((ver) >> 16) & 0xFFF)
-#define GMU_VER_STEP(ver) ((ver) & 0xFFFF)
-#define GMU_VERSION(major, minor) \
-	((((major) & 0xF) << 28) | (((minor) & 0xFFF) << 16))
-
-#define GMU_INT_WDOG_BITE		BIT(0)
-#define GMU_INT_RSCC_COMP		BIT(1)
-#define GMU_INT_FENCE_ERR		BIT(3)
-#define GMU_INT_DBD_WAKEUP		BIT(4)
-#define GMU_INT_HOST_AHB_BUS_ERR	BIT(5)
-#define GMU_AO_INT_MASK		\
-		(GMU_INT_WDOG_BITE |	\
-		GMU_INT_FENCE_ERR |	\
-		GMU_INT_HOST_AHB_BUS_ERR)
-
-/* Bitmask for GPU low power mode enabling and hysterisis*/
-#define SPTP_ENABLE_MASK (BIT(2) | BIT(0))
-#define IFPC_ENABLE_MASK (BIT(1) | BIT(0))
-#define HW_NAP_ENABLE_MASK	BIT(0)
-#define MIN_BW_ENABLE_MASK	BIT(12)
-#define MIN_BW_HYST		0xFA0
-
-/* Bitmask for RPMH capability enabling */
-#define RPMH_INTERFACE_ENABLE	BIT(0)
-#define LLC_VOTE_ENABLE			BIT(4)
-#define DDR_VOTE_ENABLE			BIT(8)
-#define MX_VOTE_ENABLE			BIT(9)
-#define CX_VOTE_ENABLE			BIT(10)
-#define GFX_VOTE_ENABLE			BIT(11)
-#define RPMH_ENABLE_MASK	(RPMH_INTERFACE_ENABLE	| \
-				LLC_VOTE_ENABLE		| \
-				DDR_VOTE_ENABLE		| \
-				MX_VOTE_ENABLE		| \
-				CX_VOTE_ENABLE		| \
-				GFX_VOTE_ENABLE)
-
-/* Constants for GMU OOBs */
-#define OOB_BOOT_OPTION         0
-#define OOB_SLUMBER_OPTION      1
-
-/* Gmu FW block header format */
-struct gmu_block_header {
-	uint32_t addr;
-	uint32_t size;
-	uint32_t type;
-	uint32_t value;
-};
-
-/* GMU Block types */
-#define GMU_BLK_TYPE_DATA 0
-#define GMU_BLK_TYPE_PREALLOC_REQ 1
-#define GMU_BLK_TYPE_CORE_VER 2
-#define GMU_BLK_TYPE_CORE_DEV_VER 3
-#define GMU_BLK_TYPE_PWR_VER 4
-#define GMU_BLK_TYPE_PWR_DEV_VER 5
-#define GMU_BLK_TYPE_HFI_VER 6
-#define GMU_BLK_TYPE_PREALLOC_PERSIST_REQ 7
-
-/* For GMU Logs*/
-#define GMU_LOG_SIZE  SZ_16K
-
-/* GMU memdesc entries */
-#define GMU_KERNEL_ENTRIES		16
-
-enum gmu_mem_type {
-	GMU_ITCM = 0,
-	GMU_ICACHE,
-	GMU_CACHE = GMU_ICACHE,
-	GMU_DTCM,
-	GMU_DCACHE,
-	GMU_NONCACHED_KERNEL,
-	GMU_NONCACHED_USER,
-	GMU_MEM_TYPE_MAX,
-};
-
-/**
- * struct gmu_memdesc - Gmu shared memory object descriptor
- * @hostptr: Kernel virtual address
- * @gmuaddr: GPU virtual address
- * @physaddr: Physical address of the memory object
- * @size: Size of the memory object
- */
-struct gmu_memdesc {
-	void *hostptr;
-	u32 gmuaddr;
-	phys_addr_t physaddr;
-	u32 size;
-};
-
-struct rpmh_votes_t {
-	uint32_t gx_votes[MAX_GX_LEVELS];
-	uint32_t cx_votes[MAX_CX_LEVELS];
-};
-
-struct kgsl_mailbox {
-	struct mbox_client client;
-	struct mbox_chan *channel;
-};
-
-struct icc_path;
-
-struct gmu_vma_entry {
-	/** @start: Starting virtual address of the vma */
-	u32 start;
-	/** @size: Size of this vma */
-	u32 size;
-	/** @next_va: Next available virtual address in this vma */
-	u32 next_va;
-};
-
-enum {
-	GMU_PRIV_FIRST_BOOT_DONE = 0,
-	GMU_PRIV_GPU_STARTED,
-	GMU_PRIV_HFI_STARTED,
-	GMU_PRIV_RSCC_SLEEP_DONE,
-	GMU_PRIV_PM_SUSPEND,
-	GMU_PRIV_PDC_RSC_LOADED,
-};
 
 /**
  * struct a6xx_gmu_device - GMU device structure
@@ -148,9 +24,6 @@ enum {
  * @num_bwlevel: number of GPU BW levels
  * @num_cnocbwlevel: number CNOC BW levels
  * @rpmh_votes: RPMh TCS command set for GPU, GMU voltage and bw scaling
- * @cx_gdsc: CX headswitch that controls power of GMU and
-		subsystem peripherals
- * @gx_gdsc: GX headswitch that controls power of GPU subsystem
  * @clks: GPU subsystem clocks required for GMU functionality
  * @wakeup_pwrlevel: GPU wake up power/DCVS level in case different
  *		than default power level
@@ -170,20 +43,25 @@ struct a6xx_gmu_device {
 	struct platform_device *pdev;
 	int irq;
 	const struct firmware *fw_image;
-	struct gmu_memdesc *dump_mem;
-	struct gmu_memdesc *gmu_log;
+	struct kgsl_memdesc *dump_mem;
+	struct kgsl_memdesc *gmu_log;
+	/** @vrb: GMU virtual register bank memory */
+	struct kgsl_memdesc *vrb;
+	/** @trace: gmu trace container */
+	struct kgsl_gmu_trace trace;
 	struct a6xx_hfi hfi;
-	/** @pwrlevels: Array of GMU power levels */
-	struct regulator *cx_gdsc;
-	struct regulator *gx_gdsc;
 	struct clk_bulk_data *clks;
 	/** @num_clks: Number of entries in the @clks array */
 	int num_clks;
 	unsigned int idle_level;
+	/** @freqs: Array of GMU frequencies */
+	u32 freqs[GMU_MAX_PWRLEVELS];
+	/** @vlvls: Array of GMU voltage levels */
+	u32 vlvls[GMU_MAX_PWRLEVELS];
 	struct kgsl_mailbox mailbox;
 	bool preallocations;
 	/** @gmu_globals: Array to store gmu global buffers */
-	struct gmu_memdesc gmu_globals[GMU_KERNEL_ENTRIES];
+	struct kgsl_memdesc gmu_globals[GMU_KERNEL_ENTRIES];
 	/** @global_entries: To keep track of number of gmu buffers */
 	u32 global_entries;
 	struct gmu_vma_entry *vma;
@@ -207,10 +85,30 @@ struct a6xx_gmu_device {
 	void __iomem *rdpm_cx_virt;
 	/** @rdpm_mx_virt: Pointer where the RDPM MX block is mapped */
 	void __iomem *rdpm_mx_virt;
-	/** @log_stream_enable: GMU log streaming enable */
+	/** @log_stream_enable: GMU log streaming enable. Disabled by default */
 	bool log_stream_enable;
+	/** @log_group_mask: Allows overriding default GMU log group mask */
+	u32 log_group_mask;
+	struct kobject log_kobj;
+	/*
+	 * @perf_ddr_bw: The lowest ddr bandwidth that puts CX at a corner at
+	 * which GMU can run at higher frequency.
+	 */
+	u32 perf_ddr_bw;
 	/** @num_oob_perfcntr: Number of active oob_perfcntr requests */
 	u32 num_oob_perfcntr;
+	/** @pdc_cfg_base: Base address of PDC cfg registers */
+	void __iomem *pdc_cfg_base;
+	/** @pdc_seq_base: Base address of PDC seq registers */
+	void __iomem *pdc_seq_base;
+	/** @stats_enable: GMU stats feature enable */
+	bool stats_enable;
+	/** @stats_mask: GMU performance countables to enable */
+	u32 stats_mask;
+	/** @stats_interval: GMU performance counters sampling interval */
+	u32 stats_interval;
+	/** @stats_kobj: kernel object for GMU stats directory in sysfs */
+	struct kobject stats_kobj;
 };
 
 /* Helper function to get to a6xx gmu device from adreno device */
@@ -225,14 +123,32 @@ struct adreno_device *a6xx_gmu_to_adreno(struct a6xx_gmu_device *gmu);
  * @addr: Desired gmu virtual address
  * @size: Size of the buffer in bytes
  * @vma_id: Target gmu vma where this bufer should be mapped
+ * @va_align: Alignment as a power of two(2^n) bytes for the GMU VA
  *
  * This function allocates a buffer and maps it in
  * the desired gmu vma
  *
  * Return: Pointer to the memory descriptor or error pointer on failure
  */
-struct gmu_memdesc *reserve_gmu_kernel_block(struct a6xx_gmu_device *gmu,
-	u32 addr, u32 size, u32 vma_id);
+struct kgsl_memdesc *reserve_gmu_kernel_block(struct a6xx_gmu_device *gmu,
+	u32 addr, u32 size, u32 vma_id, u32 va_align);
+
+/**
+ * reserve_gmu_kernel_block_fixed() - Maps phyical resource address to gmu
+ * @gmu: Pointer to the a6xx gmu device
+ * @addr: Desired gmu virtual address
+ * @size: Size of the buffer in bytes
+ * @vma_id: Target gmu vma where this buffer should be mapped
+ * @resource: Name of the resource to get the size and address to allocate
+ * @attrs: Attributes for the mapping
+ * @va_align: Alignment as a power of two(2^n) bytes for the GMU VA
+ *
+ * This function maps the physcial resource address to desired gmu vma
+ *
+ * Return: Pointer to the memory descriptor or error pointer on failure
+ */
+struct kgsl_memdesc *reserve_gmu_kernel_block_fixed(struct a6xx_gmu_device *gmu,
+	u32 addr, u32 size, u32 vma_id, const char *resource, int attrs, u32 va_align);
 
 /**
  * a6xx_build_rpmh_tables - Build the rpmh tables
@@ -246,12 +162,12 @@ int a6xx_build_rpmh_tables(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_gmu_gx_is_on - Check if GX is on
- * @device: Pointer to KGSL device
+ * @adreno_dev: Pointer to the adreno device
  *
  * This function reads pwr status registers to check if GX
  * is on or off
  */
-bool a6xx_gmu_gx_is_on(struct kgsl_device *device);
+bool a6xx_gmu_gx_is_on(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_gmu_device_snapshot - A6XX GMU snapshot function
@@ -276,12 +192,12 @@ int a6xx_gmu_device_probe(struct platform_device *pdev,
 	u32 chipid, const struct adreno_gpu_core *gpucore);
 
 /**
- * a6xx_gmu_restart - Reset and restart the gmu
- * @device: Pointer to the kgsl device
+ * a6xx_gmu_reset - Reset and restart the gmu
+ * @adreno_dev: Pointer to the adreno device
  *
  * Return: 0 on success or negative error on failure
  */
-int a6xx_gmu_restart(struct kgsl_device *device);
+int a6xx_gmu_reset(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_enable_gpu_irq - Enable gpu interrupt
@@ -346,12 +262,10 @@ int a6xx_gmu_memory_init(struct adreno_device *adreno_dev);
 void a6xx_gmu_aop_send_acd_state(struct a6xx_gmu_device *gmu, bool flag);
 
 /**
- * a6xx_gmu_enable_clocks - Enable gmu clocks
+ * a6xx_gmu_disable_gdsc - Disable gmu gdsc
  * @adreno_dev: Pointer to the adreno device
- *
- * Return: 0 on success or negative error on failure
  */
-int a6xx_gmu_enable_gdsc(struct adreno_device *adreno_dev);
+void a6xx_gmu_disable_gdsc(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_gmu_load_fw - Load gmu firmware
@@ -511,17 +425,29 @@ void a6xx_gmu_remove(struct kgsl_device *device);
 /**
  * a6xx_gmu_enable_clks - Enable gmu clocks
  * @adreno_dev: Pointer to the adreno device
+ * @level: GMU frequency level
  *
  * Return: 0 on success or negative error on failure
  */
-int a6xx_gmu_enable_clks(struct adreno_device *adreno_dev);
+int a6xx_gmu_enable_clks(struct adreno_device *adreno_dev, u32 level);
 
 /**
- * a6xx_gmu_enable_gdsc - Enable gmu gdsc
+ * a6xx_gmu_handle_watchdog - Handle watchdog interrupt
  * @adreno_dev: Pointer to the adreno device
- *
- * Return: 0 on success or negative error on failure
  */
-int a6xx_gmu_enable_gdsc(struct adreno_device *adreno_dev);
+void a6xx_gmu_handle_watchdog(struct adreno_device *adreno_dev);
+
+/**
+ * a6xx_gmu_send_nmi - Send NMI to GMU
+ * @device: Pointer to the kgsl device
+ * @force: Boolean to forcefully send NMI irrespective of GMU state
+ */
+void a6xx_gmu_send_nmi(struct kgsl_device *device, bool force);
+
+/**
+ * a6xx_gmu_add_to_minidump - Register a6xx_device with va minidump
+ * @adreno_dev: Pointer to the adreno device
+ */
+int a6xx_gmu_add_to_minidump(struct adreno_device *adreno_dev);
 
 #endif

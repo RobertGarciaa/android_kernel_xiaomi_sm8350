@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2019-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #include <linux/module.h>
 #include <linux/build_bug.h>
+#include <linux/stringify.h>
 
 #include "cam_req_mgr_dev.h"
 #include "cam_sync_api.h"
@@ -20,14 +22,15 @@
 #include "cam_cci_dev.h"
 #include "cam_sensor_dev.h"
 #include "cam_actuator_dev.h"
+#ifdef CONFIG_AF_NOISE_ELIMINATION
+#include "mot_actuator.h"
+#endif
 #include "cam_csiphy_dev.h"
 #include "cam_eeprom_dev.h"
 #include "cam_ois_dev.h"
+#include "pm6125_flash_gpio.h"
 
-#if IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2) || \
-	IS_REACHABLE(CONFIG_LEDS_QTI_FLASH)
 #include "cam_flash_dev.h"
-#endif
 
 #include "a5_core.h"
 #include "ipe_core.h"
@@ -54,9 +57,13 @@
 
 #include "cam_top_tpg.h"
 #include "cam_tfe_dev.h"
-#include "cam_tfe_csid530.h"
+#include "cam_tfe_csid_dev.h"
 #include "cam_csid_ppi100.h"
 #include "camera_main.h"
+
+char camera_banner[] = "Camera-Banner: (" __stringify(KBUILD_BUILD_USER) "@"\
+	__stringify(KBUILD_BUILD_HOST) ")\
+	(" __stringify(KBUILD_BUILD_TIMESTAMP) ")";
 
 struct camera_submodule_component {
 	int (*init)(void);
@@ -82,7 +89,7 @@ static const struct camera_submodule_component camera_tfe[] = {
 #ifdef CONFIG_SPECTRA_TFE
 	{&cam_csid_ppi100_init_module, &cam_csid_ppi100_exit_module},
 	{&cam_tfe_init_module, &cam_tfe_exit_module},
-	{&cam_tfe_csid530_init_module, &cam_tfe_csid530_exit_module},
+	{&cam_tfe_csid_init_module, &cam_tfe_csid_exit_module},
 #endif
 };
 
@@ -105,12 +112,15 @@ static const struct camera_submodule_component camera_sensor[] = {
 	{&cam_cci_init_module, &cam_cci_exit_module},
 	{&cam_csiphy_init_module, &cam_csiphy_exit_module},
 	{&cam_actuator_driver_init, &cam_actuator_driver_exit},
+#ifdef CONFIG_AF_NOISE_ELIMINATION
+	{&mot_actuator_driver_init, &mot_actuator_driver_exit},
+#endif
 	{&cam_sensor_driver_init, &cam_sensor_driver_exit},
 	{&cam_eeprom_driver_init, &cam_eeprom_driver_exit},
 	{&cam_ois_driver_init, &cam_ois_driver_exit},
-#if IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2) || \
-	IS_REACHABLE(CONFIG_LEDS_QTI_FLASH)
 	{&cam_flash_init_module, &cam_flash_exit_module},
+#if IS_REACHABLE(CONFIG_CAMERA_FLASH_PWM)
+	{&pm6125_flash_gpio_init_module, &pm6125_flash_gpio_exit_module},
 #endif
 #endif
 };

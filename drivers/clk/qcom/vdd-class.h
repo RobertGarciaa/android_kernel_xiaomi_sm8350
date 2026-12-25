@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (c) 2019-2020, The Linux Foundation. All rights reserved. */
+/* Copyright (c) 2019-2021, The Linux Foundation. All rights reserved. */
 
 #ifndef __QCOM_CLK_VDD_CLASS_H__
 #define __QCOM_CLK_VDD_CLASS_H__
@@ -35,16 +35,20 @@ struct clk_vdd_class {
  * struct clk_vdd_class_data - per-clock vdd_class rate data
  *
  * @vdd_class:		voltage scaling requirement class
+ * @vdd_classes:	array of voltage scaling requirement class
  * @rate_max:		array of maximum clock rate in Hz supported at each
  *			voltage level, indexed by voltage level
  * @num_rate_max:	size of rate_max array
  * @vdd_rate:		cached rate of current vdd vote
+ * @num_vdd_classes:	size of vdd_classes array
  */
 struct clk_vdd_class_data {
 	struct clk_vdd_class	*vdd_class;
+	struct clk_vdd_class	**vdd_classes;
 	unsigned long		*rate_max;
 	int			num_rate_max;
 	int			vdd_level;
+	int			num_vdd_classes;
 };
 
 #define DEFINE_VDD_REGULATORS(_name, _num_levels, _num_regulators, _vdd_uv) \
@@ -70,8 +74,9 @@ int clk_find_vdd_level(struct clk_hw *hw, struct clk_vdd_class_data *vdd_data,
 				unsigned long rate);
 int clk_vote_vdd_level(struct clk_vdd_class_data *vdd_class, int level);
 int clk_unvote_vdd_level(struct clk_vdd_class_data *vdd_class, int level);
-int clk_list_rate_vdd_level(struct clk_hw *hw, unsigned int rate);
+int clk_get_vdd_voltage(struct clk_vdd_class_data *vdd_data, int vdd_level);
 int clk_regulator_init(struct device *dev, const struct qcom_cc_desc *desc);
+void clk_regulator_deinit(const struct qcom_cc_desc *desc);
 int clk_vdd_proxy_vote(struct device *dev, const struct qcom_cc_desc *desc);
 int clk_vdd_proxy_unvote(struct device *dev, const struct qcom_cc_desc *desc);
 #endif

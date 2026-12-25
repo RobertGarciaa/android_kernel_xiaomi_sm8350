@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2014-2020, The Linux Foundation. All rights reserved.
  */
 
@@ -66,7 +67,7 @@ TRACE_EVENT(sde_perf_update_bus,
 	unsigned long long ib_quota, u32 paths),
 	TP_ARGS(bus_id, ab_quota, ib_quota, paths),
 	TP_STRUCT__entry(
-			__field(u32, bus_id);
+			__field(u32, bus_id)
 			__field(u64, ab_quota)
 			__field(u64, ib_quota)
 			__field(u32, paths)
@@ -126,7 +127,7 @@ TRACE_EVENT(tracing_mark_write,
 	TP_fast_assign(
 			__entry->trace_type = trace_type;
 			__entry->pid = task ? task->tgid : 0;
-			__assign_str(trace_name, name);
+			__assign_str(trace_name);
 			__entry->value = value;
 	),
 	TP_printk("%c|%d|%s|%d", __entry->trace_type,
@@ -141,17 +142,47 @@ TRACE_EVENT(sde_evtlog,
 			__field(int, pid)
 			__string(evtlog_tag, tag)
 			__field(u32, tag_id)
+			__field(u32, d00)
+			__field(u32, d01)
+			__field(u32, d02)
+			__field(u32, d03)
+			__field(u32, d04)
+			__field(u32, d05)
+			__field(u32, d06)
+			__field(u32, d07)
+			__field(u32, d08)
+			__field(u32, d09)
+			__field(u32, d10)
+			__field(u32, d11)
+			__field(u32, d12)
+			__field(u32, d13)
+			__field(u32, d14)
 			__array(u32, data, SDE_TRACE_EVTLOG_SIZE)
 	),
 	TP_fast_assign(
 			__entry->pid = current->tgid;
-			__assign_str(evtlog_tag, tag);
+			__assign_str(evtlog_tag);
 			__entry->tag_id = tag_id;
 			if (cnt > SDE_TRACE_EVTLOG_SIZE)
 				cnt = SDE_TRACE_EVTLOG_SIZE;
 			memcpy(__entry->data, data, cnt * sizeof(u32));
 			memset(&__entry->data[cnt], 0,
 				(SDE_TRACE_EVTLOG_SIZE - cnt) * sizeof(u32));
+			__entry->d00 = __entry->data[0];
+			__entry->d01 = __entry->data[1];
+			__entry->d02 = __entry->data[2];
+			__entry->d03 = __entry->data[3];
+			__entry->d04 = __entry->data[4];
+			__entry->d05 = __entry->data[5];
+			__entry->d06 = __entry->data[6];
+			__entry->d07 = __entry->data[7];
+			__entry->d08 = __entry->data[8];
+			__entry->d09 = __entry->data[9];
+			__entry->d10 = __entry->data[10];
+			__entry->d11 = __entry->data[11];
+			__entry->d12 = __entry->data[12];
+			__entry->d13 = __entry->data[13];
+			__entry->d14 = __entry->data[14];
 	),
 	TP_printk("%d|%s:%d|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x|0x%x",
 			__entry->pid, __get_str(evtlog_tag),
@@ -387,6 +418,34 @@ TRACE_EVENT(sde_perf_uidle_status,
 			__entry->uidle_fal_status_1,
 			__entry->uidle_status,
 			__entry->uidle_en_fal10
+			)
+);
+
+TRACE_EVENT(sde_hw_fence_status,
+	TP_PROTO(u32 crtc,
+			char *fence,
+			u32 hw_fence_start_timestamp,
+			u32 hw_fence_end_timestamp),
+	TP_ARGS(crtc,
+			fence,
+			hw_fence_start_timestamp,
+			hw_fence_end_timestamp),
+	TP_STRUCT__entry(
+			__field(u32, crtc)
+			__field(char *, fence)
+			__field(u32, hw_fence_start_timestamp)
+			__field(u32, hw_fence_end_timestamp)),
+	TP_fast_assign(
+			__entry->crtc = crtc;
+			__entry->fence = fence;
+			__entry->hw_fence_start_timestamp = hw_fence_start_timestamp;
+			__entry->hw_fence_end_timestamp = hw_fence_end_timestamp;),
+	TP_printk(
+		"crtc:%d %s hw-fence start timestamp:%llu end timestamp:%llu",
+			__entry->crtc,
+			__entry->fence,
+			__entry->hw_fence_start_timestamp,
+			__entry->hw_fence_end_timestamp
 			)
 );
 

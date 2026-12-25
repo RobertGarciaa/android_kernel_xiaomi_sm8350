@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _ADRENO_A6XX_HWSCHED_H_
 #define _ADRENO_A6XX_HWSCHED_H_
 
 #include "adreno_a6xx_hwsched_hfi.h"
-#include "adreno_hwsched.h"
 
 /**
  * struct a6xx_hwsched_device - Container for the a6xx hwscheduling device
@@ -17,8 +17,6 @@ struct a6xx_hwsched_device {
 	struct a6xx_device a6xx_dev;
 	/** @hwsched_hfi: Container for hwscheduling specific hfi resources */
 	struct a6xx_hwsched_hfi hwsched_hfi;
-	/** @hwsched: Container for the hardware dispatcher */
-	struct adreno_hwsched hwsched;
 };
 
 /**
@@ -35,10 +33,14 @@ int a6xx_hwsched_probe(struct platform_device *pdev,
 	u32 chipid, const struct adreno_gpu_core *gpucore);
 
 /**
- * a6xx_hwsched_restart - Restart the gmu and gpu
+ * a6xx_hwsched_reset_replay - Restart the gmu and gpu
  * @adreno_dev: Pointer to the adreno device
+ *
+ * Restart the GMU and GPU and replay the inflight commands
+
+ * Return: 0 on success or negative error on failure
  */
-void a6xx_hwsched_restart(struct adreno_device *adreno_dev);
+int a6xx_hwsched_reset_replay(struct adreno_device *adreno_dev);
 
 /**
  * a6xx_hwsched_snapshot - take a6xx hwsched snapshot
@@ -49,4 +51,50 @@ void a6xx_hwsched_restart(struct adreno_device *adreno_dev);
  */
 void a6xx_hwsched_snapshot(struct adreno_device *adreno_dev,
 	struct kgsl_snapshot *snapshot);
+
+/**
+ * a6xx_hwsched_handle_watchdog - Handle watchdog interrupt
+ * @adreno_dev: Pointer to the adreno device
+ */
+void a6xx_hwsched_handle_watchdog(struct adreno_device *adreno_dev);
+
+/**
+ * a6xx_hwsched_active_count_get - Increment the active count
+ * @adreno_dev: Pointer to the adreno device
+ *
+ * This function increments the active count. If active count
+ * is 0, this function also powers up the device.
+ *
+ * Return: 0 on success or negative error on failure
+ */
+int a6xx_hwsched_active_count_get(struct adreno_device *adreno_dev);
+
+/**
+ * a6xx_hwsched_active_count_put - Put back the active count
+ * @adreno_dev: Pointer to the adreno device
+ *
+ * This function decrements the active count sets the idle
+ * timer if active count is zero.
+ */
+void a6xx_hwsched_active_count_put(struct adreno_device *adreno_dev);
+
+/**
+ * a6xx_hwsched_add_to_minidump - Register hwsched_device with va minidump
+ * @adreno_dev: Pointer to the adreno device
+ */
+int a6xx_hwsched_add_to_minidump(struct adreno_device *adreno_dev);
+
+/**
+ * a6xx_hwsched_send_recurring_cmdobj - Dispatch IBs to GMU
+ * @adreno_dev: Pointer to adreno device structure
+ * @cmdobj: The command object which needs to be submitted
+ *
+ * This function is used to register the context if needed and submit
+ * recurring IBs to the GMU. Upon receiving ipc interrupt GMU will submit
+ * recurring IBs to GPU.
+
+ * Return: 0 on success and negative error on failure
+ */
+int a6xx_hwsched_send_recurring_cmdobj(struct adreno_device *adreno_dev,
+		struct kgsl_drawobj_cmd *cmdobj);
 #endif

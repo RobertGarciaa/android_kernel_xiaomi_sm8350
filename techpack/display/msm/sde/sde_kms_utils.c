@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2015-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
  */
 
-#define pr_fmt(fmt)	"sde-kms_utils:[%s] " fmt, __func__
+#define pr_fmt(fmt)	"[sde-kms_utils:%s:%d] " fmt, __func__, __LINE__
 
 #include "sde_kms.h"
 
@@ -91,6 +92,28 @@ void sde_kms_info_append(struct sde_kms_info *info,
 	}
 }
 
+void sde_kms_info_add_list(struct sde_kms_info *info, const char *key, uint32_t *value, size_t size)
+{
+	uint32_t i, len;
+
+	if (!info || !key || !value || !size)
+		return;
+
+	sde_kms_info_start(info, key);
+	for (i = 0; i < size; i++) {
+		len = scnprintf(info->data + info->staged_len,
+				SDE_KMS_INFO_MAX_SIZE - info->len, "%d ",
+				value[i]);
+
+		/* check if snprintf truncated the string */
+		if ((info->staged_len + len) < SDE_KMS_INFO_MAX_SIZE) {
+			info->staged_len += len;
+			info->start = false;
+		}
+	}
+	sde_kms_info_stop(info);
+}
+
 void sde_kms_info_append_format(struct sde_kms_info *info,
 		uint32_t pixel_format,
 		uint64_t modifier)
@@ -142,6 +165,40 @@ void sde_kms_info_stop(struct sde_kms_info *info)
 		/* check if snprintf truncated the string */
 		if ((info->staged_len + len) < SDE_KMS_INFO_MAX_SIZE)
 			info->len = info->staged_len + len;
+	}
+}
+
+void sde_kms_info_append_dnsc_blur_filter_info(struct sde_kms_info *info,
+		struct sde_dnsc_blur_filter_info *filter_info)
+{
+	int i;
+	uint32_t len, cur_len;
+
+	if (!info)
+		return;
+
+	len = snprintf(info->data + info->staged_len, SDE_KMS_INFO_MAX_SIZE - info->staged_len,
+			info->start ?
+				"%c/%c/%c/%c/%c/%c/%c/%c/%c/" : " %c/%c/%c/%c/%c/%c/%c/%c/%c/",
+			filter_info->filter & 0xFF, filter_info->src_min & 0xFF,
+			filter_info->src_max & 0xFF, filter_info->dst_min & 0xFF,
+			filter_info->dst_max & 0xFF, filter_info->min_ratio & 0xFF,
+			filter_info->max_ratio & 0xFF, filter_info->fraction_support & 0xFF,
+			filter_info->ratio_count & 0xFF);
+
+	cur_len = len;
+	for (i = 0; i < filter_info->ratio_count; i++) {
+		len = snprintf(info->data + (info->staged_len + cur_len),
+				SDE_KMS_INFO_MAX_SIZE - (info->staged_len + cur_len),
+				(i == filter_info->ratio_count - 1) ? "%c" : "%c,",
+				filter_info->ratio[i]);
+		cur_len += len;
+	}
+
+	/* check if snprintf truncated the string */
+	if ((info->staged_len + cur_len) < SDE_KMS_INFO_MAX_SIZE) {
+		info->staged_len += cur_len;
+		info->start = false;
 	}
 }
 

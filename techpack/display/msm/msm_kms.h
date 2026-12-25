@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  * Copyright (C) 2013 Red Hat
  * Author: Rob Clark <robdclark@gmail.com>
@@ -38,10 +39,16 @@
 #define MSM_MODE_FLAG_SEAMLESS_DMS			(1<<2)
 /* Request to switch the fps */
 #define MSM_MODE_FLAG_SEAMLESS_VRR			(1<<3)
-/* Request to switch the panel mode */
-#define MSM_MODE_FLAG_SEAMLESS_POMS			(1<<4)
 /* Request to switch the bit clk */
-#define MSM_MODE_FLAG_SEAMLESS_DYN_CLK			(1<<5)
+#define MSM_MODE_FLAG_SEAMLESS_DYN_CLK			(1<<4)
+/* Request to make the seamless switch */
+#define DRM_MODE_FLAG_SEAMLESS				(1<<5)
+/* Request to switch the panel mode to video */
+#define MSM_MODE_FLAG_SEAMLESS_POMS_VID			(1<<6)
+/* Request to switch the panel mode to command */
+#define MSM_MODE_FLAG_SEAMLESS_POMS_CMD			(1<<7)
+/* Request to switch bpp without DSC */
+#define MSM_MODE_FLAG_NONDSC_BPP_SWITCH			(1<<8)
 
 /* As there are different display controller blocks depending on the
  * snapdragon version, the kms support is split out and the appropriate
@@ -57,8 +64,6 @@ struct msm_kms_funcs {
 	int (*irq_postinstall)(struct msm_kms *kms);
 	void (*irq_uninstall)(struct msm_kms *kms);
 	irqreturn_t (*irq)(struct msm_kms *kms);
-	int (*enable_vblank)(struct msm_kms *kms, struct drm_crtc *crtc);
-	void (*disable_vblank)(struct msm_kms *kms, struct drm_crtc *crtc);
 	/* modeset, bracketing atomic_commit(): */
 	void (*prepare_fence)(struct msm_kms *kms,
 			struct drm_atomic_state *state);
@@ -67,6 +72,8 @@ struct msm_kms_funcs {
 	void (*commit)(struct msm_kms *kms, struct drm_atomic_state *state);
 	void (*complete_commit)(struct msm_kms *kms,
 			struct drm_atomic_state *state);
+	struct msm_display_mode *(*get_msm_mode)(
+				struct drm_connector_state *c_state);
 	/* functions to wait for atomic commit completed on each CRTC */
 	void (*wait_for_crtc_commit_done)(struct msm_kms *kms,
 					struct drm_crtc *crtc);
@@ -105,7 +112,9 @@ struct msm_kms_funcs {
 				const int32_t connector_id);
 	/* pm suspend/resume hooks */
 	int (*pm_suspend)(struct device *dev);
+	int (*pm_freeze_late)(struct device *dev);
 	int (*pm_resume)(struct device *dev);
+	int (*pm_restore)(struct device *dev);
 	/* cleanup: */
 	void (*destroy)(struct msm_kms *kms);
 	/* get address space */
@@ -115,17 +124,17 @@ struct msm_kms_funcs {
 	struct device *(*get_address_space_device)(
 			struct msm_kms *kms,
 			unsigned int domain);
-#ifdef CONFIG_DEBUG_FS
+#if IS_ENABLED(CONFIG_DEBUG_FS)
 	/* debugfs: */
 	int (*debugfs_init)(struct msm_kms *kms, struct drm_minor *minor);
-#endif
+#endif /* CONFIG_DEBUG_FS */
 	/* destroys debugfs */
 	void (*debugfs_destroy)(struct msm_kms *kms);
 	/* handle continuous splash  */
 	int (*cont_splash_config)(struct msm_kms *kms,
 			struct drm_atomic_state *state);
 	/* check for continuous splash status */
-	bool (*check_for_splash)(struct msm_kms *kms, struct drm_crtc *crtc);
+	bool (*check_for_splash)(struct msm_kms *kms);
 	/*trigger null flush if stuck in cont splash*/
 	int (*trigger_null_flush)(struct msm_kms *kms);
 	/* topology lm information */
@@ -135,12 +144,13 @@ struct msm_kms_funcs {
 	/* topology dsc information */
 	int (*get_dsc_count)(const struct msm_kms *kms,
 			u32 hdisplay, u32 *num_dsc);
+	bool (*in_trusted_vm)(const struct msm_kms *kms);
 };
 
 struct msm_kms {
 	const struct msm_kms_funcs *funcs;
 
-	/* irq number to be passed on to drm_irq_install */
+	/* irq number to be passed on to msm_irq_install */
 	int irq;
 
 	/* mapper-id used to request GEM buffer mapped for scanout: */
@@ -168,12 +178,12 @@ static inline void msm_kms_init(struct msm_kms *kms,
 	kms->funcs = funcs;
 }
 
-#ifdef CONFIG_DRM_MSM_MDP4
+#if IS_ENABLED(CONFIG_DRM_MSM_MDP4)
 struct msm_kms *mdp4_kms_init(struct drm_device *dev);
 #else
 static inline
 struct msm_kms *mdp4_kms_init(struct drm_device *dev) { return NULL; };
-#endif
+#endif /* CONFIG_DRM_MSM_MDP4 */
 #if IS_ENABLED(CONFIG_DRM_MSM_MDP5)
 struct msm_kms *mdp5_kms_init(struct drm_device *dev);
 int msm_mdss_init(struct drm_device *dev);
@@ -209,46 +219,103 @@ struct msm_kms *sde_kms_init(struct drm_device *dev);
 /**
  * Mode Set Utility Functions
  */
-static inline bool msm_is_mode_seamless(const struct drm_display_mode *mode)
+static inline bool msm_is_mode_seamless(const struct msm_display_mode *mode)
 {
-	return (mode->flags & DRM_MODE_FLAG_SEAMLESS);
+	return (mode->private_flags & DRM_MODE_FLAG_SEAMLESS);
 }
 
-static inline bool msm_is_mode_seamless_dms(const struct drm_display_mode *mode)
+static inline bool msm_is_mode_seamless_dms(const struct msm_display_mode *mode)
 {
-	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_DMS)
-		: false;
+	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_DMS) : false;
 }
 
-static inline bool msm_is_mode_dynamic_fps(const struct drm_display_mode *mode)
+static inline bool msm_is_mode_dynamic_fps(const struct msm_display_mode *mode)
 {
-	return ((mode->flags & DRM_MODE_FLAG_SEAMLESS) &&
+	return ((mode->private_flags & DRM_MODE_FLAG_SEAMLESS) &&
 		(mode->private_flags & MSM_MODE_FLAG_SEAMLESS_DYNAMIC_FPS));
 }
 
-static inline bool msm_is_mode_seamless_vrr(const struct drm_display_mode *mode)
+static inline bool msm_is_mode_seamless_vrr(const struct msm_display_mode *mode)
 {
-	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_VRR)
-		: false;
+	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_VRR) : false;
 }
 
-static inline bool msm_is_mode_seamless_poms(
-		const struct drm_display_mode *mode)
+static inline bool msm_is_mode_seamless_poms_to_vid(const struct msm_display_mode *mode)
 {
-	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_POMS)
-		: false;
+	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_POMS_VID) : false;
 }
 
-static inline bool msm_is_mode_seamless_dyn_clk(
-					const struct drm_display_mode *mode)
+static inline bool msm_is_mode_seamless_poms_to_cmd(const struct msm_display_mode *mode)
 {
-	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_DYN_CLK)
-		: false;
+	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_POMS_CMD) : false;
 }
 
-static inline bool msm_needs_vblank_pre_modeset(
-		const struct drm_display_mode *mode)
+static inline bool msm_is_mode_seamless_poms(const struct msm_display_mode *mode)
+{
+	return (msm_is_mode_seamless_poms_to_vid(mode) ||
+		msm_is_mode_seamless_poms_to_cmd(mode));
+}
+
+static inline bool msm_is_mode_seamless_dyn_clk(const struct msm_display_mode *mode)
+{
+	return mode ? (mode->private_flags & MSM_MODE_FLAG_SEAMLESS_DYN_CLK) : false;
+}
+
+static inline bool msm_is_mode_bpp_switch(const struct msm_display_mode *mode)
+{
+	return mode ? (mode->private_flags & MSM_MODE_FLAG_NONDSC_BPP_SWITCH) : false;
+}
+
+static inline bool msm_needs_vblank_pre_modeset(const struct msm_display_mode *mode)
 {
 	return (mode->private_flags & MSM_MODE_FLAG_VBLANK_PRE_MODESET);
+}
+
+static inline bool msm_is_private_mode_changed(
+		struct drm_connector_state *conn_state)
+{
+	struct msm_display_mode *msm_mode = NULL;
+	struct msm_drm_private *priv = NULL;
+	struct msm_kms *kms;
+
+	if (!conn_state || !conn_state->connector || !conn_state->connector->dev)
+		return false;
+
+	priv = conn_state->connector->dev->dev_private;
+	if (!priv)
+		return false;
+
+	kms = priv->kms;
+	if (!kms || !kms->funcs->get_msm_mode)
+		return false;
+
+	msm_mode = kms->funcs->get_msm_mode(conn_state);
+	if (!msm_mode)
+		return false;
+
+	if (msm_is_mode_seamless_poms(msm_mode))
+		return true;
+
+	if (msm_is_mode_seamless_dyn_clk(msm_mode))
+		return true;
+
+	if (msm_is_mode_seamless_dms(msm_mode))
+		return true;
+
+	if (msm_is_mode_bpp_switch(msm_mode))
+		return true;
+
+	return false;
+}
+
+static inline bool msm_atomic_needs_modeset(struct drm_crtc_state *state,
+		struct drm_connector_state *conn_state)
+{
+	if (drm_atomic_crtc_needs_modeset(state))
+		return true;
+
+	if (msm_is_private_mode_changed(conn_state))
+		return true;
+	return false;
 }
 #endif /* __MSM_KMS_H__ */

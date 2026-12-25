@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  * Copyright (C) 2014 Red Hat
  * Author: Rob Clark <robdclark@gmail.com>
@@ -16,12 +17,17 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <drm/drm_panel.h>
+#include <drm/drm_vblank.h>
+#include <linux/version.h>
 
 #include "msm_drv.h"
 #include "msm_gem.h"
 #include "msm_kms.h"
 #include "sde_trace.h"
 #include <drm/drm_atomic_uapi.h>
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+#include <linux/dma-fence-chain.h>
+#endif
 
 #define MULTIPLE_CONN_DETECTED(x) (x > 1)
 
@@ -34,28 +40,59 @@ struct msm_commit {
 	struct kthread_work commit_work;
 };
 
-static inline bool _msm_seamless_for_crtc(struct drm_device *dev,
-			struct drm_atomic_state *state,
+static struct drm_connector_state *_msm_get_conn_state(struct drm_crtc_state *crtc_state)
+{
+	struct drm_connector *conn;
+	struct drm_connector_state *conn_state = NULL;
+	struct drm_device *dev;
+	struct drm_connector_list_iter conn_iter;
+
+	if (!crtc_state || !crtc_state->crtc)
+		return NULL;
+
+	dev = crtc_state->crtc->dev;
+	drm_connector_list_iter_begin(dev, &conn_iter);
+
+	drm_for_each_connector_iter(conn, &conn_iter) {
+		if (drm_connector_mask(conn) & crtc_state->connector_mask) {
+			if (!(conn_state && conn->connector_type ==
+					DRM_MODE_CONNECTOR_VIRTUAL))
+				conn_state = conn->state;
+		}
+	}
+
+	drm_connector_list_iter_end(&conn_iter);
+	return conn_state;
+}
+
+static inline bool _msm_seamless_for_crtc(struct drm_atomic_state *state,
 			struct drm_crtc_state *crtc_state, bool enable)
 {
 	struct drm_connector *connector = NULL;
 	struct drm_connector_state  *conn_state = NULL;
-	struct msm_drm_private *priv = dev->dev_private;
-	struct msm_kms *kms = priv->kms;
+	struct msm_display_mode *msm_mode;
+	struct msm_drm_private *priv = state->dev->dev_private;
 	int i = 0;
 	int conn_cnt = 0;
-	bool splash_en = false;
 
-	if (msm_is_mode_seamless(&crtc_state->mode) ||
-		msm_is_mode_seamless_vrr(&crtc_state->adjusted_mode) ||
-		msm_is_mode_seamless_poms(&crtc_state->adjusted_mode) ||
-		msm_is_mode_seamless_dyn_clk(&crtc_state->adjusted_mode))
+	if (!priv || !priv->kms || !priv->kms->funcs->get_msm_mode)
+		return false;
+
+	msm_mode = priv->kms->funcs->get_msm_mode(_msm_get_conn_state(crtc_state));
+	if (!msm_mode)
+		return false;
+
+	if (msm_is_mode_seamless(msm_mode) ||
+		msm_is_mode_seamless_vrr(msm_mode) ||
+		msm_is_mode_seamless_poms(msm_mode) ||
+		msm_is_mode_seamless_dyn_clk(msm_mode))
 		return true;
 
-	if (msm_is_mode_seamless_dms(&crtc_state->adjusted_mode) && !enable)
+	if (msm_is_mode_seamless_dms(msm_mode) && !enable)
 		return true;
 
-	if (!crtc_state->mode_changed && crtc_state->connectors_changed && crtc_state->active) {
+	if (!crtc_state->mode_changed && crtc_state->connectors_changed &&
+		crtc_state->active) {
 		for_each_old_connector_in_state(state, connector,
 				conn_state, i) {
 			if ((conn_state->crtc == crtc_state->crtc) ||
@@ -63,11 +100,7 @@ static inline bool _msm_seamless_for_crtc(struct drm_device *dev,
 					 crtc_state->crtc))
 				conn_cnt++;
 
-			if (kms && kms->funcs && kms->funcs->check_for_splash)
-				splash_en = kms->funcs->check_for_splash(kms,
-							crtc_state->crtc);
-
-			if (MULTIPLE_CONN_DETECTED(conn_cnt) && !splash_en)
+			if (MULTIPLE_CONN_DETECTED(conn_cnt))
 				return true;
 		}
 	}
@@ -78,14 +111,30 @@ static inline bool _msm_seamless_for_crtc(struct drm_device *dev,
 static inline bool _msm_seamless_for_conn(struct drm_connector *connector,
 		struct drm_connector_state *old_conn_state, bool enable)
 {
+	struct msm_display_mode *msm_mode;
+	struct msm_drm_private *priv = connector->dev->dev_private;
+
 	if (!old_conn_state || !old_conn_state->crtc)
+		return false;
+
+	if (!priv || !priv->kms || !priv->kms->funcs->get_msm_mode)
+		return false;
+
+	msm_mode = priv->kms->funcs->get_msm_mode(
+			_msm_get_conn_state(old_conn_state->crtc->state));
+	if (!msm_mode)
 		return false;
 
 	if (!old_conn_state->crtc->state->mode_changed &&
 			!old_conn_state->crtc->state->active_changed &&
 			old_conn_state->crtc->state->connectors_changed) {
-		if (old_conn_state->crtc == connector->state->crtc)
+		if (old_conn_state->crtc == connector->state->crtc) {
+			if ((enable || msm_is_mode_seamless_poms(msm_mode))
+				&& msm_is_private_mode_changed(
+				_msm_get_conn_state(old_conn_state->crtc->state)))
+				return false;
 			return true;
+		}
 	}
 
 	if (enable)
@@ -95,19 +144,10 @@ static inline bool _msm_seamless_for_conn(struct drm_connector *connector,
 		old_conn_state->crtc->state->connectors_changed)
 		return false;
 
-	if (msm_is_mode_seamless(&old_conn_state->crtc->state->mode))
-		return true;
-
-	if (msm_is_mode_seamless_vrr(
-			&old_conn_state->crtc->state->adjusted_mode))
-		return true;
-
-	if (msm_is_mode_seamless_dyn_clk(
-			 &old_conn_state->crtc->state->adjusted_mode))
-		return true;
-
-	if (msm_is_mode_seamless_dms(
-			&old_conn_state->crtc->state->adjusted_mode))
+	if (msm_is_mode_seamless(msm_mode) ||
+		msm_is_mode_seamless_vrr(msm_mode) ||
+		msm_is_mode_seamless_dyn_clk(msm_mode) ||
+		msm_is_mode_seamless_dms(msm_mode))
 		return true;
 
 	return false;
@@ -164,6 +204,7 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
 			old_conn_state, i) {
 		const struct drm_encoder_helper_funcs *funcs;
 		struct drm_encoder *encoder;
+		struct drm_bridge *bridge;
 
 		/*
 		 * Shut down everything that's in the changeset and currently
@@ -176,7 +217,8 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
 							old_conn_state->crtc);
 
 		if (!old_crtc_state->active ||
-		    !drm_atomic_crtc_needs_modeset(old_conn_state->crtc->state))
+		    !msm_atomic_needs_modeset(old_conn_state->crtc->state,
+				_msm_get_conn_state(old_conn_state->crtc->state)))
 			continue;
 
 		encoder = old_conn_state->best_encoder;
@@ -199,7 +241,8 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
 		 * Each encoder has at most one connector (since we always steal
 		 * it away), so we won't call disable hooks twice.
 		 */
-		drm_bridge_disable(encoder->bridge);
+		bridge = drm_bridge_chain_get_first_bridge(encoder);
+		drm_atomic_bridge_chain_disable(bridge, old_state);
 
 		/* Right function depends upon target state. */
 		if (connector->state->crtc && funcs->prepare)
@@ -209,20 +252,22 @@ msm_disable_outputs(struct drm_device *dev, struct drm_atomic_state *old_state)
 		else
 			funcs->dpms(encoder, DRM_MODE_DPMS_OFF);
 
-		drm_bridge_post_disable(encoder->bridge);
+		drm_atomic_bridge_chain_post_disable(bridge, old_state);
 	}
 
 	for_each_old_crtc_in_state(old_state, crtc, old_crtc_state, i) {
 		const struct drm_crtc_helper_funcs *funcs;
 
 		/* Shut down everything that needs a full modeset. */
-		if (!drm_atomic_crtc_needs_modeset(crtc->state))
+		if (!msm_atomic_needs_modeset(crtc->state,
+				_msm_get_conn_state(crtc->state)))
 			continue;
 
 		if (!old_crtc_state->active)
 			continue;
 
-		if (_msm_seamless_for_crtc(dev, old_state, crtc->state, false))
+		if (!crtc->state->active_changed &&
+				_msm_seamless_for_crtc(old_state, crtc->state, false))
 			continue;
 
 		funcs = crtc->helper_private;
@@ -272,6 +317,7 @@ msm_crtc_set_mode(struct drm_device *dev, struct drm_atomic_state *old_state)
 		struct drm_crtc_state *new_crtc_state;
 		struct drm_encoder *encoder;
 		struct drm_display_mode *mode, *adjusted_mode;
+		struct drm_bridge *bridge;
 
 		if (!connector->state->best_encoder)
 			continue;
@@ -288,10 +334,12 @@ msm_crtc_set_mode(struct drm_device *dev, struct drm_atomic_state *old_state)
 		if (!new_crtc_state->mode_changed &&
 				new_crtc_state->connectors_changed) {
 			if (_msm_seamless_for_conn(connector,
-					old_conn_state, false))
+					old_conn_state, true))
 				continue;
 		} else if (!new_crtc_state->mode_changed) {
-			continue;
+			if (!msm_is_private_mode_changed(
+					_msm_get_conn_state(old_conn_state->crtc->state)))
+				continue;
 		}
 
 		DRM_DEBUG_ATOMIC("modeset on [ENCODER:%d:%s]\n",
@@ -305,7 +353,8 @@ msm_crtc_set_mode(struct drm_device *dev, struct drm_atomic_state *old_state)
 		if (funcs->mode_set)
 			funcs->mode_set(encoder, mode, adjusted_mode);
 
-		drm_bridge_mode_set(encoder->bridge, mode, adjusted_mode);
+		bridge = drm_bridge_chain_get_first_bridge(encoder);
+		drm_bridge_chain_mode_set(bridge, mode, adjusted_mode);
 		SDE_ATRACE_END("msm_set_mode");
 	}
 }
@@ -365,15 +414,18 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 	for_each_oldnew_crtc_in_state(old_state, crtc, old_crtc_state,
 			new_crtc_state, i) {
 		const struct drm_crtc_helper_funcs *funcs;
+		struct msm_display_mode *msm_mode;
 
 		/* Need to filter out CRTCs where only planes change. */
-		if (!drm_atomic_crtc_needs_modeset(new_crtc_state))
+		if (!msm_atomic_needs_modeset(new_crtc_state,
+				_msm_get_conn_state(new_crtc_state)))
 			continue;
 
 		if (!new_crtc_state->active)
 			continue;
 
-		if (_msm_seamless_for_crtc(dev, old_state, crtc->state, true))
+		if (!crtc->state->active_changed &&
+				_msm_seamless_for_crtc(old_state, crtc->state, true))
 			continue;
 
 		funcs = crtc->helper_private;
@@ -383,13 +435,24 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 					 crtc->base.id);
 
 			if (funcs->atomic_enable)
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+				funcs->atomic_enable(crtc, old_state);
+#else
 				funcs->atomic_enable(crtc, old_crtc_state);
+#endif
 			else
 				funcs->commit(crtc);
 		}
 
-		if (msm_needs_vblank_pre_modeset(
-					&new_crtc_state->adjusted_mode))
+		if (!kms->funcs || !kms->funcs->get_msm_mode)
+			continue;
+
+		msm_mode = kms->funcs->get_msm_mode(
+			_msm_get_conn_state(new_crtc_state));
+		if (!msm_mode)
+			continue;
+
+		if (msm_needs_vblank_pre_modeset(msm_mode))
 			drm_crtc_wait_one_vblank(crtc);
 
 	}
@@ -399,13 +462,14 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		const struct drm_encoder_helper_funcs *funcs;
 		struct drm_encoder *encoder;
 		struct drm_connector_state *old_conn_state;
+		struct drm_bridge *bridge;
 
 		if (!new_conn_state->best_encoder)
 			continue;
 
 		if (!new_conn_state->crtc->state->active ||
-				!drm_atomic_crtc_needs_modeset(
-					new_conn_state->crtc->state))
+				!msm_atomic_needs_modeset(new_conn_state->crtc->state,
+					_msm_get_conn_state(new_conn_state->crtc->state)))
 			continue;
 
 		old_conn_state = drm_atomic_get_old_connector_state(
@@ -423,7 +487,8 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		 * Each encoder has at most one connector (since we always steal
 		 * it away), so we won't call enable hooks twice.
 		 */
-		drm_bridge_pre_enable(encoder->bridge);
+		bridge = drm_bridge_chain_get_first_bridge(encoder);
+		drm_atomic_bridge_chain_pre_enable(bridge, old_state);
 		++bridge_enable_count;
 
 		if (funcs->enable)
@@ -447,13 +512,14 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 			new_conn_state, i) {
 		struct drm_encoder *encoder;
 		struct drm_connector_state *old_conn_state;
+		struct drm_bridge *bridge;
 
 		if (!new_conn_state->best_encoder)
 			continue;
 
 		if (!new_conn_state->crtc->state->active ||
-		    !drm_atomic_crtc_needs_modeset(
-				    new_conn_state->crtc->state))
+		    !msm_atomic_needs_modeset(new_conn_state->crtc->state,
+				_msm_get_conn_state(new_conn_state->crtc->state)))
 			continue;
 
 		old_conn_state = drm_atomic_get_old_connector_state(
@@ -466,10 +532,50 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 		DRM_DEBUG_ATOMIC("bridge enable enabling [ENCODER:%d:%s]\n",
 				 encoder->base.id, encoder->name);
 
-		drm_bridge_enable(encoder->bridge);
+		bridge = drm_bridge_chain_get_first_bridge(encoder);
+		drm_atomic_bridge_chain_enable(bridge, old_state);
 	}
 	SDE_ATRACE_END("msm_enable");
 }
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+struct dma_fence *msm_dma_resv_get_excl(struct drm_plane_state *new_plane_state,
+		struct msm_gem_object *msm_obj)
+{
+	enum dma_resv_usage usage;
+	struct dma_fence *fence;
+	struct dma_fence *new;
+	int ret;
+
+	if (!msm_obj)
+		return NULL;
+
+	fence = dma_fence_get(new_plane_state->fence);
+	usage = fence ? DMA_RESV_USAGE_KERNEL : DMA_RESV_USAGE_WRITE;
+
+	ret = dma_resv_get_singleton(msm_obj->resv, usage, &new);
+	if (ret)
+		goto error;
+
+	if (new && fence) {
+		struct dma_fence_chain *chain = dma_fence_chain_alloc();
+
+		if (!chain) {
+			ret = -ENOMEM;
+			goto error;
+		}
+
+		dma_fence_chain_init(chain, fence, new, 1);
+		fence = &chain->base;
+	} else if (new) {
+		fence = new;
+	}
+
+error:
+	dma_fence_put(fence);
+	return NULL;
+}
+#endif
 
 int msm_atomic_prepare_fb(struct drm_plane *plane,
 			  struct drm_plane_state *new_state)
@@ -479,15 +585,31 @@ int msm_atomic_prepare_fb(struct drm_plane *plane,
 	struct drm_gem_object *obj;
 	struct msm_gem_object *msm_obj;
 	struct dma_fence *fence;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+	int i;
+#endif
 
 	if (!new_state->fb)
 		return 0;
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+	for (i = 0; i < new_state->fb->format->num_planes; ++i) {
+		obj = msm_framebuffer_bo(new_state->fb, i);
+		msm_obj = to_msm_bo(obj);
+		fence = msm_dma_resv_get_excl(new_state, msm_obj);
+		dma_fence_put(new_state->fence);
+		new_state->fence = fence;
+	}
+#else
 	obj = msm_framebuffer_bo(new_state->fb, 0);
 	msm_obj = to_msm_bo(obj);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+	fence = dma_resv_get_excl_unlocked(msm_obj->resv);
+#else
 	fence = dma_resv_get_excl_rcu(msm_obj->resv);
-
+#endif
 	drm_atomic_set_fence_for_plane(new_state, fence);
+#endif
 
 	return msm_framebuffer_prepare(new_state->fb, kms->aspace);
 }
@@ -617,7 +739,7 @@ static void msm_atomic_commit_dispatch(struct drm_device *dev,
 		if (ret == -EINVAL)
 			DRM_ERROR("failed to dispatch commit to any CRTC\n");
 		else
-			DRM_DEBUG_DRIVER_RATELIMITED("empty crtc state\n");
+			DRM_DEBUG("empty crtc state\n");
 
 		/**
 		 * this is not expected to happen, but at this point the state
@@ -689,13 +811,31 @@ int msm_atomic_commit(struct drm_device *dev,
 			new_plane_state, i) {
 		if ((new_plane_state->fb != old_plane_state->fb)
 				&& new_plane_state->fb) {
-			struct drm_gem_object *obj =
-				msm_framebuffer_bo(new_plane_state->fb, 0);
-			struct msm_gem_object *msm_obj = to_msm_bo(obj);
-			struct dma_fence *fence =
+			struct drm_gem_object *obj;
+			struct msm_gem_object *msm_obj;
+			struct dma_fence *fence;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+			int j;
+
+			for (j = 0; j < new_plane_state->fb->format->num_planes; ++j) {
+				obj = msm_framebuffer_bo(new_plane_state->fb, j);
+				msm_obj = to_msm_bo(obj);
+				fence = msm_dma_resv_get_excl(new_plane_state, msm_obj);
+				dma_fence_put(new_plane_state->fence);
+				new_plane_state->fence = fence;
+			}
+#else
+			obj = msm_framebuffer_bo(new_plane_state->fb, 0);
+			msm_obj = to_msm_bo(obj);
+			fence =
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+				dma_resv_get_excl_unlocked(msm_obj->resv);
+#else
 				dma_resv_get_excl_rcu(msm_obj->resv);
+#endif
 
 			drm_atomic_set_fence_for_plane(new_plane_state, fence);
+#endif
 		}
 		c->plane_mask |= (1 << drm_plane_index(plane));
 	}

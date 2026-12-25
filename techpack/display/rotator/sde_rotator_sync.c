@@ -133,7 +133,7 @@ static bool sde_rot_fence_signaled(struct dma_fence *fence)
 	bool status;
 
 	status = ((s32) (tl->curr_value - fence->seqno)) >= 0;
-	SDEROT_DBG("status:%d fence seq:%d and timeline:%d\n",
+	SDEROT_DBG("status:%d fence seq:%llu and timeline:%d\n",
 			status, fence->seqno, tl->curr_value);
 	return status;
 }
@@ -154,7 +154,7 @@ static void sde_rot_fence_release(struct dma_fence *fence)
 static void sde_rot_fence_value_str(struct dma_fence *fence, char *str,
 		int size)
 {
-	snprintf(str, size, "%u", fence->seqno);
+	snprintf(str, size, "%llu", fence->seqno);
 }
 
 static void sde_rot_fence_timeline_value_str(struct dma_fence *fence,
@@ -172,8 +172,6 @@ static struct dma_fence_ops sde_rot_fence_ops = {
 	.signaled = sde_rot_fence_signaled,
 	.wait = dma_fence_default_wait,
 	.release = sde_rot_fence_release,
-	.fence_value_str = sde_rot_fence_value_str,
-	.timeline_value_str = sde_rot_fence_timeline_value_str,
 };
 
 /*
@@ -249,13 +247,11 @@ void sde_rotator_resync_timeline(struct sde_rot_timeline *tl)
 
 	spin_lock_irqsave(&tl->lock, flags);
 	val = tl->next_value - tl->curr_value;
-	if (val > 0)
-		sde_rotator_inc_timeline_locked(tl, val);
-	spin_unlock_irqrestore(&tl->lock, flags);
-
-	if (val > 0)
+	if (val > 0) {
 		SDEROT_WARN("flush %s:%d\n", tl->name, val);
-
+		sde_rotator_inc_timeline_locked(tl, val);
+	}
+	spin_unlock_irqrestore(&tl->lock, flags);
 }
 
 /*

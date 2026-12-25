@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023, 2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _CAM_SENSOR_DEV_H_
@@ -62,11 +63,27 @@ struct sensor_intf_params {
 };
 
 /**
+ * struct cam_sensor_dev_res_info
+ *
+ * @res_index        : The resolution index that gets updated
+ *                     during a mode switch
+ * @feature_mask     : Feature mask
+ * request_id        : Request Id
+ */
+struct cam_sensor_dev_res_info {
+	uint16_t   res_index;
+	uint32_t   num_batched_frames;
+	uint16_t   feature_mask;
+	int64_t    request_id;
+};
+
+/**
  * struct cam_sensor_ctrl_t: Camera control structure
  * @device_name: Sensor device name
  * @pdev: Platform device
  * @cam_sensor_mutex: Sensor mutex
  * @sensordata: Sensor board Information
+ * @sensor_res: Sensor resolution information
  * @cci_i2c_master: I2C structure
  * @io_master_info: Information about the communication master
  * @sensor_state: Sensor states
@@ -85,6 +102,7 @@ struct sensor_intf_params {
  * @bob_pwm_switch: Boolean flag to switch into PWM mode for BoB regulator
  * @last_flush_req: Last request to flush
  * @pipeline_delay: Sensor pipeline delay
+ * @batch_number: Number of batched frames
  */
 struct cam_sensor_ctrl_t {
 	char device_name[CAM_CTX_DEV_NAME_MAX_LENGTH];
@@ -92,6 +110,7 @@ struct cam_sensor_ctrl_t {
 	struct cam_hw_soc_info soc_info;
 	struct mutex cam_sensor_mutex;
 	struct cam_sensor_board_info *sensordata;
+	struct cam_sensor_dev_res_info sensor_res;
 	enum cci_i2c_master_t cci_i2c_master;
 	enum cci_device_num cci_num;
 	struct camera_io_master io_master_info;
@@ -111,6 +130,34 @@ struct cam_sensor_ctrl_t {
 	bool bob_pwm_switch;
 	uint32_t last_flush_req;
 	uint16_t pipeline_delay;
+	uint32_t batch_number;
+	uint32_t probe_sensor_slave_addr;
+#ifdef CONFIG_CAMERA_SUB_DEVICE_PROBE
+	uint8_t   probe_sub_device;
+	uint16_t  sub_device_addr;
+	uint8_t   sub_device_data_type;
+	uint8_t   sub_device_addr_type;
+	uint16_t  sub_device_id_addr;
+	uint16_t  expected_sub_device_id;
+#endif
+#ifdef CONFIG_CAMERA_CCI_MASTER_CHANGE
+	uint8_t   sub_device_cci_master;
+	uint8_t   sub_device_cci_device;
+	uint8_t   sub_device_i2c_freq_mode;
+	bool need_change_cci_master;
+#endif
+#ifdef CONFIG_CAMERA_CCI_ADDR_SWITCH
+	uint8_t i2c_addr_switch;
+	uint16_t second_i2c_address;
+	uint8_t i2c_switch_reg_addr_Type;
+	uint8_t i2c_switch_reg_data_Type;
+	uint16_t i2c_switch_reg_addr;
+	uint16_t i2c_switch_reg_data;
+	uint16_t i2c_switch_reg_delayMs;
+#ifdef CONFIG_MOT_SENSOR_PRE_POWERUP
+	bool    sensor_power_up_done;
+#endif
+#endif
 };
 
 /**

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/dma-fence.h>
@@ -10,6 +11,7 @@
 #include <linux/sync_file.h>
 
 #include "kgsl_device.h"
+#include "kgsl_eventlog.h"
 #include "kgsl_sharedmem.h"
 #include "kgsl_timeline.h"
 #include "kgsl_trace.h"
@@ -41,7 +43,7 @@ struct dma_fence *kgsl_timelines_to_fence_array(struct kgsl_device *device,
 		struct kgsl_timeline_val val;
 		struct kgsl_timeline *timeline;
 
-		if (copy_struct_from_user(&val, sizeof(val), uptr, usize)) {
+		if (kgsl_copy_struct_from_user(&val, sizeof(val), uptr, usize)) {
 			ret = -EFAULT;
 			goto err;
 		}
@@ -99,6 +101,7 @@ void kgsl_timeline_destroy(struct kref *kref)
 		struct kgsl_timeline, ref);
 
 	WARN_ON(!list_empty(&timeline->fences));
+	WARN_ON(!list_empty(&timeline->events));
 
 	trace_kgsl_timeline_destroy(timeline->id);
 
@@ -141,6 +144,7 @@ static struct kgsl_timeline *kgsl_timeline_alloc(struct kgsl_device_private *dev
 	timeline->context = dma_fence_context_alloc(1);
 	timeline->id = id;
 	INIT_LIST_HEAD(&timeline->fences);
+	INIT_LIST_HEAD(&timeline->events);
 	timeline->value = initial;
 	timeline->dev_priv = dev_priv;
 
@@ -181,6 +185,7 @@ static void timeline_fence_release(struct dma_fence *fence)
 	}
 	spin_unlock_irqrestore(&timeline->fence_lock, flags);
 	trace_kgsl_timeline_fence_release(f->timeline->id, fence->seqno);
+	log_kgsl_timeline_fence_release_event(f->timeline->id, fence->seqno);
 
 	kgsl_timeline_put(f->timeline);
 	dma_fence_free(fence);
@@ -190,8 +195,7 @@ static bool timeline_fence_signaled(struct dma_fence *fence)
 {
 	struct kgsl_timeline_fence *f = to_timeline_fence(fence);
 
-	return !__dma_fence_is_later(fence->seqno, f->timeline->value,
-		fence->ops);
+	return !__dma_fence_is_later(fence, fence->seqno, f->timeline->value);
 }
 
 static bool timeline_fence_enable_signaling(struct dma_fence *fence)
@@ -230,8 +234,6 @@ static const struct dma_fence_ops timeline_fence_ops = {
 	.signaled = timeline_fence_signaled,
 	.release = timeline_fence_release,
 	.enable_signaling = timeline_fence_enable_signaling,
-	.timeline_value_str = timeline_get_value_str,
-	.use_64bit_seqno = true,
 };
 
 static void kgsl_timeline_add_fence(struct kgsl_timeline *timeline,
@@ -253,9 +255,32 @@ static void kgsl_timeline_add_fence(struct kgsl_timeline *timeline,
 	spin_unlock_irqrestore(&timeline->fence_lock, flags);
 }
 
+void kgsl_timeline_add_signal(struct kgsl_timeline_event *signal)
+{
+	struct kgsl_timeline *timeline = signal->timeline;
+	struct kgsl_timeline_event *event;
+	unsigned long flags;
+
+	spin_lock_irqsave(&timeline->lock, flags);
+
+	/* If we already signaled this seqno don't add it to the list */
+	if (timeline->value >= signal->seqno)
+		goto done;
+
+	/* Keep the list sorted by seqno */
+	list_for_each_entry_reverse(event, &timeline->events, node) {
+		if (event->seqno <= signal->seqno)
+			break;
+	}
+	list_add(&signal->node, &event->node);
+done:
+	spin_unlock_irqrestore(&timeline->lock, flags);
+}
+
 void kgsl_timeline_signal(struct kgsl_timeline *timeline, u64 seqno)
 {
 	struct kgsl_timeline_fence *fence, *tmp;
+	struct kgsl_timeline_event *event, *tmp_event;
 	struct list_head temp;
 
 	INIT_LIST_HEAD(&temp);
@@ -268,6 +293,14 @@ void kgsl_timeline_signal(struct kgsl_timeline *timeline, u64 seqno)
 	trace_kgsl_timeline_signal(timeline->id, seqno);
 
 	timeline->value = seqno;
+	list_for_each_entry_safe(event, tmp_event, &timeline->events, node) {
+		/* List is sorted by seqno */
+		if (event->seqno > seqno)
+			break;
+
+		/* Remove retired nodes */
+		list_del(&event->node);
+	}
 
 	spin_lock(&timeline->fence_lock);
 	list_for_each_entry_safe(fence, tmp, &timeline->fences, node)
@@ -317,6 +350,8 @@ struct dma_fence *kgsl_timeline_fence_alloc(struct kgsl_timeline *timeline,
 	trace_kgsl_timeline_fence_alloc(timeline->id, seqno);
 	spin_unlock_irq(&timeline->lock);
 
+	log_kgsl_timeline_fence_alloc_event(timeline->id, seqno);
+
 	return &fence->base;
 }
 
@@ -331,7 +366,7 @@ long kgsl_ioctl_timeline_create(struct kgsl_device_private *dev_priv,
 	if (IS_ERR(timeline))
 		return PTR_ERR(timeline);
 
-	/* Commit the pointer to the timeline in timline idr */
+	/* Commit the pointer to the timeline in timeline idr */
 	spin_lock(&device->timelines_lock);
 	idr_replace(&device->timelines, timeline, timeline->id);
 	param->id = timeline->id;
@@ -410,6 +445,8 @@ long kgsl_ioctl_timeline_query(struct kgsl_device_private *dev_priv,
 {
 	struct kgsl_timeline_val *param = data;
 	struct kgsl_timeline *timeline;
+	struct kgsl_timeline_event *event;
+	u64 seqno;
 
 	if (param->padding)
 		return -EINVAL;
@@ -418,7 +455,24 @@ long kgsl_ioctl_timeline_query(struct kgsl_device_private *dev_priv,
 	if (!timeline)
 		return -ENODEV;
 
-	param->seqno = timeline->value;
+	/*
+	 * Start from the end of the list to find the last retired signal event
+	 * that was not yet processed. Leave the entry in the list until the
+	 * timeline signal actually advances the timeline's value. This ensures
+	 * subsequent query ioctls return a monotonically increasing seqno.
+	 */
+	spin_lock_irq(&timeline->lock);
+	seqno = timeline->value;
+	list_for_each_entry_reverse(event, &timeline->events, node) {
+		if (kgsl_check_timestamp(event->context->device,
+			event->context, event->timestamp)) {
+			seqno = event->seqno;
+			break;
+		}
+	}
+	spin_unlock_irq(&timeline->lock);
+
+	param->seqno = seqno;
 	kgsl_timeline_put(timeline);
 
 	return 0;
@@ -489,7 +543,7 @@ long kgsl_ioctl_timeline_signal(struct kgsl_device_private *dev_priv,
 		struct kgsl_timeline *timeline;
 		struct kgsl_timeline_val val;
 
-		if (copy_struct_from_user(&val, sizeof(val),
+		if (kgsl_copy_struct_from_user(&val, sizeof(val),
 			u64_to_user_ptr(timelines), param->timelines_size))
 			return -EFAULT;
 
@@ -561,5 +615,5 @@ long kgsl_ioctl_timeline_destroy(struct kgsl_device_private *dev_priv,
 
 	kgsl_timeline_put(timeline);
 
-	return timeline ? 0 : -ENODEV;
+	return 0;
 }

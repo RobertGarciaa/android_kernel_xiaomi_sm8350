@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2015-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2015-2019, 2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _SDE_HW_LM_H
@@ -8,7 +8,6 @@
 
 #include "sde_hw_mdss.h"
 #include "sde_hw_util.h"
-#include "sde_hw_blk.h"
 
 struct sde_hw_mixer;
 
@@ -81,10 +80,13 @@ struct sde_hw_lm_ops {
 	/* collect_misr: reads and stores MISR data from HW register */
 	int (*collect_misr)(struct sde_hw_mixer *ctx, bool nonblock,
 			u32 *misr_value);
+
+	/* setup_noise_layer: enables/disables noise layer */
+	int (*setup_noise_layer)(struct sde_hw_mixer *ctx,
+		struct sde_hw_noise_layer_cfg *cfg);
 };
 
 struct sde_hw_mixer {
-	struct sde_hw_blk base;
 	struct sde_hw_blk_reg_map hw;
 
 	/* lm */
@@ -101,13 +103,13 @@ struct sde_hw_mixer {
 };
 
 /**
- * to_sde_hw_mixer - convert base object sde_hw_base to container
- * @hw: Pointer to base hardware block
+ * to_sde_hw_mixer - convert base hw object to sde_hw_mixer container
+ * @hw: Pointer to hardware block register map object
  * return: Pointer to hardware block container
  */
-static inline struct sde_hw_mixer *to_sde_hw_mixer(struct sde_hw_blk *hw)
+static inline struct sde_hw_mixer *to_sde_hw_mixer(struct sde_hw_blk_reg_map *hw)
 {
-	return container_of(hw, struct sde_hw_mixer, base);
+	return container_of(hw, struct sde_hw_mixer, hw);
 }
 
 /**
@@ -117,14 +119,14 @@ static inline struct sde_hw_mixer *to_sde_hw_mixer(struct sde_hw_blk *hw)
  * @addr: mapped register io address of MDP
  * @m :   pointer to mdss catalog data
  */
-struct sde_hw_mixer *sde_hw_lm_init(enum sde_lm idx,
+struct sde_hw_blk_reg_map *sde_hw_lm_init(enum sde_lm idx,
 		void __iomem *addr,
 		struct sde_mdss_cfg *m);
 
 /**
  * sde_hw_lm_destroy(): Destroys layer mixer driver context
- * @lm:   Pointer to LM driver context
+ * @hw: Pointer to hardware block register map object
  */
-void sde_hw_lm_destroy(struct sde_hw_mixer *lm);
+void sde_hw_lm_destroy(struct sde_hw_blk_reg_map *hw);
 
 #endif /*_SDE_HW_LM_H */

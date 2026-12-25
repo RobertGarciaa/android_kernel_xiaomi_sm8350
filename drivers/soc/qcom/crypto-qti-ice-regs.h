@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022, 2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _CRYPTO_INLINE_CRYPTO_ENGINE_REGS_H_
@@ -41,6 +41,9 @@
 #define ICE_INVALID_CCFG_ERR_STTS		0x0030
 #define ICE_GENERAL_ERR_MASK			0x0044
 
+#define ICE_STREAM1_HWKM_RD_ERR_STTS	0x123C
+#define ICE_STREAM2_HWKM_RD_ERR_STTS	0x1248
+#define ICE_CONFIG_HWKM_WR_ERR_STTS		0x1254
 
 /* QTI ICE v2.X only */
 #define ICE_REGS_NON_SEC_IRQ_STTS		0x0040
@@ -52,6 +55,8 @@
 #define ICE_REGS_STREAM1_ERROR_SYNDROME2	0x0054
 #define ICE_REGS_STREAM2_ERROR_SYNDROME1	0x0058
 #define ICE_REGS_STREAM2_ERROR_SYNDROME2	0x005C
+#define ICE_REGS_STREAM1_ERROR_SYNDROME3	0x0080
+#define ICE_REGS_STREAM2_ERROR_SYNDROME3	0x0084
 #define ICE_REGS_STREAM1_BIST_ERROR_VEC		0x0060
 #define ICE_REGS_STREAM2_BIST_ERROR_VEC		0x0064
 #define ICE_REGS_STREAM1_BIST_FINISH_VEC	0x0068
@@ -130,12 +135,20 @@
 
 #define ICE_LUT_KEYS_CRYPTOCFG_R_16		0x4040
 #define ICE_LUT_KEYS_CRYPTOCFG_R_17		0x4044
-#define ICE_LUT_KEYS_CRYPTOCFG_OFFSET		0x80
-
 
 #define ICE_LUT_KEYS_ICE_SEC_IRQ_STTS		0x6200
 #define ICE_LUT_KEYS_ICE_SEC_IRQ_MASK		0x6204
 #define ICE_LUT_KEYS_ICE_SEC_IRQ_CLR		0x6208
+
+#define ICE_LUT_KEYS_CRYPTOCFG_OFFSET           0x80
+
+/* Non HWKM Targets */
+#define ICE_LUT_KEYS_SW_CRYPTOCFG_R_16		0x2040
+#define ICE_LUT_KEYS_SW_CRYPTOCFG_R_17		0x2044
+
+#define ICE_LUT_KEYS_SW_ICE_SEC_IRQ_STTS	0x3100
+#define ICE_LUT_KEYS_SW_ICE_SEC_IRQ_MASK	0x3104
+#define ICE_LUT_KEYS_SW_ICE_SEC_IRQ_CLR		0x3108
 
 #define ICE_STREAM1_PARTIALLY_SET_KEY_USED	(1L << 0)
 #define ICE_STREAM2_PARTIALLY_SET_KEY_USED	(1L << 1)
@@ -148,16 +161,14 @@
 			 ICE_QTIC_DBG_OPEN_EVENT |	  \
 			 ICE_KEYS_RAM_RESET_COMPLETED)
 
-#define ice_writel(ice_entry, val, reg)	\
-	writel_relaxed((val), (ice_entry)->icemmio_base + (reg))
-#define ice_readl(ice_entry, reg)	\
-	readl_relaxed((ice_entry)->icemmio_base + (reg))
+/* Shared ICE */
+#define ICE_AES_SHARE_CONTROL		0x0100
+#define ICE_AES_CORE_STTS			0x0104
+#define ICE_AES_CORE_DISABLE		0x1400
 
-#if IS_ENABLED(CONFIG_QTI_CRYPTO_FDE)
-#define crypto_qti_ice_writel(ice, val, reg)	\
-	writel_relaxed((val), (ice)->mmio + (reg))
-#define crypto_qti_ice_readl(ice, reg)	\
-	readl_relaxed((ice)->mmio + (reg))
-#endif //CONFIG_QTI_CRYPTO_FDE
+#define ice_writel(ice_mmio, val, reg)	\
+	writel_relaxed((val), ice_mmio + (reg))
+#define ice_readl(ice_mmio, reg)	\
+	readl_relaxed(ice_mmio + (reg))
 
 #endif /* _CRYPTO_INLINE_CRYPTO_ENGINE_REGS_H_ */

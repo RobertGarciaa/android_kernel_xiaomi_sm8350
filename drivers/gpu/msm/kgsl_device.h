@@ -13,6 +13,7 @@
 #include "kgsl.h"
 #include "kgsl_drawobj.h"
 #include "kgsl_mmu.h"
+#include "kgsl_regmap.h"
 
 #define KGSL_IOCTL_FUNC(_cmd, _func) \
 	[_IOC_NR((_cmd))] = \
@@ -34,11 +35,11 @@
 #define KGSL_STATE_NONE		0x00000000
 #define KGSL_STATE_INIT		0x00000001
 #define KGSL_STATE_ACTIVE	0x00000002
-#define KGSL_STATE_NAP		0x00000004
+#define KGSL_STATE_NAP		0x00000004 /* Not Used */
 #define KGSL_STATE_SUSPEND	0x00000010
 #define KGSL_STATE_AWARE	0x00000020
 #define KGSL_STATE_SLUMBER	0x00000080
-#define KGSL_STATE_MINBW	0x00000100
+#define KGSL_STATE_MINBW	0x00000100 /* Not Used */
 
 /**
  * enum kgsl_event_results - result codes passed to an event callback when the
@@ -51,8 +52,6 @@ enum kgsl_event_results {
 	KGSL_EVENT_RETIRED = 1,
 	KGSL_EVENT_CANCELLED = 2,
 };
-
-#define KGSL_FLAG_WAKE_ON_TOUCH BIT(0)
 
 /*
  * "list" of event types for ftrace symbolic magic
@@ -71,14 +70,11 @@ enum kgsl_event_results {
 	{ KGSL_CONTEXT_SAVE_GMEM, "SAVE_GMEM" }, \
 	{ KGSL_CONTEXT_IFH_NOP, "IFH_NOP" }, \
 	{ KGSL_CONTEXT_SECURE, "SECURE" }, \
+	{ KGSL_CONTEXT_LPAC, "LPAC" }, \
 	{ KGSL_CONTEXT_NO_SNAPSHOT, "NO_SNAPSHOT" }
 
 #define KGSL_CONTEXT_ID(_context) \
 	((_context != NULL) ? (_context)->id : KGSL_MEMSTORE_GLOBAL)
-
-/* Allocate 600K for the snapshot static region*/
-#define KGSL_SNAPSHOT_MEMSIZE (600 * 1024)
-#define MAX_L3_LEVELS	3
 
 struct kgsl_device;
 struct platform_device;
@@ -87,17 +83,13 @@ struct kgsl_context;
 struct kgsl_power_stats;
 struct kgsl_event;
 struct kgsl_snapshot;
+struct kgsl_sync_fence;
 
 struct kgsl_functable {
 	/* Mandatory functions - these functions must be implemented
 	 * by the client device.  The driver will not check for a NULL
 	 * pointer before calling the hook.
 	 */
-	void (*regread)(struct kgsl_device *device,
-		unsigned int offsetwords, unsigned int *value);
-	void (*regwrite)(struct kgsl_device *device,
-		unsigned int offsetwords, unsigned int value);
-	int (*idle)(struct kgsl_device *device);
 	int (*suspend_context)(struct kgsl_device *device);
 	int (*first_open)(struct kgsl_device *device);
 	int (*last_close)(struct kgsl_device *device);
@@ -117,11 +109,11 @@ struct kgsl_functable {
 		uint32_t count, uint32_t *timestamp);
 	void (*power_stats)(struct kgsl_device *device,
 		struct kgsl_power_stats *stats);
-	unsigned int (*gpuid)(struct kgsl_device *device, unsigned int *chipid);
 	void (*snapshot)(struct kgsl_device *device,
-		struct kgsl_snapshot *snapshot, struct kgsl_context *context);
-	irqreturn_t (*irq_handler)(struct kgsl_device *device);
-	int (*drain)(struct kgsl_device *device);
+		struct kgsl_snapshot *snapshot, struct kgsl_context *context,
+		struct kgsl_context *context_lpac);
+	/** @drain_and_idle: Drain the GPU and wait for it to idle */
+	int (*drain_and_idle)(struct kgsl_device *device);
 	struct kgsl_device_private * (*device_private_create)(void);
 	void (*device_private_destroy)(struct kgsl_device_private *dev_priv);
 	/*
@@ -150,15 +142,10 @@ struct kgsl_functable {
 		struct kgsl_context *context);
 	void (*resume)(struct kgsl_device *device);
 	int (*regulator_enable)(struct kgsl_device *device);
-	bool (*prepare_for_power_off)(struct kgsl_device *device);
+	bool (*is_hw_collapsible)(struct kgsl_device *device);
 	void (*regulator_disable)(struct kgsl_device *device);
 	void (*pwrlevel_change_settings)(struct kgsl_device *device,
 		unsigned int prelevel, unsigned int postlevel, bool post);
-	void (*regulator_disable_poll)(struct kgsl_device *device);
-	void (*clk_set_options)(struct kgsl_device *device,
-		const char *name, struct clk *clk, bool on);
-	void (*gpu_model)(struct kgsl_device *device, char *str,
-		size_t bufsz);
 	/**
 	 * @query_property_list: query the list of properties
 	 * supported by the device. If 'list' is NULL just return the total
@@ -173,6 +160,16 @@ struct kgsl_functable {
 	/** @gpu_bus_set: Target specific function to set gpu bandwidth */
 	int (*gpu_bus_set)(struct kgsl_device *device, int bus_level, u32 ab);
 	void (*deassert_gbif_halt)(struct kgsl_device *device);
+	/** @queue_recurring_cmd: Queue recurring commands to GMU */
+	int (*queue_recurring_cmd)(struct kgsl_device_private *dev_priv,
+		struct kgsl_context *context, struct kgsl_drawobj *drawobj);
+	/** @dequeue_recurring_cmd: Dequeue recurring commands from GMU */
+	int (*dequeue_recurring_cmd)(struct kgsl_device *device,
+		struct kgsl_context *context);
+	/** set_isdb_breakpoint_registers: Program isdb registers to issue break command */
+	void (*set_isdb_breakpoint_registers)(struct kgsl_device *device);
+	/** @create_hw_fence: Create a hardware fence */
+	void (*create_hw_fence)(struct kgsl_device *device, struct kgsl_sync_fence *kfence);
 };
 
 struct kgsl_ioctl {
@@ -184,8 +181,6 @@ struct kgsl_ioctl {
 long kgsl_ioctl_helper(struct file *filep, unsigned int cmd, unsigned long arg,
 		const struct kgsl_ioctl *cmds, int len);
 
-/* Flag to mark the memobj_node as a preamble */
-#define MEMOBJ_PREAMBLE BIT(0)
 /* Flag to mark that the memobj_node should not go to the hadrware */
 #define MEMOBJ_SKIP BIT(1)
 
@@ -211,17 +206,7 @@ struct kgsl_memobj_node {
 struct kgsl_device {
 	struct device *dev;
 	const char *name;
-	uint32_t flags;
 	u32 id;
-
-	/* Starting physical address for GPU registers */
-	unsigned long reg_phys;
-
-	/* Starting Kernel virtual address for GPU registers */
-	void __iomem *reg_virt;
-
-	/* Total memory size for all GPU registers */
-	unsigned int reg_len;
 
 	/* Kernel virtual address for GPU shader memory */
 	void __iomem *shader_mem_virt;
@@ -231,7 +216,6 @@ struct kgsl_device {
 
 	struct kgsl_memdesc *memstore;
 	struct kgsl_memdesc *scratch;
-	const char *iomemname;
 
 	struct kgsl_mmu mmu;
 	struct gmu_core_device gmu_core;
@@ -246,7 +230,8 @@ struct kgsl_device {
 	/* For GPU inline submission */
 	uint32_t submit_now;
 	spinlock_t submit_lock;
-	bool slumber;
+	/** @skip_inline_submit: Track if user threads should make an inline submission or not */
+	bool skip_inline_submit;
 
 	struct mutex mutex;
 	uint32_t state;
@@ -264,8 +249,8 @@ struct kgsl_device {
 
 	struct {
 		void *ptr;
+		dma_addr_t dma_handle;
 		u32 size;
-		bool in_minidump;
 	} snapshot_memory;
 
 	struct kgsl_snapshot *snapshot;
@@ -286,10 +271,10 @@ struct kgsl_device {
 	bool snapshot_crashdumper;
 	/* Use HOST side register reads to get GPU snapshot*/
 	bool snapshot_legacy;
+	/* Use to dump the context record in bytes */
+	u64 snapshot_ctxt_record_size;
 
 	struct kobject snapshot_kobj;
-
-	struct kobject ppd_kobj;
 
 	struct kgsl_pwrscale pwrscale;
 
@@ -299,9 +284,7 @@ struct kgsl_device {
 	/* Number of active contexts seen globally for this device */
 	int active_context_count;
 	struct kobject gpu_sysfs_kobj;
-	/** @icc_path: Interconnect path for scaling l3 frequency */
-	struct icc_path *l3_icc;
-	unsigned int l3_freq[MAX_L3_LEVELS];
+	unsigned int l3_freq[3];
 	unsigned int num_l3_pwrlevels;
 	/* store current L3 vote to determine if we should change our vote */
 	unsigned int cur_l3_pwrlevel;
@@ -319,12 +302,48 @@ struct kgsl_device {
 	rwlock_t event_groups_lock;
 	/** @speed_bin: Speed bin for the GPU device if applicable */
 	u32 speed_bin;
+	/** @soc_code: Identifier containing product and feature code */
+	u32 soc_code;
 	/** @gmu_fault: Set when a gmu or rgmu fault is encountered */
 	bool gmu_fault;
+	/** @regmap: GPU register map */
+	struct kgsl_regmap regmap;
 	/** @timelines: Iterator for assigning IDs to timelines */
 	struct idr timelines;
 	/** @timelines_lock: Spinlock to protect the timelines idr */
 	spinlock_t timelines_lock;
+	/** @fence_trace_array: A local trace array for fence debugging */
+	struct trace_array *fence_trace_array;
+	/** @l3_vote: Enable/Disable l3 voting */
+	bool l3_vote;
+	/** @pdev_loaded: Flag to test if platform driver is probed */
+	bool pdev_loaded;
+	/** @nh: Pointer to head of the SRCU notifier chain */
+	struct srcu_notifier_head nh;
+	/** @bcl_data_kobj: Kobj for bcl_data sysfs node */
+	struct kobject bcl_data_kobj;
+	/** @work_period_timer: Timer to capture application GPU work stats */
+	struct timer_list work_period_timer;
+	/** @work_period_lock: Lock to protect application GPU work periods */
+	spinlock_t work_period_lock;
+	/** @work_period_ws: Work struct to emulate application GPU work events */
+	struct work_struct work_period_ws;
+	/** @flags: Flags for gpu_period stats */
+	unsigned long flags;
+	struct {
+		u64 begin;
+		u64 end;
+	} gpu_period;
+	/** @idle_jiffies: Latest idle jiffies */
+	unsigned long idle_jiffies;
+	/** @dump_all_ibs: Whether to dump all ibs in snapshot */
+	bool dump_all_ibs;
+	/** @freq_limiter_irq_clear: reset controller to clear freq limiter irq */
+	struct reset_control *freq_limiter_irq_clear;
+	/** @freq_limiter_intr_num: The interrupt number for freq limiter */
+	int freq_limiter_intr_num;
+	/** @cx_host_irq_num: Interrupt number for cx_host_irq */
+	int cx_host_irq_num;
 };
 
 #define KGSL_MMU_DEVICE(_mmu) \
@@ -350,6 +369,25 @@ enum kgsl_context_priv {
 };
 
 struct kgsl_process_private;
+
+#define KGSL_MAX_FAULT_ENTRIES 40
+
+/* Maintain faults observed within threshold time (in milliseconds) */
+#define KGSL_MAX_FAULT_TIME_THRESHOLD 5000
+
+/**
+ * struct kgsl_fault_node - GPU fault descriptor
+ * @node: List node for list of faults
+ * @type: Type of fault
+ * @priv: Pointer to type specific fault
+ * @time: Time when fault was observed
+ */
+struct kgsl_fault_node {
+	struct list_head node;
+	u32 type;
+	void *priv;
+	ktime_t time;
+};
 
 /**
  * struct kgsl_context - The context fields that are valid for a user defined
@@ -394,7 +432,7 @@ struct kgsl_context {
 	struct kgsl_pwr_constraint pwr_constraint;
 	struct kgsl_pwr_constraint l3_pwr_constraint;
 	unsigned int fault_count;
-	unsigned long fault_time;
+	ktime_t fault_time;
 	struct kgsl_mem_entry *user_ctxt_record;
 	unsigned int total_fault_count;
 	unsigned int last_faulted_cmd_ts;
@@ -404,6 +442,10 @@ struct kgsl_context {
 	 * submitted
 	 */
 	u32 gmu_dispatch_queue;
+	/** @faults: List of @kgsl_fault_node to store fault information */
+	struct list_head faults;
+	/** @fault_lock: Mutex to protect faults */
+	struct mutex fault_lock;
 };
 
 #define _context_comm(_c) \
@@ -449,8 +491,8 @@ struct kgsl_process_private {
 	struct idr mem_idr;
 	struct kgsl_pagetable *pagetable;
 	struct list_head list;
+	struct list_head reclaim_list;
 	struct kobject kobj;
-	struct kobject kobj_memtype;
 	struct dentry *debug_root;
 	struct {
 		atomic64_t cur;
@@ -463,14 +505,41 @@ struct kgsl_process_private {
 	atomic_t ctxt_count;
 	spinlock_t ctxt_count_lock;
 	atomic64_t frame_count;
-};
-
-/**
- * enum kgsl_process_priv_flags - Private flags for kgsl_process_private
- * @KGSL_PROCESS_INIT: Set if the process structure has been set up
- */
-enum kgsl_process_priv_flags {
-	KGSL_PROCESS_INIT = 0,
+	/**
+	 * @state: state consisting KGSL_PROC_STATE and KGSL_PROC_PINNED_STATE
+	 */
+	unsigned long state;
+	/**
+	 * @unpinned_page_count: The number of pages unpinned for reclaim
+	 */
+	atomic_t unpinned_page_count;
+	/**
+	 * @fg_work: Work struct to schedule foreground work
+	 */
+	struct work_struct fg_work;
+	/**
+	 * @reclaim_lock: Mutex lock to protect KGSL_PROC_PINNED_STATE
+	 */
+	struct mutex reclaim_lock;
+	/** @period: Stats for GPU utilization */
+	struct gpu_work_period *period;
+	/**
+	 * @cmd_count: The number of cmds that are active for the process
+	 */
+	atomic_t cmd_count;
+	/**
+	 * @kobj_memtype: Pointer to a kobj for memtype sysfs directory for this
+	 * process
+	 */
+	struct kobject kobj_memtype;
+	/**
+	 * @private_mutex: Mutex lock to protect kgsl_process_private
+	 */
+	struct mutex private_mutex;
+	/**
+	 * @cmdline: Cmdline string of the process
+	 */
+	char *cmdline;
 };
 
 struct kgsl_device_private {
@@ -482,8 +551,10 @@ struct kgsl_device_private {
  * struct kgsl_snapshot - details for a specific snapshot instance
  * @ib1base: Active IB1 base address at the time of fault
  * @ib2base: Active IB2 base address at the time of fault
+ * @ib3base: Active IB3 base address at the time of fault
  * @ib1size: Number of DWORDS pending in IB1 at the time of fault
  * @ib2size: Number of DWORDS pending in IB2 at the time of fault
+ * @ib3size: Number of DWORDS pending in IB3 at the time of fault
  * @ib1dumped: Active IB1 dump status to sansphot binary
  * @ib2dumped: Active IB2 dump status to sansphot binary
  * @start: Pointer to the start of the static snapshot region
@@ -503,12 +574,20 @@ struct kgsl_device_private {
  * @recovered: True if GPU was recovered after previous snapshot
  */
 struct kgsl_snapshot {
-	uint64_t ib1base;
-	uint64_t ib2base;
-	unsigned int ib1size;
-	unsigned int ib2size;
+	u64 ib1base;
+	u64 ib2base;
+	u64 ib3base;
+	u32 ib1size;
+	u32 ib2size;
+	u32 ib3size;
 	bool ib1dumped;
 	bool ib2dumped;
+	u64 ib1base_lpac;
+	u64 ib2base_lpac;
+	u32 ib1size_lpac;
+	u32 ib2size_lpac;
+	bool ib1dumped_lpac;
+	bool ib2dumped_lpac;
 	u8 *start;
 	size_t size;
 	u8 *ptr;
@@ -521,6 +600,7 @@ struct kgsl_snapshot {
 	struct work_struct work;
 	struct completion dump_gate;
 	struct kgsl_process_private *process;
+	struct kgsl_process_private *process_lpac;
 	unsigned int sysfs_read;
 	bool first_read;
 	bool recovered;
@@ -547,76 +627,43 @@ struct kgsl_snapshot_object {
 
 struct kgsl_device *kgsl_get_device(int dev_idx);
 
-static inline bool kgsl_is_register_offset(struct kgsl_device *device,
-				unsigned int offsetwords)
-{
-	return ((offsetwords * sizeof(uint32_t)) < device->reg_len);
-}
-
 static inline void kgsl_regread(struct kgsl_device *device,
 				unsigned int offsetwords,
 				unsigned int *value)
 {
-	if (kgsl_is_register_offset(device, offsetwords))
-		device->ftbl->regread(device, offsetwords, value);
-	else if (gmu_core_is_register_offset(device, offsetwords))
-		gmu_core_regread(device, offsetwords, value);
-	else {
-		WARN(1, "Out of bounds register read: 0x%x\n", offsetwords);
-		*value = 0;
-	}
+	*value = kgsl_regmap_read(&device->regmap, offsetwords);
+}
+
+static inline void kgsl_regread64(struct kgsl_device *device,
+				  u32 offsetwords_lo, u32 offsetwords_hi,
+				  u64 *value)
+{
+	u32 val_lo = 0, val_hi = 0;
+
+	val_lo = kgsl_regmap_read(&device->regmap, offsetwords_lo);
+	val_hi = kgsl_regmap_read(&device->regmap, offsetwords_hi);
+
+	*value = (((u64)val_hi << 32) | val_lo);
 }
 
 static inline void kgsl_regwrite(struct kgsl_device *device,
 				 unsigned int offsetwords,
 				 unsigned int value)
 {
-	if (kgsl_is_register_offset(device, offsetwords))
-		device->ftbl->regwrite(device, offsetwords, value);
-	else if (gmu_core_is_register_offset(device, offsetwords))
-		gmu_core_regwrite(device, offsetwords, value);
-	else
-		WARN(1, "Out of bounds register write: 0x%x\n", offsetwords);
+	kgsl_regmap_write(&device->regmap, value, offsetwords);
 }
 
 static inline void kgsl_regrmw(struct kgsl_device *device,
 		unsigned int offsetwords,
 		unsigned int mask, unsigned int bits)
 {
-	unsigned int val = 0;
-
-	kgsl_regread(device, offsetwords, &val);
-	val &= ~mask;
-	kgsl_regwrite(device, offsetwords, val | bits);
+	kgsl_regmap_rmw(&device->regmap, offsetwords, mask, bits);
 }
 
-static inline int kgsl_idle(struct kgsl_device *device)
+static inline bool kgsl_state_is_awake(struct kgsl_device *device)
 {
-	return device->ftbl->idle(device);
-}
-
-static inline unsigned int kgsl_gpuid(struct kgsl_device *device,
-	unsigned int *chipid)
-{
-	return device->ftbl->gpuid(device, chipid);
-}
-
-static inline int kgsl_state_is_awake(struct kgsl_device *device)
-{
-	if (device->state == KGSL_STATE_ACTIVE ||
-		device->state == KGSL_STATE_AWARE)
-		return true;
-	else
-		return false;
-}
-
-static inline bool kgsl_state_is_nap_or_minbw(struct kgsl_device *device)
-{
-	if (device->state == KGSL_STATE_NAP ||
-		device->state == KGSL_STATE_MINBW)
-		return true;
-
-	return false;
+	return (device->state == KGSL_STATE_ACTIVE ||
+		device->state == KGSL_STATE_AWARE);
 }
 
 /**
@@ -627,14 +674,14 @@ static inline bool kgsl_state_is_nap_or_minbw(struct kgsl_device *device)
  */
 static inline void kgsl_start_idle_timer(struct kgsl_device *device)
 {
-	mod_timer(&device->idle_timer,
-			jiffies + msecs_to_jiffies(device->pwrctrl.interval_timeout));
+	device->idle_jiffies = jiffies + msecs_to_jiffies(device->pwrctrl.interval_timeout);
+	mod_timer(&device->idle_timer, device->idle_jiffies);
 }
 
 int kgsl_readtimestamp(struct kgsl_device *device, void *priv,
 		enum kgsl_timestamp_type type, unsigned int *timestamp);
 
-int kgsl_check_timestamp(struct kgsl_device *device,
+bool kgsl_check_timestamp(struct kgsl_device *device,
 		struct kgsl_context *context, unsigned int timestamp);
 
 int kgsl_device_platform_probe(struct kgsl_device *device);
@@ -654,7 +701,8 @@ const char *kgsl_pwrstate_to_str(unsigned int state);
 void kgsl_device_snapshot_probe(struct kgsl_device *device, u32 size);
 
 void kgsl_device_snapshot(struct kgsl_device *device,
-			struct kgsl_context *context, bool gmu_fault);
+			struct kgsl_context *context, struct kgsl_context *context_lpac,
+			bool gmu_fault);
 void kgsl_device_snapshot_close(struct kgsl_device *device);
 
 void kgsl_events_init(void);
@@ -790,6 +838,32 @@ static inline bool kgsl_context_invalid(struct kgsl_context *context)
 						&context->priv));
 }
 
+/** kgsl_context_is_bad - Check if a context is detached or invalid
+ * @context: Pointer to a KGSL context handle
+ *
+ * Return: True if the context has been detached or is invalid
+ */
+static inline bool kgsl_context_is_bad(struct kgsl_context *context)
+{
+	return (kgsl_context_detached(context) ||
+		kgsl_context_invalid(context));
+}
+
+/** kgsl_check_context_state - Check if a context is bad or invalid
+ *  @context: Pointer to a KGSL context handle
+ *
+ * Return: True if the context has been marked bad or invalid
+ */
+static inline int kgsl_check_context_state(struct kgsl_context *context)
+{
+	if (kgsl_context_invalid(context))
+		return -EDEADLK;
+
+	if (kgsl_context_detached(context))
+		return -ENOENT;
+
+	return 0;
+}
 
 /**
  * kgsl_context_get() - get a pointer to a KGSL context
@@ -881,11 +955,9 @@ static inline struct kgsl_context *kgsl_context_get_owner(
  */
 static inline int kgsl_process_private_get(struct kgsl_process_private *process)
 {
-	int ret = 0;
-
 	if (process != NULL)
-		ret = kref_get_unless_zero(&process->refcount);
-	return ret;
+		return kref_get_unless_zero(&process->refcount);
+	return 0;
 }
 
 void kgsl_process_private_put(struct kgsl_process_private *private);
@@ -893,33 +965,13 @@ void kgsl_process_private_put(struct kgsl_process_private *private);
 
 struct kgsl_process_private *kgsl_process_private_find(pid_t pid);
 
-/**
- * kgsl_sysfs_store() - parse a string from a sysfs store function
- * @buf: Incoming string to parse
- * @ptr: Pointer to an unsigned int to store the value
- */
-static inline int kgsl_sysfs_store(const char *buf, unsigned int *ptr)
-{
-	unsigned int val;
-	int rc;
-
-	rc = kstrtou32(buf, 0, &val);
-	if (rc)
-		return rc;
-
-	if (ptr)
-		*ptr = val;
-
-	return 0;
-}
-
 /*
  * A helper macro to print out "not enough memory functions" - this
  * makes it easy to standardize the messages as well as cut down on
  * the number of strings in the binary
  */
 #define SNAPSHOT_ERR_NOMEM(_d, _s) \
-	dev_err((_d)->dev, \
+	dev_err_ratelimited((_d)->dev, \
 	"snapshot: not enough snapshot memory for section %s\n", (_s))
 
 /**
@@ -938,6 +990,24 @@ size_t kgsl_snapshot_dump_registers(struct kgsl_device *device, u8 *buf,
 void kgsl_snapshot_indexed_registers(struct kgsl_device *device,
 	struct kgsl_snapshot *snapshot, unsigned int index,
 	unsigned int data, unsigned int start, unsigned int count);
+
+/**
+ * kgsl_snapshot_indexed_registers_v2 - Add a set of indexed registers to the
+ * snapshot
+ * @device: Pointer to the KGSL device being snapshotted
+ * @snapshot: Snapshot instance
+ * @index: Offset for the index register
+ * @data: Offset for the data register
+ * @start: Index to start reading
+ * @count: Number of entries to read
+ * @pipe_id: Pipe ID to be dumped
+ * @slice_id: Slice ID to be dumped
+ *
+ * Dump the values from an indexed register group into the snapshot
+ */
+void kgsl_snapshot_indexed_registers_v2(struct kgsl_device *device,
+	struct kgsl_snapshot *snapshot, u32 index, u32 data,
+	u32 start, u32 count, u32 pipe_id, u32 slice_id);
 
 int kgsl_snapshot_get_object(struct kgsl_snapshot *snapshot,
 	struct kgsl_process_private *process, uint64_t gpuaddr,
@@ -1001,16 +1071,20 @@ static inline void kgsl_mmu_set_feature(struct kgsl_device *device,
 }
 
 /**
- * struct kgsl_pwr_limit - limit structure for each client
- * @node: Local list node for the limits list
- * @level: requested power level
- * @device: pointer to the device structure
+ * kgsl_add_fault - Add fault information for a context
+ * @context: Pointer to the KGSL context
+ * @type: type of fault info
+ * @priv: Pointer to type specific fault info
+ *
+ * Return: 0 on success or error code on failure.
  */
-struct kgsl_pwr_limit {
-	struct list_head node;
-	unsigned int level;
-	struct kgsl_device *device;
-};
+int kgsl_add_fault(struct kgsl_context *context, u32 type, void *priv);
+
+/**
+ * kgsl_free_faults - Free fault information for a context
+ * @context: Pointer to the KGSL context
+ */
+void kgsl_free_faults(struct kgsl_context *context);
 
 /**
  * kgsl_trace_gpu_mem_total - Overall gpu memory usage tracking which includes
@@ -1031,5 +1105,19 @@ static inline void kgsl_trace_gpu_mem_total(struct kgsl_device *device,
 static inline void kgsl_trace_gpu_mem_total(struct kgsl_device *device,
 						s64 delta) {}
 #endif
+
+/*
+ * kgsl_context_is_lpac() - Checks if context is LPAC
+ * @context: KGSL context to check
+ *
+ * Function returns true if context is LPAC else false
+ */
+static inline bool kgsl_context_is_lpac(struct kgsl_context *context)
+{
+	if (context == NULL)
+		return false;
+
+	return (context->flags & KGSL_CONTEXT_LPAC) ? true : false;
+}
 
 #endif  /* __KGSL_DEVICE_H */

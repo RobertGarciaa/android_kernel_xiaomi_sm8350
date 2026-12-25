@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2014-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt) "bimc-bwmon: " fmt
@@ -882,7 +883,7 @@ int __suspend_bw_hwmon(struct bw_hwmon *hw, enum mon_reg_type type)
 	struct bwmon *m = to_bwmon(hw);
 
 	mon_irq_disable(m, type);
-	disable_irq(m->irq);
+	free_irq(m->irq, m);
 	mon_disable(m, type);
 	mon_irq_clear(m, type);
 
@@ -908,6 +909,7 @@ static __always_inline
 int __resume_bw_hwmon(struct bw_hwmon *hw, enum mon_reg_type type)
 {
 	struct bwmon *m = to_bwmon(hw);
+	int ret;
 	irq_handler_t handler;
 
 	switch (type) {
@@ -923,7 +925,15 @@ int __resume_bw_hwmon(struct bw_hwmon *hw, enum mon_reg_type type)
 	}
 
 	mon_clear(m, false, type);
-	enable_irq(m->irq);
+	ret = request_threaded_irq(m->irq, handler, bwmon_intr_thread,
+				  IRQF_ONESHOT | IRQF_SHARED,
+				  dev_name(m->dev), m);
+	if (ret < 0) {
+		dev_err(m->dev, "Unable to register interrupt handler! (%d)\n",
+			ret);
+		return ret;
+	}
+
 	mon_irq_enable(m, type);
 	mon_enable(m, type);
 
@@ -1116,6 +1126,7 @@ static int bimc_bwmon_driver_probe(struct platform_device *pdev)
 		dev_err(dev, "Dev BW hwmon registration failed: %d\n", ret);
 		return ret;
 	}
+	dev_err(dev, "Dev BW hwmon registration success: %d\n", ret);
 
 	return 0;
 }
@@ -1131,4 +1142,4 @@ static struct platform_driver bimc_bwmon_driver = {
 
 module_platform_driver(bimc_bwmon_driver);
 MODULE_DESCRIPTION("BIMC bandwidth monitor driver");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

@@ -52,23 +52,9 @@ void snd_pcm_timer_resolution_change(struct snd_pcm_substream *substream)
 static unsigned long snd_pcm_timer_resolution(struct snd_timer * timer)
 {
 	struct snd_pcm_substream *substream;
-#ifdef CONFIG_AUDIO_QGKI
-	unsigned long ret = 0, flags = 0;
-#endif
 
 	substream = timer->private_data;
-#ifdef CONFIG_AUDIO_QGKI
-	spin_lock_irqsave(&substream->runtime_lock, flags);
-	if (substream->runtime)
-		ret = substream->runtime->timer_resolution;
-	else
-		ret = 0;
-	spin_unlock_irqrestore(&substream->runtime_lock, flags);
-
-	return ret;
-#else
 	return substream->runtime ? substream->runtime->timer_resolution : 0;
-#endif
 }
 
 static int snd_pcm_timer_start(struct snd_timer * timer)
@@ -89,7 +75,7 @@ static int snd_pcm_timer_stop(struct snd_timer * timer)
 	return 0;
 }
 
-static struct snd_timer_hardware snd_pcm_timer =
+static const struct snd_timer_hardware snd_pcm_timer =
 {
 	.flags =	SNDRV_TIMER_HW_AUTO | SNDRV_TIMER_HW_SLAVE,
 	.resolution =	0,
@@ -122,16 +108,18 @@ void snd_pcm_timer_init(struct snd_pcm_substream *substream)
 	if (snd_timer_new(substream->pcm->card, "PCM", &tid, &timer) < 0)
 		return;
 	sprintf(timer->name, "PCM %s %i-%i-%i",
-			substream->stream == SNDRV_PCM_STREAM_CAPTURE ?
-				"capture" : "playback",
+			snd_pcm_direction_name(substream->stream),
 			tid.card, tid.device, tid.subdevice);
 	timer->hw = snd_pcm_timer;
+	/* Set before registering: a concurrent reader can invoke our hw
+	 * callbacks as soon as the timer is on the global list.
+	 */
+	timer->private_data = substream;
+	timer->private_free = snd_pcm_timer_free;
 	if (snd_device_register(timer->card, timer) < 0) {
 		snd_device_free(timer->card, timer);
 		return;
 	}
-	timer->private_data = substream;
-	timer->private_free = snd_pcm_timer_free;
 	substream->timer = timer;
 }
 

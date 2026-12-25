@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (c) 2021-2022 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
  */
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
@@ -30,6 +31,7 @@ static u32 sde_hw_util_log_mask = SDE_DBG_MASK_NONE;
 #define QSEED3_DE_ADJUST_DATA_0            0x34
 #define QSEED3_DE_ADJUST_DATA_1            0x38
 #define QSEED3_DE_ADJUST_DATA_2            0x3C
+#define QSEED3_DE_LPF_BLEND                0x64
 #define QSEED3_SRC_SIZE_Y_RGB_A            0x40
 #define QSEED3_SRC_SIZE_UV                 0x44
 #define QSEED3_DST_SIZE                    0x48
@@ -64,7 +66,8 @@ static u32 sde_hw_util_log_mask = SDE_DBG_MASK_NONE;
 #define QSEED4_DEFAULT_PRELOAD_V 0x2
 #define QSEED4_DEFAULT_PRELOAD_H 0x4
 
-#define GET_REG_BLK_ID(c) (c->log_mask ? (ilog2(c->log_mask) + 1) : 0)
+#define QSEED5_DEFAULT_DE_LPF_BLEND 0x3FF00000
+
 typedef void (*scaler_lut_type)(struct sde_hw_blk_reg_map *,
 		struct sde_hw_scaler3_cfg *, u32);
 
@@ -77,9 +80,9 @@ void sde_reg_write(struct sde_hw_blk_reg_map *c,
 	if (c->log_mask & sde_hw_util_log_mask)
 		SDE_DEBUG_DRIVER("[%s:0x%X] <= 0x%X\n",
 				name, c->blk_off + reg_off, val);
-	SDE_EVT32_REGWRITE(c->blk_off + reg_off, val, GET_REG_BLK_ID(c));
 	writel_relaxed(val, c->base_off + c->blk_off + reg_off);
-	SDE_REG_LOG(GET_REG_BLK_ID(c), val, c->blk_off + reg_off);
+	SDE_REG_LOG(c->log_mask ? ilog2(c->log_mask)+1 : 0,
+			val, c->blk_off + reg_off);
 }
 
 int sde_reg_read(struct sde_hw_blk_reg_map *c, u32 reg_off)
@@ -112,6 +115,9 @@ void sde_set_scaler_v2(struct sde_hw_scaler3_cfg *cfg,
 
 	cfg->enable = scale_v2->enable;
 	cfg->dir_en = scale_v2->dir_en;
+	/* 5.4 UAPI: no 45-degree/corner filtering or DE LPF blend */
+	cfg->dir45_en = 0;
+	cfg->cor_en = 0;
 
 	for (i = 0; i < SDE_MAX_PLANES; i++) {
 		cfg->init_phase_x[i] = scale_v2->init_phase_x[i];
@@ -153,6 +159,10 @@ void sde_set_scaler_v2(struct sde_hw_scaler3_cfg *cfg,
 	cfg->de.thr_low = scale_v2->de.thr_low;
 	cfg->de.thr_high = scale_v2->de.thr_high;
 	cfg->de.blend = scale_v2->de_blend;
+	cfg->de_lpf_flags = 0;
+	cfg->de_lpf_h = 0;
+	cfg->de_lpf_l = 0;
+	cfg->de_lpf_m = 0;
 
 	for (i = 0; i < SDE_MAX_DE_CURVES; i++) {
 		cfg->de.adjust_a[i] = scale_v2->de.adjust_a[i];
@@ -349,11 +359,12 @@ static inline scaler_lut_type get_scaler_lut(
 
 void sde_hw_setup_scaler3(struct sde_hw_blk_reg_map *c,
 		struct sde_hw_scaler3_cfg *scaler3_cfg, u32 scaler_version,
-		u32 scaler_offset, const struct sde_format *format)
+		u32 scaler_offset, const struct sde_format *format, bool de_lpf)
 {
 	u32 op_mode = 0;
 	u32 phase_init, preload, src_y_rgb, src_uv, dst;
 	scaler_lut_type setup_lut = NULL;
+	u32 de_lpf_blend = 0;
 
 	if (!scaler3_cfg->enable)
 		goto end;
@@ -368,6 +379,8 @@ void sde_hw_setup_scaler3(struct sde_hw_blk_reg_map *c,
 
 	op_mode |= (scaler3_cfg->blend_cfg & 1) << 31;
 	op_mode |= (scaler3_cfg->dir_en) ? BIT(4) : 0;
+	op_mode |= (scaler3_cfg->dir_en && scaler3_cfg->cor_en) ? BIT(5) : 0;
+	op_mode |= (scaler3_cfg->dir_en && scaler3_cfg->dir45_en) ? BIT(6) : 0;
 	op_mode |= (scaler3_cfg->dyn_exp_disabled) ? BIT(13) : 0;
 
 	preload =
@@ -431,6 +444,19 @@ void sde_hw_setup_scaler3(struct sde_hw_blk_reg_map *c,
 	SDE_REG_WRITE(c, QSEED3_SRC_SIZE_UV + scaler_offset, src_uv);
 
 	SDE_REG_WRITE(c, QSEED3_DST_SIZE + scaler_offset, dst);
+
+	if (de_lpf) {
+		if (scaler3_cfg->de_lpf_flags & SDE_DE_LPF_BLEND_FLAG_EN) {
+			de_lpf_blend = (scaler3_cfg->de_lpf_l & 0x3FF) |
+				((scaler3_cfg->de_lpf_m & 0x3FF) << 10) |
+				((scaler3_cfg->de_lpf_h & 0x3FF) << 20);
+			SDE_REG_WRITE(c, QSEED3_DE_LPF_BLEND +
+						scaler_offset, de_lpf_blend);
+		} else {
+			SDE_REG_WRITE(c, QSEED3_DE_LPF_BLEND + scaler_offset,
+						QSEED5_DEFAULT_DE_LPF_BLEND);
+		}
+	}
 
 end:
 	if (format && !SDE_FORMAT_IS_DX(format))
@@ -542,48 +568,4 @@ uint32_t sde_copy_formats(
 	dst_list[cur_pos].fourcc_format = 0;
 
 	return i;
-}
-
-/**
- * sde_get_linetime   - returns the line time for a given mode
- * @mode:          pointer to drm mode to calculate the line time
- * @src_bpp:       source bpp
- * @target_bpp:    target bpp
- * Return:         line time of display mode in nS
- */
-uint32_t sde_get_linetime(struct drm_display_mode *mode,
-		int src_bpp, int target_bpp)
-{
-	u64 pclk_rate;
-	u32 pclk_period;
-	u32 line_time;
-
-	pclk_rate = mode->clock; /* pixel clock in kHz */
-	if (pclk_rate == 0) {
-		SDE_ERROR("pclk is 0, cannot calculate line time\n");
-		return 0;
-	}
-
-	pclk_period = DIV_ROUND_UP_ULL(1000000000ull, pclk_rate);
-	if (pclk_period == 0) {
-		SDE_ERROR("pclk period is 0\n");
-		return 0;
-	}
-
-	/*
-	 * Line time calculation based on Pixel clock, HTOTAL, and comp_ratio.
-	 * Compression ratio found by src_bpp/target_bpp. Final unit is in ns.
-	 */
-	line_time = pclk_period * mode->htotal;
-	line_time = DIV_ROUND_UP(mult_frac(line_time, target_bpp,
-			src_bpp), 1000);
-	if (line_time == 0) {
-		SDE_ERROR("line time calculation is 0\n");
-		return 0;
-	}
-
-	pr_debug("clk_rate=%lldkHz, clk_period=%d, linetime=%dns, htotal=%d\n",
-			pclk_rate, pclk_period, line_time, mode->htotal);
-
-	return line_time;
 }

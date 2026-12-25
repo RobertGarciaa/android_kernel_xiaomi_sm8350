@@ -8,6 +8,7 @@
 #include <linux/io.h>
 #include <linux/regulator/consumer.h>
 #include <linux/soc/qcom/spmi-pmic-arb.h>
+#include <linux/pinctrl/qcom-pinctrl.h>
 #include <linux/delay.h>
 #include <linux/sde_io_util.h>
 #include <linux/sde_vm_event.h>
@@ -36,8 +37,6 @@ void dss_reg_w(struct dss_io_data *io, u32 offset, u32 value, u32 debug)
 		DEV_DBG("[%08x] => %08x [%08x]\n",
 			(u32)(unsigned long)(io->base + offset),
 			value, in_val);
-		SDE_EVT32_REGWRITE(io->base + offset, value,
-					SDE_REG_LOG_RSCC, in_val);
 	}
 	SDE_REG_LOG(SDE_REG_LOG_RSCC, value, offset);
 } /* dss_reg_w */
@@ -135,6 +134,40 @@ void msm_dss_iounmap(struct dss_io_data *io_data)
 } /* msm_dss_iounmap */
 EXPORT_SYMBOL(msm_dss_iounmap);
 
+int msm_dss_get_gpio_io_mem(const int gpio_pin, struct list_head *mem_list)
+{
+	struct msm_io_mem_entry *io_mem;
+	struct resource res;
+	bool gpio_pin_status = false;
+	int rc = 0;
+
+	if (!gpio_is_valid(gpio_pin))
+		return -EINVAL;
+
+	io_mem = kzalloc(sizeof(struct msm_io_mem_entry), GFP_KERNEL);
+	if (!io_mem)
+		return -ENOMEM;
+
+	gpio_pin_status = msm_gpio_get_pin_address(gpio_pin, &res);
+	if (!gpio_pin_status) {
+		rc = -ENODEV;
+		goto parse_fail;
+	}
+
+	io_mem->base = res.start;
+	io_mem->size = resource_size(&res);
+
+	list_add(&io_mem->list, mem_list);
+
+	return 0;
+
+parse_fail:
+	kfree(io_mem);
+
+	return rc;
+}
+EXPORT_SYMBOL(msm_dss_get_gpio_io_mem);
+
 int msm_dss_get_pmic_io_mem(struct platform_device *pdev,
 		struct list_head *mem_list)
 {
@@ -152,8 +185,7 @@ int msm_dss_get_pmic_io_mem(struct platform_device *pdev,
 	if (!res)
 		return -ENOMEM;
 
-	of_property_for_each_u32(pdev->dev.of_node, "qcom,pmic-arb-address",
-			prop, cur, val) {
+	of_property_for_each_u32(pdev->dev.of_node, "qcom,pmic-arb-address", val) {
 		rc = spmi_pmic_arb_map_address(&pdev->dev, val, res);
 		if (rc < 0) {
 			DEV_ERR("%pS - failed to map pmic address, rc:%d\n",
@@ -179,7 +211,7 @@ int msm_dss_get_pmic_io_mem(struct platform_device *pdev,
 parse_fail:
 	msm_dss_clean_io_mem(&temp_head);
 end:
-	kzfree(res);
+	kfree(res);
 	return rc;
 }
 EXPORT_SYMBOL(msm_dss_get_pmic_io_mem);
@@ -264,7 +296,7 @@ void msm_dss_clean_io_mem(struct list_head *mem_list)
 
 	list_for_each_entry_safe(pos, tmp, mem_list, list) {
 		list_del(&pos->list);
-		kzfree(pos);
+		kfree(pos);
 	}
 }
 EXPORT_SYMBOL(msm_dss_clean_io_mem);
@@ -300,7 +332,7 @@ void msm_dss_clean_io_irq(struct list_head *irq_list)
 
 	list_for_each_entry_safe(pos, tmp, irq_list, list) {
 		list_del(&pos->list);
-		kzfree(pos);
+		kfree(pos);
 	}
 }
 EXPORT_SYMBOL(msm_dss_clean_io_irq);
@@ -319,7 +351,7 @@ int msm_dss_get_vreg(struct device *dev, struct dss_vreg *in_vreg,
 			curr_vreg = &in_vreg[i];
 			curr_vreg->vreg = regulator_get(dev,
 				curr_vreg->vreg_name);
-			rc = PTR_RET(curr_vreg->vreg);
+			rc = PTR_ERR_OR_ZERO(curr_vreg->vreg);
 			if (rc) {
 				DEV_ERR("%pS->%s: %s get failed. rc=%d\n",
 					 __builtin_return_address(0), __func__,
@@ -378,7 +410,7 @@ int msm_dss_enable_vreg(struct dss_vreg *in_vreg, int num_vreg, int enable)
 
 	if (enable) {
 		for (i = 0; i < num_vreg; i++) {
-			rc = PTR_RET(in_vreg[i].vreg);
+			rc = PTR_ERR_OR_ZERO(in_vreg[i].vreg);
 			if (rc) {
 				DEV_ERR("%pS->%s: %s regulator error. rc=%d\n",
 					__builtin_return_address(0), __func__,
@@ -514,7 +546,7 @@ int msm_dss_get_clk(struct device *dev, struct dss_clk *clk_arry, int num_clk)
 
 	for (i = 0; i < num_clk; i++) {
 		clk_arry[i].clk = clk_get(dev, clk_arry[i].clk_name);
-		rc = PTR_RET(clk_arry[i].clk);
+		rc = PTR_ERR_OR_ZERO(clk_arry[i].clk);
 		if (rc) {
 			DEV_ERR("%pS->%s: '%s' get failed. rc=%d\n",
 				__builtin_return_address(0), __func__,
@@ -536,6 +568,98 @@ error:
 } /* msm_dss_get_clk */
 EXPORT_SYMBOL(msm_dss_get_clk);
 
+int msm_dss_mmrm_register(struct device *dev, struct dss_module_power *mp,
+	int (*cb_fnc)(struct mmrm_client_notifier_data *data), void *phandle,
+	bool *mmrm_enable)
+{
+	int i, rc = 0;
+	struct dss_clk *clk_array = mp->clk_config;
+	int num_clk = mp->num_clk;
+	*mmrm_enable = false;
+
+	for (i = 0; i < num_clk; i++) {
+		struct mmrm_client_desc desc;
+		char *name = (char *)desc.client_info.desc.name;
+		struct dss_clk_mmrm_cb *mmrm_cb_data;
+
+		if (clk_array[i].type != DSS_CLK_MMRM)
+			continue;
+
+		desc.client_type = MMRM_CLIENT_CLOCK;
+		desc.client_info.desc.client_domain =
+			MMRM_CLIENT_DOMAIN_DISPLAY;
+		desc.client_info.desc.client_id =
+			clk_array[i].mmrm.clk_id;
+		strscpy(name, clk_array[i].clk_name,
+			sizeof(desc.client_info.desc.name));
+		desc.client_info.desc.clk = clk_array[i].clk;
+		desc.priority = MMRM_CLIENT_PRIOR_LOW;
+
+		/* init callback wait queue */
+		init_waitqueue_head(&clk_array[i].mmrm.mmrm_cb_wq);
+
+		/* register the callback */
+		mmrm_cb_data = kzalloc(sizeof(*mmrm_cb_data), GFP_KERNEL);
+		if (!mmrm_cb_data)
+			return -ENOMEM;
+
+		mmrm_cb_data->phandle = phandle;
+		mmrm_cb_data->clk = &clk_array[i];
+		clk_array[i].mmrm.mmrm_cb_data = mmrm_cb_data;
+
+		desc.pvt_data = (void *)mmrm_cb_data;
+		desc.notifier_callback_fn = cb_fnc;
+
+		clk_array[i].mmrm.mmrm_client = mmrm_client_register(&desc);
+		if (!clk_array[i].mmrm.mmrm_client) {
+			DEV_ERR("mmrm register error\n");
+			DEV_ERR("clk[%d] type:%d id:%d name:%s\n",
+				i, desc.client_type,
+				desc.client_info.desc.client_id,
+				desc.client_info.desc.name);
+
+			rc = -EINVAL;
+		} else {
+			*mmrm_enable = true;
+			DEV_DBG("mmrm register id:%d name=%s prio:%d\n",
+				desc.client_info.desc.client_id,
+				desc.client_info.desc.name,
+				desc.priority);
+		}
+	}
+
+	return rc;
+} /* msm_dss_mmrm_register */
+EXPORT_SYMBOL(msm_dss_mmrm_register);
+
+void msm_dss_mmrm_deregister(struct device *dev,
+	struct dss_module_power *mp)
+{
+	int i, ret;
+	struct dss_clk *clk_array = mp->clk_config;
+	int num_clk = mp->num_clk;
+
+	for (i = 0; i < num_clk; i++) {
+		if (clk_array[i].type != DSS_CLK_MMRM)
+			continue;
+
+		ret = mmrm_client_deregister(
+			clk_array[i].mmrm.mmrm_client);
+		if (ret) {
+			DEV_DBG("fail mmrm deregister ret:%d clk:%s\n",
+				ret, clk_array[i].clk_name);
+			continue;
+		}
+
+		kfree(clk_array[i].mmrm.mmrm_cb_data);
+
+		DEV_DBG("msm dss mmrm deregister clk[%d] name=%s\n",
+			i, clk_array[i].clk_name);
+
+	}
+} /* msm_dss_mmrm_deregister */
+EXPORT_SYMBOL(msm_dss_mmrm_deregister);
+
 int msm_dss_single_clk_set_rate(struct dss_clk *clk)
 {
 	int rc = 0;
@@ -549,13 +673,50 @@ int msm_dss_single_clk_set_rate(struct dss_clk *clk)
 			__builtin_return_address(0), __func__,
 			clk->clk_name);
 
-	if (clk->type != DSS_CLK_AHB) {
+	/* When MMRM enabled, avoid setting the rate for the branch clock,
+	 * MMRM is always expecting the vote from the SRC clock only
+	 */
+	if (!strcmp(clk->clk_name, "branch_clk"))
+		return 0;
+
+	if (clk->type != DSS_CLK_AHB &&
+	    clk->type != DSS_CLK_MMRM &&
+	    !clk->mmrm.flags) {
 		rc = clk_set_rate(clk->clk, clk->rate);
 		if (rc)
 			DEV_ERR("%pS->%s: %s failed. rc=%d\n",
 					__builtin_return_address(0),
 					__func__,
 					clk->clk_name, rc);
+	} else if (clk->type == DSS_CLK_MMRM) {
+		struct mmrm_client_data client_data;
+
+		memset(&client_data, 0, sizeof(client_data));
+		client_data.num_hw_blocks = 1;
+		client_data.flags = clk->mmrm.flags;
+
+		rc = mmrm_client_set_value(
+			clk->mmrm.mmrm_client,
+			&client_data,
+			clk->rate);
+		if (rc) {
+			DEV_ERR("%pS->%s: %s mmrm setval fail rc:%d\n",
+				__builtin_return_address(0),
+				__func__,
+				clk->clk_name, rc);
+		} else if (clk->mmrm.mmrm_requested_clk &&
+			(clk->rate <= clk->mmrm.mmrm_requested_clk)) {
+
+			/* notify any pending clk request from mmrm cb,
+			 * new clk must be less or equal than callback
+			 * request, set requested clock to zero to
+			 * succeed mmrm callback
+			 */
+			clk->mmrm.mmrm_requested_clk = 0;
+
+			/* notify callback */
+			wake_up_all(&clk->mmrm.mmrm_cb_wq);
+		}
 	}
 
 	return rc;

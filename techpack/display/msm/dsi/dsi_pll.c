@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt)	"%s: " fmt, __func__
@@ -23,8 +24,8 @@ static int dsi_pll_clock_register(struct platform_device *pdev,
 	case DSI_PLL_5NM:
 		rc = dsi_pll_clock_register_5nm(pdev, pll_res);
 		break;
-	case DSI_PLL_10NM:
-		rc = dsi_pll_clock_register_10nm(pdev, pll_res);
+	case DSI_PLL_4NM:
+		rc = dsi_pll_clock_register_4nm(pdev, pll_res);
 		break;
 	default:
 		rc = -EINVAL;
@@ -116,12 +117,136 @@ node_err:
 		of_node_put(pnode);
 }
 
+static int dsi_pll_parse_dfps_from_dt(struct platform_device *pdev,
+				struct dsi_pll_resource *pll_res)
+{
+	int  property_len = 0, rc = 0;
+	u32 i = 0, code_size = 0, vco_rate_cnt = 0;
+	struct device_node     *pnode          = NULL;
+	struct pll_codes_info  *pll_codes_info = NULL;
+	struct pll_codes_entry *code_entry     = NULL;
+	struct dfps_codes_info *codes_dfps     = NULL;
+	struct pll_codes_header header         = {};
+
+	pnode = of_parse_phandle(pdev->dev.of_node, "pll_codes_region", 0);
+	if (IS_ERR_OR_NULL(pnode)) {
+		DSI_PLL_ERR(pll_res, "of_parse_phandle failed\n");
+		pnode = NULL;
+		rc = -EINVAL;
+		goto err;
+	}
+
+	of_get_property(pnode, "reg", &property_len);
+	if (property_len <= 0) {
+		DSI_PLL_ERR(pll_res, "invalid property length\n");
+		rc = -EINVAL;
+		goto err;
+	}
+
+	rc = of_property_read_u32_array(pnode, "reg", (u32 *)&header,
+			sizeof(header)/4);
+	if (rc) {
+		DSI_PLL_ERR(pll_res, "fail to get pll_codes data header\n");
+		goto err;
+	}
+
+	if (header.magic_id != DSI_PLL_TRIM_CODES_MAGIC_ID) {
+		DSI_PLL_ERR(pll_res, "pll codes magic id not match\n");
+		rc = -EINVAL;
+		goto err;
+	}
+
+	if (header.version < DSI_PLL_TRIM_CODES_VERSION) {
+		DSI_PLL_ERR(pll_res, "unsupported pll trim codes version:%d\n",
+				header.version);
+		rc = -EINVAL;
+		goto err;
+	}
+
+	if (header.size < sizeof(struct pll_codes_header)) {
+		DSI_PLL_ERR(pll_res, "invalid header size:%d\n", header.size);
+		rc = -EINVAL;
+		goto err;
+	}
+
+	if (header.size == sizeof(struct pll_codes_header)) {
+		DSI_PLL_WARN(pll_res, "zero entry detected\n");
+		rc = -EINVAL;
+		goto err;
+	}
+
+	if ((header.num_entries * sizeof(struct pll_codes_entry) +
+			sizeof(struct pll_codes_header)) != header.size) {
+		DSI_PLL_ERR(pll_res, "num_entries not match with size\n");
+		rc = -EINVAL;
+		goto err;
+	}
+
+	code_size = roundup(header.size, 4);
+
+	if (code_size > property_len) {
+		DSI_PLL_ERR(pll_res, "pll code bigger than node space\n");
+		rc = -EINVAL;
+		goto err;
+	}
+
+	pll_codes_info = kzalloc(code_size, GFP_KERNEL);
+	if (IS_ERR_OR_NULL(pll_codes_info)) {
+		DSI_PLL_ERR(pll_res, "fail to alloc memory for pll codes\n");
+		rc = -ENOMEM;
+		goto err;
+	}
+
+	rc = of_property_read_u32_array(pnode, "reg", (u32 *)pll_codes_info,
+			code_size/4);
+	if (rc) {
+		DSI_PLL_ERR(pll_res, "fail to get pll_codes data\n");
+		goto err;
+	}
+
+	pll_res->dfps = kzalloc(sizeof(struct dfps_info), GFP_KERNEL);
+	if (IS_ERR_OR_NULL(pll_res->dfps)) {
+		DSI_PLL_ERR(pll_res, "pll_res->dfps allocate failed\n");
+		rc = -ENOMEM;
+		goto err;
+	}
+
+	code_entry = (struct pll_codes_entry *)&pll_codes_info->pll_code_data;
+
+	for (i = 0; i < header.num_entries; i++) {
+		if (code_entry[i].device_id == pll_res->index) {
+			codes_dfps = &pll_res->dfps->codes_dfps[vco_rate_cnt];
+			codes_dfps->is_valid = 1;
+			codes_dfps->clk_rate = code_entry[i].vco_rate;
+			codes_dfps->pll_codes.pll_codes_1 =
+					code_entry[i].pll_codes[0];
+			codes_dfps->pll_codes.pll_codes_2 =
+					code_entry[i].pll_codes[1];
+			codes_dfps->pll_codes.pll_codes_3 =
+					code_entry[i].pll_codes[2];
+			vco_rate_cnt++;
+		}
+
+		if (vco_rate_cnt >= DFPS_MAX_NUM_OF_FRAME_RATES)
+			break;
+	}
+
+	pll_res->dfps->vco_rate_cnt = vco_rate_cnt;
+
+err:
+	kfree(pll_codes_info);
+
+	if (pnode)
+		of_node_put(pnode);
+
+	return rc;
+}
+
 int dsi_pll_init(struct platform_device *pdev, struct dsi_pll_resource **pll)
 {
 	int rc = 0;
 	const char *label;
 	struct dsi_pll_resource *pll_res = NULL;
-	bool in_trusted_vm = false;
 
 	if (!pdev->dev.of_node) {
 		pr_err("Invalid DSI PHY node\n");
@@ -143,15 +268,11 @@ int dsi_pll_init(struct platform_device *pdev, struct dsi_pll_resource **pll)
 
 	DSI_PLL_INFO(pll_res, "DSI pll label = %s\n", label);
 
-	/**
-	  * Currently, Only supports 5nm and 10nm PLL version. Will add
-	  * support for other versions as needed.
-	  */
 
-	if (!strcmp(label, "dsi_pll_5nm"))
+	if (!strcmp(label, "dsi_pll_4nm"))
+		pll_res->pll_revision = DSI_PLL_4NM;
+	else if (!strcmp(label, "dsi_pll_5nm"))
 		pll_res->pll_revision = DSI_PLL_5NM;
-	else if (!strcmp(label, "dsi_pll_10nm"))
-		pll_res->pll_revision = DSI_PLL_10NM;
 	else
 		return -ENOTSUPP;
 
@@ -183,6 +304,8 @@ int dsi_pll_init(struct platform_device *pdev, struct dsi_pll_resource **pll)
 			pll_res->ssc_center = true;
 	}
 
+	pll_res->phy_pll_bypass = of_property_read_bool(pdev->dev.of_node,
+			"qcom,dsi-phy-pll-bypass");
 
 	if (dsi_pll_get_ioresources(pdev, &pll_res->pll_base, "pll_base")) {
 		DSI_PLL_ERR(pll_res, "Unable to remap pll base resources\n");
@@ -202,18 +325,20 @@ int dsi_pll_init(struct platform_device *pdev, struct dsi_pll_resource **pll)
 		return -ENOMEM;
 	}
 
-	if (dsi_pll_get_ioresources(pdev, &pll_res->gdsc_base, "gdsc_base")) {
-		DSI_PLL_ERR(pll_res, "Unable to remap gdsc base resources\n");
-		return -ENOMEM;
-	}
+	if (dsi_pll_get_ioresources(pdev, &pll_res->gdsc_base, "gdsc_base"))
+		DSI_PLL_DBG(pll_res, "Unable to remap gdsc base resources\n");
 
-	in_trusted_vm = of_property_read_bool(pdev->dev.of_node,
+	pll_res->in_trusted_vm = of_property_read_bool(pdev->dev.of_node,
 						"qcom,dsi-pll-in-trusted-vm");
-	if (in_trusted_vm) {
+
+	if (pll_res->in_trusted_vm) {
 		DSI_PLL_INFO(pll_res,
 			"Bypassing PLL clock register for Trusted VM\n");
 		return rc;
 	}
+
+	if (pll_res->phy_pll_bypass)
+		return 0;
 
 	rc = dsi_pll_clock_register(pdev, pll_res);
 	if (rc) {
@@ -221,9 +346,13 @@ int dsi_pll_init(struct platform_device *pdev, struct dsi_pll_resource **pll)
 		return -EINVAL;
 	}
 
-	if (!(pll_res->index))
-		dsi_pll_parse_dfps(pdev, pll_res);
-
 	return rc;
+}
 
+void dsi_pll_parse_dfps_data(struct platform_device *pdev, struct dsi_pll_resource *pll_res)
+{
+	if (!(pll_res->in_trusted_vm)) {
+		if (dsi_pll_parse_dfps_from_dt(pdev, pll_res))
+			dsi_pll_parse_dfps(pdev, pll_res);
+	}
 }

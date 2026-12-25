@@ -10,6 +10,7 @@
 #include <linux/jiffies.h>
 #include <linux/uaccess.h>
 #include <linux/atomic.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <dsp/msm-dts-srs-tm-config.h>
 #include <dsp/apr_audio-v2.h>
 #include <dsp/q6adm-v2.h>
@@ -21,6 +22,7 @@
 #include <ipc/apr.h>
 #include "adsp_err.h"
 #include <soc/qcom/secure_buffer.h>
+#include "../asoc/msm-pcm-routing-v2.h"
 
 #define TIMEOUT_MS 1000
 
@@ -55,9 +57,6 @@ enum adm_cal_status {
 typedef int (*adm_cb)(uint32_t opcode, uint32_t token,
 		       uint32_t *pp_event_package, void *pvt);
 
-static bool is_usb_timeout;
-static bool close_usb;
-
 struct adm_copp {
 
 	atomic_t id[AFE_MAX_PORTS][MAX_COPPS_PER_PORT];
@@ -78,11 +77,11 @@ struct adm_copp {
 	unsigned long adm_status[AFE_MAX_PORTS][MAX_COPPS_PER_PORT];
 	atomic_t token[AFE_MAX_PORTS][MAX_COPPS_PER_PORT];
 	adm_cb cb;
-	void *priv[AFE_MAX_PORTS][MAX_COPPS_PER_PORT][MAX_FE_ID];
+	void *priv[AFE_MAX_PORTS][MAX_COPPS_PER_PORT][MSM_FRONTEND_DAI_MAX];
 };
 
 struct source_tracking_data {
-	struct dma_buf *dma_buf;
+	void *mem_handle;
 	struct param_outband memmap;
 	int apr_cmd_status;
 };
@@ -233,12 +232,13 @@ fail_cmd:
 
 	return ret;
 }
-EXPORT_SYMBOL(q6adm_send_event_register_cmd);
+EXPORT_SYMBOL_GPL(q6adm_send_event_register_cmd);
 
 
 static int is_adsp_adm_raise_event(uint32_t cmd)
 {
 	int i = 0;
+
 	for (i = 0; i < ARRAY_SIZE(adm_pp_raise_event_opcode); i++) {
 		if (cmd == adm_pp_raise_event_opcode[i])
 			return i;
@@ -250,13 +250,13 @@ void q6adm_register_callback(void *cb)
 {
 	this_adm.copp.cb = cb;
 }
-EXPORT_SYMBOL(q6adm_register_callback);
+EXPORT_SYMBOL_GPL(q6adm_register_callback);
 
 void q6adm_clear_callback(void)
 {
 	this_adm.copp.cb = NULL;
 }
-EXPORT_SYMBOL(q6adm_clear_callback);
+EXPORT_SYMBOL_GPL(q6adm_clear_callback);
 
 /**
  * adm_validate_and_get_port_index -
@@ -388,7 +388,7 @@ static int adm_get_copp_id(int port_idx, int copp_idx)
 static int adm_get_idx_if_single_copp_exists(int port_idx,
 			int topology,
 			int rate, int bit_width,
-			uint32_t copp_token, int channel_mode)
+			uint32_t copp_token)
 {
 	int idx;
 
@@ -402,16 +402,14 @@ static int adm_get_idx_if_single_copp_exists(int port_idx,
 			(bit_width ==
 			atomic_read(&this_adm.copp.bit_width[port_idx][idx])) &&
 			(copp_token ==
-			atomic_read(&this_adm.copp.token[port_idx][idx])) &&
-			(channel_mode ==
-			atomic_read(&this_adm.copp.channels[port_idx][idx])))
+			atomic_read(&this_adm.copp.token[port_idx][idx])))
 			return idx;
 	return -EINVAL;
 }
 
 static int adm_get_idx_if_copp_exists(int port_idx, int topology, int mode,
 				 int rate, int bit_width, int app_type,
-				 int session_type, uint32_t copp_token, int channel_mode)
+				 int session_type, uint32_t copp_token)
 {
 	int idx;
 
@@ -422,8 +420,7 @@ static int adm_get_idx_if_copp_exists(int port_idx, int topology, int mode,
 		return adm_get_idx_if_single_copp_exists(port_idx,
 				topology,
 				rate, bit_width,
-				copp_token,
-				channel_mode);
+				copp_token);
 
 	for (idx = 0; idx < MAX_COPPS_PER_PORT; idx++)
 		if ((topology ==
@@ -436,9 +433,7 @@ static int adm_get_idx_if_copp_exists(int port_idx, int topology, int mode,
 			atomic_read(
 				&this_adm.copp.session_type[port_idx][idx])) &&
 		    (app_type ==
-			atomic_read(&this_adm.copp.app_type[port_idx][idx])) &&
-			(channel_mode ==
-			atomic_read(&this_adm.copp.channels[port_idx][idx])))
+			atomic_read(&this_adm.copp.app_type[port_idx][idx])))
 			return idx;
 	return -EINVAL;
 }
@@ -995,88 +990,6 @@ exit:
 	return rc;
 }
 EXPORT_SYMBOL(adm_set_custom_chmix_cfg);
-
-#ifdef CONFIG_MSM_CSPL
-int crus_adm_set_params(int port_id, int copp_idx, uint32_t module_id,
-			 uint32_t param_id, char *params,
-			 uint32_t params_length)
-{
-	struct param_hdr_v3 param_hdr;
-	int port_idx = 0;
-	int rc  = 0;
-
-	pr_info("[CSPL] %s: port_idx: 0x%x, copp_idx: %d, module: 0x%x, len: %d\n",
-			__func__, port_idx, copp_idx, module_id, params_length);
-
-	port_id = q6audio_convert_virtual_to_portid(port_id);
-	port_idx = adm_validate_and_get_port_index(port_id);
-
-	if (port_idx < 0) {
-		pr_err("[CSPL] %s: Invalid port_id %#x\n", __func__, port_id);
-		goto fail_cmd;
-	}
-
-	if (copp_idx < 0 || copp_idx >= MAX_COPPS_PER_PORT) {
-		pr_err("[CSPL] %s: Invalid copp_num: %d\n", __func__, copp_idx);
-		goto fail_cmd;
-	}
-
-	memset(&param_hdr, 0, sizeof(param_hdr));
-
-	param_hdr.module_id = module_id;
-	param_hdr.instance_id = INSTANCE_ID_0;
-	param_hdr.param_id = param_id;
-	param_hdr.param_size = params_length;
-
-	atomic_set(&this_adm.copp.stat[port_idx][copp_idx], -1);
-
-	pr_info("[CSPL] %s: port_idx: 0x%x, copp_idx: %d, copp rate: %d, len: %d\n",
-			__func__, port_idx, copp_idx,
-			atomic_read(&this_adm.copp.rate[port_idx][copp_idx]),
-			params_length);
-
-	rc = adm_pack_and_set_one_pp_param(port_id, copp_idx, param_hdr,
-					   (uint8_t *) params);
-	if (rc)
-		pr_err("%s: Failed to set media format configuration data, err %d\n",
-		       __func__, rc);
-
-fail_cmd:
-	return 0;
-}
-EXPORT_SYMBOL(crus_adm_set_params);
-
-int crus_adm_get_params(int port_id, int copp_idx, uint32_t module_id,
-			uint32_t param_id, char *params,
-			uint32_t params_length, uint32_t client_id)
-{
-	int ret = 0;
-	struct param_hdr_v3 param_hdr;
-
-	pr_info("[CSPL] %s: Enter, port_id %x, copp_idx: %d, len: %d\n",
-		__func__, port_id, copp_idx, params_length);
-
-	memset(&param_hdr, 0, sizeof(param_hdr));
-	param_hdr.module_id = module_id;
-	param_hdr.instance_id = INSTANCE_ID_0;
-	param_hdr.param_id = param_id;
-	param_hdr.param_size = params_length;
-	ret = adm_get_pp_params(port_id, copp_idx,
-				client_id, NULL, &param_hdr,
-				params);
-	if (ret) {
-		pr_err("%s: get parameters failed ret:%d\n", __func__, ret);
-		ret = -EINVAL;
-		goto done;
-	}
-
-done:
-	pr_debug("%s: Exit, ret = %d\n", __func__, ret);
-
-	return ret;
-}
-EXPORT_SYMBOL(crus_adm_get_params);
-#endif
 
 /*
  * adm_apr_send_pkt : returns 0 on success, negative otherwise.
@@ -1742,8 +1655,8 @@ static void adm_reset_data(void)
 	 */
 	if (this_adm.sourceTrackingData.memmap.paddr != 0) {
 		msm_audio_ion_free(
-			this_adm.sourceTrackingData.dma_buf);
-		this_adm.sourceTrackingData.dma_buf = NULL;
+			this_adm.sourceTrackingData.mem_handle);
+		this_adm.sourceTrackingData.mem_handle = NULL;
 		this_adm.sourceTrackingData.memmap.size = 0;
 		this_adm.sourceTrackingData.memmap.kvaddr =
 							 NULL;
@@ -1971,15 +1884,6 @@ static int32_t adm_callback(struct apr_client_data *data, void *priv)
 				   open->copp_id);
 			pr_debug("%s: coppid rxed=%d\n", __func__,
 				 open->copp_id);
-			if (is_usb_timeout && (IDX_AFE_PORT_ID_USB_RX == port_idx)) {
-				pr_debug("%s:usb port need be closed\n", __func__);
-				close_usb = true;
-			}
-			if (close_usb && (IDX_AFE_PORT_ID_USB_RX != port_idx)) {
-				pr_debug("%s: enable usb port\n", __func__);
-				is_usb_timeout = false;
-			}
-
 			wake_up(&this_adm.copp.wait[port_idx][copp_idx]);
 			}
 			break;
@@ -2097,7 +2001,7 @@ static int32_t adm_callback(struct apr_client_data *data, void *priv)
 					sizeof(struct adm_usr_info),
 					data->payload, data->payload_size);
 			if (this_adm.copp.cb) {
-				for (i = 0; i < MAX_FE_ID; i++) {
+				for (i = 0; i < MSM_FRONTEND_DAI_MAX; i++) {
 					if (this_adm.copp.priv[port_idx]
 							[copp_idx][i]) {
 						pr_debug("%s: calling adm callback for feid %d port_idx %d copp_idx %d\n",
@@ -2266,7 +2170,7 @@ static int remap_cal_data(struct cal_block_data *cal_block, int cal_index)
 {
 	int ret = 0;
 
-	if (cal_block->map_data.dma_buf == NULL) {
+	if (cal_block->map_data.mem_handle == NULL) {
 		pr_err("%s: No ION allocation for cal index %d!\n",
 			__func__, cal_index);
 		ret = -EINVAL;
@@ -2635,9 +2539,11 @@ static void send_adm_cal_type(int fedai_id, int cal_index, int path, int port_id
 {
 	struct cal_block_data		*cal_block = NULL;
 	int ret;
-	int dest_perms[2] = {PERM_READ | PERM_WRITE, PERM_READ | PERM_WRITE};
-	int source_vm[1] = {VMID_HLOS};
-	int dest_vm[2] = {VMID_LPASS, VMID_ADSP_HEAP};
+	u64 src_vmid_list = BIT_ULL(VMID_HLOS);
+	struct qcom_scm_vmperm dst_vmids[] = {
+		{VMID_LPASS, PERM_READ | PERM_WRITE},
+		{VMID_ADSP_HEAP, PERM_READ | PERM_WRITE},
+	};
 
 	pr_debug("%s: cal index %d\n", __func__, cal_index);
 
@@ -2660,11 +2566,11 @@ static void send_adm_cal_type(int fedai_id, int cal_index, int path, int port_id
 			ret = -EINVAL;
 			goto unlock;
 		}
-		ret = hyp_assign_phys(cal_block->cal_data.paddr,
+                ret = qcom_scm_assign_mem(cal_block->cal_data.paddr,
 				      cal_block->map_data.map_size,
-				      source_vm, 1, dest_vm, dest_perms, 2);
+				      &src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
 		if (ret < 0) {
-			pr_err("%s: hyp_assign_phys failed result = %d addr = 0x%pK size = %d\n",
+			pr_err("%s: qcom assign unmap failed result = %d addr = 0x%pK size = %d\n",
 				__func__, ret, cal_block->cal_data.paddr,
 				cal_block->map_data.map_size);
 			ret = -EINVAL;
@@ -2673,7 +2579,7 @@ static void send_adm_cal_type(int fedai_id, int cal_index, int path, int port_id
 		this_adm.tx_port_id = port_id;
 		this_adm.hyp_assigned = true;
 		this_adm.fnn_app_type = app_type;
-		pr_debug("%s: hyp_assign_phys success in tx_port_id 0x%x\n",
+		pr_debug("%s: qcom_scm_assign_mem success in tx_port_id 0x%x\n",
 			 __func__, this_adm.tx_port_id);
 	}
 	ret = adm_remap_and_send_cal_block(cal_index, port_id, copp_idx,
@@ -2812,61 +2718,6 @@ fail_cmd:
 }
 EXPORT_SYMBOL(adm_connect_afe_port);
 
-/**
- * adm_set_device_model -
- *        command to send device model to adsp
- *
- * @model: value of model
- *
- * Returns 0 on success or error on failure
- */
-int adm_set_device_model(int device_model)
-{
-	struct adm_cmd_set_device_model	cmd;
-	int ret = 0;
-
-	pr_debug("%s: mode:%d\n", __func__, device_model);
-
-	if (this_adm.apr == NULL) {
-		this_adm.apr = apr_register("ADSP", "ADM", adm_callback,
-						0xFFFFFFFF, &this_adm);
-		if (this_adm.apr == NULL) {
-			pr_err("%s: Unable to register ADM\n", __func__);
-			ret = -ENODEV;
-			return ret;
-		}
-		rtac_set_adm_handle(this_adm.apr);
-	}
-
-	cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-			APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
-	cmd.hdr.pkt_size = sizeof(cmd);
-	cmd.hdr.src_svc = APR_SVC_ADM;
-	cmd.hdr.src_domain = APR_DOMAIN_APPS;
-	cmd.hdr.src_port = 0;
-	cmd.hdr.dest_svc = APR_SVC_ADM;
-	cmd.hdr.dest_domain = APR_DOMAIN_ADSP;
-	cmd.hdr.dest_port = 0; /* Ignored */
-	cmd.hdr.token = 0;
-	cmd.hdr.opcode = ADM_CMD_SET_DEVICE_MODEL;
-
-	cmd.model = device_model;
-
-	ret = apr_send_pkt(this_adm.apr, (uint32_t *)&cmd);
-	if (ret < 0) {
-		pr_err("%s: send device model: 0x%x failed ret %d\n",
-					__func__, device_model, ret);
-		ret = -EINVAL;
-		goto fail_cmd;
-	}
-	return 0;
-
-fail_cmd:
-
-	return ret;
-}
-EXPORT_SYMBOL(adm_set_device_model);
-
 int adm_arrange_mch_map(struct adm_cmd_device_open_v5 *open, int path,
 			 int channel_mode, int port_idx)
 {
@@ -2943,6 +2794,23 @@ int adm_arrange_mch_map(struct adm_cmd_device_open_v5 *open, int path,
 			open->dev_channel_mapping[5] = PCM_CHANNEL_RS;
 			open->dev_channel_mapping[6] = PCM_CHANNEL_LB;
 			open->dev_channel_mapping[7] = PCM_CHANNEL_RB;
+		} else if (channel_mode == 16) {
+			open->dev_channel_mapping[0] = PCM_CHANNEL_FL;
+			open->dev_channel_mapping[1] = PCM_CHANNEL_FR;
+			open->dev_channel_mapping[2] = PCM_CHANNEL_FC;
+			open->dev_channel_mapping[3] = PCM_CHANNEL_LFE;
+			open->dev_channel_mapping[4] = PCM_CHANNEL_LB;
+			open->dev_channel_mapping[5] = PCM_CHANNEL_RB;
+			open->dev_channel_mapping[6] = PCM_CHANNEL_LS;
+			open->dev_channel_mapping[7] = PCM_CHANNEL_RS;
+			open->dev_channel_mapping[8] = PCM_CHANNEL_TFL;
+			open->dev_channel_mapping[9] = PCM_CHANNEL_TFR;
+			open->dev_channel_mapping[10] = PCM_CHANNEL_TSL;
+			open->dev_channel_mapping[11] = PCM_CHANNEL_TSR;
+			open->dev_channel_mapping[12] = PCM_CHANNEL_FLC;
+			open->dev_channel_mapping[13] = PCM_CHANNEL_FRC;
+			open->dev_channel_mapping[14] = PCM_CHANNEL_RLC;
+			open->dev_channel_mapping[15] = PCM_CHANNEL_RRC;
 		} else {
 			pr_err("%s: invalid num_chan %d\n", __func__,
 				channel_mode);
@@ -3014,6 +2882,8 @@ static int adm_arrange_mch_map_v8(
 		int path, int channel_mode, int port_idx)
 {
 	int rc = 0, idx;
+
+	pr_debug("%s: channel mode %d\n", __func__, channel_mode);
 
 	memset(ep_payload->dev_channel_mapping,
 			0, PCM_FORMAT_MAX_NUM_CHANNEL_V8);
@@ -3330,16 +3200,15 @@ int q6adm_update_rtd_info(void *rtd, int port_id,
 	pr_debug("%s: port_id %#x copp_idx %d fe_id %d enable %d\n",
 			__func__, port_id, copp_idx, fe_id, enable);
 
-	if (enable) {
+	if (enable)
 		this_adm.copp.priv[port_idx][copp_idx][fe_id] = rtd;
-	}
-	else {
+	else
 		this_adm.copp.priv[port_idx][copp_idx][fe_id] = NULL;
-	}
+
 
 	return 0;
 }
-EXPORT_SYMBOL(q6adm_update_rtd_info);
+EXPORT_SYMBOL_GPL(q6adm_update_rtd_info);
 
 static int adm_copp_set_ec_ref_mfc_cfg_v2(int port_id, int copp_idx,
 					int sample_rate, int bps,
@@ -3352,8 +3221,10 @@ static int adm_copp_set_ec_ref_mfc_cfg_v2(int port_id, int copp_idx,
 	struct adm_device_endpoint_payload ep_payload = {0, 0, 0, {0} };
 	int in_channels, out_channels;
 
-	if (!cfg)
+	if (!cfg) {
+		pr_err("%s, Invalid msm_pcm_channel_mixer received\n", __func__);
 		return -EINVAL;
+	}
 	in_channels = cfg->input_channel;
 	out_channels = cfg->output_channel;
 
@@ -3588,12 +3459,6 @@ int adm_open_v2(int port_id, int path, int rate, int channel_mode, int topology,
 
 	port_id = q6audio_convert_virtual_to_portid(port_id);
 	port_idx = adm_validate_and_get_port_index(port_id);
-
-	if (is_usb_timeout && (AFE_PORT_ID_USB_RX == port_id)) {
-		pr_err("%s: USB RX timeout return\n", __func__);
-		return -EINVAL;
-	}
-
 	if (port_idx < 0) {
 		pr_err("%s: Invalid port_id 0x%x\n", __func__, port_id);
 		return -EINVAL;
@@ -3643,7 +3508,8 @@ int adm_open_v2(int port_id, int path, int rate, int channel_mode, int topology,
 
 	if ((topology == VPM_TX_SM_ECNS_V2_COPP_TOPOLOGY) ||
 	    (topology == VPM_TX_DM_FLUENCE_EF_COPP_TOPOLOGY) ||
-	    (topology == VPM_TX_VOICE_FLUENCE_NN_COPP_TOPOLOGY)) {
+	    (topology == VPM_TX_VOICE_FLUENCE_NN_COPP_TOPOLOGY) ||
+	    (topology == VPM_TX_VOICE_FLUENCE_NN_COPP_TOPOLOGY_1)) {
 		if ((rate != ADM_CMD_COPP_OPEN_SAMPLE_RATE_8K) &&
 		    (rate != ADM_CMD_COPP_OPEN_SAMPLE_RATE_16K) &&
 		    (rate != ADM_CMD_COPP_OPEN_SAMPLE_RATE_32K) &&
@@ -3667,6 +3533,7 @@ int adm_open_v2(int port_id, int path, int rate, int channel_mode, int topology,
 	if (topology == VPM_TX_VOICE_SMECNS_V2_COPP_TOPOLOGY ||
 	    topology == VPM_TX_VOICE_FLUENCE_SM_COPP_TOPOLOGY ||
 	    topology == VPM_TX_VOICE_FLUENCE_NN_COPP_TOPOLOGY ||
+	    topology == VPM_TX_VOICE_FLUENCE_NN_COPP_TOPOLOGY_1 ||
 	    topology == AUDIO_RX_MONO_VOIP_COPP_TOPOLOGY)
 		channel_mode = 1;
 
@@ -3680,8 +3547,7 @@ int adm_open_v2(int port_id, int path, int rate, int channel_mode, int topology,
 						      perf_mode,
 						      rate, bit_width,
 						      app_type, session_type,
-						      copp_token,
-						      channel_mode);
+						      copp_token);
 
 	if (copp_idx < 0) {
 		copp_idx = adm_get_next_available_copp(port_idx);
@@ -4076,7 +3942,7 @@ void adm_copp_mfc_cfg(int port_id, int copp_idx, int dst_sample_rate)
 			mfc_cfg.channel_type[i] =
 			(uint16_t) open.dev_channel_mapping[i];
 	} else {
- 		pr_err("%s: size of  num_channels is greater than channel type \n", __func__);
+		pr_err("%s: size of  num_channels is greater than channel type\n", __func__);
 		goto fail_cmd;
 	}
 
@@ -4117,6 +3983,7 @@ static void route_set_opcode_matrix_id(
 			route->matrix_id = ADM_MATRIX_ID_LISTEN_TX;
 			break;
 		}
+		fallthrough;
 		/* fall through to set matrix id for non-listen case */
 	case ADM_PATH_NONLIVE_REC:
 		route->hdr.opcode = ADM_CMD_MATRIX_MAP_ROUTINGS_V5;
@@ -4412,16 +4279,13 @@ int adm_close(int port_id, int perf_mode, int copp_idx)
 	int ret = 0, port_idx, app_type;
 	int copp_id = RESET_COPP_ID;
 	bool result = false;
-	int dest_perms[1] = {PERM_READ | PERM_WRITE | PERM_EXEC};
-	int source_vm[2] = {VMID_LPASS, VMID_ADSP_HEAP};
-	int dest_vm[1] = {VMID_HLOS};
+	u64 src_vmid_list = BIT(VMID_LPASS) | BIT_ULL(VMID_ADSP_HEAP);
+        struct qcom_scm_vmperm dst_vmids[] = {{QCOM_SCM_VMID_HLOS,
+                PERM_READ | PERM_WRITE | PERM_EXEC}};
+
 	struct cal_block_data *cal_block = NULL;
 	struct audio_cal_info_audproc *audproc_cal_info = NULL;
 	int cal_index = ADM_AUDPROC_PERSISTENT_CAL;
-
-	int usb_copp_id = RESET_COPP_ID;
-	int usb_copp_idx = 0;
-	struct apr_hdr usb_close;
 
 	pr_debug("%s: port_id=0x%x perf_mode: %d copp_idx: %d\n", __func__,
 		 port_id, perf_mode, copp_idx);
@@ -4480,64 +4344,14 @@ int adm_close(int port_id, int perf_mode, int copp_idx)
 					__func__, ret);
 			}
 			msm_audio_ion_free(
-				this_adm.sourceTrackingData.dma_buf);
-			this_adm.sourceTrackingData.dma_buf = NULL;
+				this_adm.sourceTrackingData.mem_handle);
+			this_adm.sourceTrackingData.mem_handle = NULL;
 			this_adm.sourceTrackingData.memmap.size = 0;
 			this_adm.sourceTrackingData.memmap.kvaddr = NULL;
 			this_adm.sourceTrackingData.memmap.paddr = 0;
 			this_adm.sourceTrackingData.apr_cmd_status = -1;
 			atomic_set(&this_adm.mem_map_handles[
 					ADM_MEM_MAP_INDEX_SOURCE_TRACKING], 0);
-		}
-
-		if (close_usb) {
-			for (usb_copp_idx = 0; usb_copp_idx < 8; usb_copp_idx++) {
-				usb_copp_id = adm_get_copp_id(IDX_AFE_PORT_ID_USB_RX, usb_copp_idx);
-				if (usb_copp_id == RESET_COPP_ID)
-					continue;
-				pr_err("%s: usb_copp_id = %d\n", __func__, usb_copp_id);
-				usb_close.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
-								APR_HDR_LEN(APR_HDR_SIZE),
-								APR_PKT_VER);
-				usb_close.pkt_size = sizeof(usb_close);
-				usb_close.src_svc = APR_SVC_ADM;
-				usb_close.src_domain = APR_DOMAIN_APPS;
-				usb_close.src_port = AFE_PORT_ID_USB_RX;
-				usb_close.dest_svc = APR_SVC_ADM;
-				usb_close.dest_domain = APR_DOMAIN_ADSP;
-				usb_close.dest_port = usb_copp_id;
-				usb_close.token = IDX_AFE_PORT_ID_USB_RX << 16 | usb_copp_idx;
-				usb_close.opcode = ADM_CMD_DEVICE_CLOSE_V5;
-				atomic_set(&this_adm.copp.id[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx],
-					   RESET_COPP_ID);
-				atomic_set(&this_adm.copp.cnt[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], 0);
-				atomic_set(&this_adm.copp.topology[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], 0);
-				atomic_set(&this_adm.copp.mode[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], 0);
-				atomic_set(&this_adm.copp.stat[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], -1);
-				atomic_set(&this_adm.copp.rate[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], 0);
-				atomic_set(&this_adm.copp.channels[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], 0);
-				atomic_set(&this_adm.copp.bit_width[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], 0);
-				atomic_set(&this_adm.copp.app_type[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx], 0);
-				clear_bit(ADM_STATUS_CALIBRATION_REQUIRED,
-				(void *)&this_adm.copp.adm_status[IDX_AFE_PORT_ID_USB_RX][usb_copp_idx]);
-				ret = apr_send_pkt(this_adm.apr, (uint32_t *)&usb_close);
-				if (ret < 0) {
-					pr_err("%s: ADM close failed %d\n", __func__, ret);
-				} else {
-					pr_err("%s: ADM close ok %d\n", __func__, ret);
-				}
-			}
-
-			close_usb = false;
-			pr_err("%s: close_usb done \n", __func__);
-			if (AFE_PORT_ID_USB_RX == port_id) {
-				pr_err("%s: close_usb return \n", __func__);
-				if (perf_mode != ULTRA_LOW_LATENCY_PCM_MODE) {
-					pr_debug("%s: remove adm device from rtac\n", __func__);
-					rtac_remove_adm_device(port_id, copp_id);
-				}
-				return 0;
-			}
 		}
 
 		close.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
@@ -4614,19 +4428,17 @@ int adm_close(int port_id, int perf_mode, int copp_idx)
 										__func__, cal_index, ret);
 							cal_block->map_data.q6map_handle = 0;
 						}
-						ret = hyp_assign_phys(
-							cal_block->cal_data.paddr,
+						ret = qcom_scm_assign_mem(cal_block->cal_data.paddr,
 							cal_block->map_data.map_size,
-							source_vm, 2, dest_vm,
-							dest_perms, 1);
+							&src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
 						if (ret < 0) {
-							pr_err("%s: hyp_assign_phys failed result = %d addr = 0x%pK size = %d\n",
+							pr_err("%s: qcom_scm_assign_mem failed result = %d addr = 0x%pK size = %d\n",
 								__func__, ret,
 								cal_block->cal_data.paddr,
 								cal_block->map_data.map_size);
 							goto fail;
 						} else {
-							pr_debug("%s: hyp_assign_phys success\n",
+							pr_debug("%s: qcom_scm_assign_mem success\n",
 								 __func__);
 							this_adm.hyp_assigned = false;
 						}
@@ -4681,18 +4493,17 @@ int adm_close(int port_id, int perf_mode, int copp_idx)
 								__func__, cal_index, ret);
 					cal_block->map_data.q6map_handle = 0;
 				}
-				ret = hyp_assign_phys(cal_block->cal_data.paddr,
-						cal_block->map_data.map_size,
-						source_vm, 2, dest_vm,
-						dest_perms, 1);
+				ret = qcom_scm_assign_mem(cal_block->cal_data.paddr,
+                                                cal_block->map_data.map_size,
+                                                &src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
 				if (ret < 0) {
-					pr_err("%s: hyp_assign_phys failed result = %d addr = 0x%pK size = %d\n",
+					pr_err("%s: qcom_scm_assign_mem failed result = %d addr = 0x%pK size = %d\n",
 						__func__, ret, cal_block->cal_data.paddr,
 						cal_block->map_data.map_size);
 					ret = -EINVAL;
 					goto fail;
 				} else {
-					pr_debug("%s: hyp_assign_phys success\n",
+					pr_debug("%s: qcom_scm_assign_mem success\n",
 						 __func__);
 					this_adm.hyp_assigned = false;
 				}
@@ -5398,6 +5209,49 @@ int adm_set_ffecns_freeze_event(bool ffecns_freeze_event)
 	return rc;
 }
 EXPORT_SYMBOL(adm_set_ffecns_freeze_event);
+#ifdef CONFIG_SND_SOC_AWINIC_AW882XX
+int aw_adm_param_enable(int port_id, int module_id,  int param_id, int enable)
+{
+        int copp_idx = 0;
+        uint32_t enable_param;
+        struct param_hdr_v3 param_hdr;
+        int rc = 0;
+
+        pr_debug("%s port_id %d, module_id 0x%x, enable %d\n",
+                __func__, port_id, module_id, enable);
+
+        copp_idx = adm_get_default_copp_idx(port_id);
+
+        if (copp_idx < 0 || copp_idx >= MAX_COPPS_PER_PORT) {
+                pr_err("%s: Invalid copp_num: %d\n", __func__, copp_idx);
+                return -EINVAL;
+        }
+
+        if (enable < 0 || enable > 1) {
+                pr_err("%s: Invalid value for enable %d\n", __func__, enable);
+                return -EINVAL;
+        }
+
+        pr_debug("%s port_id %d, module_id 0x%x, copp_idx 0x%x, enable %d\n",
+                __func__, port_id, module_id, copp_idx, enable);
+
+        memset(&param_hdr, 0, sizeof(param_hdr));
+        param_hdr.module_id = module_id;
+        param_hdr.instance_id = INSTANCE_ID_0;
+        param_hdr.param_id = param_id;
+        param_hdr.param_size = sizeof(enable_param);
+        enable_param = enable;
+
+        rc = adm_pack_and_set_one_pp_param(port_id, copp_idx, param_hdr,
+                                                (uint8_t *) &enable_param);
+
+        if (rc)
+                pr_err("%s: Failed to set enable of module(%d) instance(%d) to %d, err %d\n",
+                                __func__, module_id, INSTANCE_ID_0, enable, rc);
+        return rc;
+}
+EXPORT_SYMBOL(aw_adm_param_enable);
+#endif
 
 /**
  * adm_param_enable -
@@ -6038,7 +5892,7 @@ static int adm_source_tracking_alloc_map_memory(void)
 
 	pr_debug("%s: Enter\n", __func__);
 
-	ret = msm_audio_ion_alloc(&this_adm.sourceTrackingData.dma_buf,
+	ret = msm_audio_ion_alloc(&this_adm.sourceTrackingData.mem_handle,
 				  AUD_PROC_BLOCK_SIZE,
 				  &this_adm.sourceTrackingData.memmap.paddr,
 				  &this_adm.sourceTrackingData.memmap.size,
@@ -6061,8 +5915,8 @@ static int adm_source_tracking_alloc_map_memory(void)
 			(void *)this_adm.sourceTrackingData.memmap.paddr,
 			(uint32_t)this_adm.sourceTrackingData.memmap.size);
 
-		msm_audio_ion_free(this_adm.sourceTrackingData.dma_buf);
-		this_adm.sourceTrackingData.dma_buf = NULL;
+		msm_audio_ion_free(this_adm.sourceTrackingData.mem_handle);
+		this_adm.sourceTrackingData.mem_handle = NULL;
 		this_adm.sourceTrackingData.memmap.size = 0;
 		this_adm.sourceTrackingData.memmap.kvaddr = NULL;
 		this_adm.sourceTrackingData.memmap.paddr = 0;
@@ -6393,13 +6247,11 @@ int __init adm_init(void)
 	if (adm_init_cal_data())
 		pr_err("%s: could not init cal data!\n", __func__);
 
-	this_adm.sourceTrackingData.dma_buf = NULL;
+	this_adm.sourceTrackingData.mem_handle = NULL;
 	this_adm.sourceTrackingData.memmap.size = 0;
 	this_adm.sourceTrackingData.memmap.kvaddr = NULL;
 	this_adm.sourceTrackingData.memmap.paddr = 0;
 	this_adm.sourceTrackingData.apr_cmd_status = -1;
-	is_usb_timeout = false;
-	close_usb = false;
 
 	return 0;
 }

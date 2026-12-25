@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt) "%s:%s " fmt, KBUILD_MODNAME, __func__
@@ -15,8 +16,7 @@
 #include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/thermal.h>
-
-#include "../thermal_core.h"
+#include "thermal_zone_internal.h"
 
 #define BCL_DRIVER_NAME       "bcl_soc_peripheral"
 
@@ -29,12 +29,37 @@ struct bcl_device {
 	struct mutex				state_trans_lock;
 	bool					irq_enabled;
 	struct thermal_zone_device		*tz_dev;
-	struct thermal_zone_of_device_ops	ops;
+	struct thermal_zone_device_ops	ops;
 };
 
 static struct bcl_device *bcl_perph;
 
-static int bcl_set_soc(void *data, int low, int high)
+static int bcl_soc_get_trend(struct thermal_zone_device *tz,
+			     const struct thermal_trip *trip,
+			     enum thermal_trend *trend)
+{
+	int trip_temp, trip_hyst, temp;
+
+	if (!tz || !trip)
+		return -EINVAL;
+
+	trip_temp = trip->temperature;
+	trip_hyst = trip->hysteresis;
+	temp = READ_ONCE(tz->temperature);
+
+	if (temp >= trip_temp)
+		*trend = THERMAL_TREND_RAISING;
+	else if (!trip_hyst && temp < trip_temp)
+		*trend = THERMAL_TREND_DROPPING;
+	else if (temp <= (trip_temp - trip_hyst))
+		*trend = THERMAL_TREND_DROPPING;
+	else
+		*trend = THERMAL_TREND_STABLE;
+
+	return 0;
+}
+
+static int bcl_set_soc(struct thermal_zone_device *tz, int low, int high)
 {
 	if (high == bcl_perph->trip_temp)
 		return 0;
@@ -54,7 +79,7 @@ unlock_and_exit:
 	return 0;
 }
 
-static int bcl_read_soc(void *data, int *val)
+static int bcl_read_soc(struct thermal_zone_device *tz, int *val)
 {
 	static struct power_supply *batt_psy;
 	union power_supply_propval ret = {0,};
@@ -96,8 +121,8 @@ static void bcl_evaluate_soc(struct work_struct *work)
 
 	bcl_perph->trip_val = battery_depletion;
 	mutex_unlock(&bcl_perph->state_trans_lock);
-	of_thermal_handle_trip_temp(bcl_perph->dev,
-			bcl_perph->tz_dev, bcl_perph->trip_val);
+	thermal_zone_device_update(bcl_perph->tz_dev,
+				THERMAL_TRIP_VIOLATED);
 
 	return;
 eval_exit:
@@ -116,15 +141,13 @@ static int battery_supply_callback(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
-static int bcl_soc_remove(struct platform_device *pdev)
+static void bcl_soc_remove(struct platform_device *pdev)
 {
 	power_supply_unreg_notifier(&bcl_perph->psy_nb);
 	flush_work(&bcl_perph->soc_eval_work);
-	if (bcl_perph->tz_dev)
-		thermal_zone_of_sensor_unregister(&pdev->dev,
-				bcl_perph->tz_dev);
-
-	return 0;
+	if (bcl_perph->tz_dev) {
+		qti_update_tz_ops(bcl_perph->tz_dev, false);
+	}
 }
 
 static int bcl_soc_probe(struct platform_device *pdev)
@@ -139,6 +162,7 @@ static int bcl_soc_probe(struct platform_device *pdev)
 	bcl_perph->dev = &pdev->dev;
 	bcl_perph->ops.get_temp = bcl_read_soc;
 	bcl_perph->ops.set_trips = bcl_set_soc;
+	bcl_perph->ops.get_trend = bcl_soc_get_trend;
 	INIT_WORK(&bcl_perph->soc_eval_work, bcl_evaluate_soc);
 	bcl_perph->psy_nb.notifier_call = battery_supply_callback;
 	ret = power_supply_reg_notifier(&bcl_perph->psy_nb);
@@ -148,7 +172,13 @@ static int bcl_soc_probe(struct platform_device *pdev)
 		ret = -EPROBE_DEFER;
 		goto bcl_soc_probe_exit;
 	}
-	bcl_perph->tz_dev = thermal_zone_of_sensor_register(&pdev->dev,
+
+	if (bcl_read_soc(bcl_perph->tz_dev, &ret) == -ENODATA) {
+		ret = -EPROBE_DEFER;
+		goto bcl_soc_probe_exit;
+	}
+
+	bcl_perph->tz_dev = devm_thermal_of_zone_register(&pdev->dev,
 				0, bcl_perph, &bcl_perph->ops);
 	if (IS_ERR(bcl_perph->tz_dev)) {
 		pr_err("soc TZ register failed. err:%ld\n",
@@ -157,6 +187,7 @@ static int bcl_soc_probe(struct platform_device *pdev)
 		bcl_perph->tz_dev = NULL;
 		goto bcl_soc_probe_exit;
 	}
+	qti_update_tz_ops(bcl_perph->tz_dev, true);
 	thermal_zone_device_update(bcl_perph->tz_dev, THERMAL_DEVICE_UP);
 	schedule_work(&bcl_perph->soc_eval_work);
 
@@ -186,4 +217,4 @@ static struct platform_driver bcl_driver = {
 };
 
 module_platform_driver(bcl_driver);
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

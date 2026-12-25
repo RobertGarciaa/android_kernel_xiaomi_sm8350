@@ -9,7 +9,6 @@
 #include <linux/sched/numa_balancing.h>
 #include <linux/tracepoint.h>
 #include <linux/binfmts.h>
-#include <linux/sched/idle.h>
 
 /*
  * Tracepoint for calling kthread_stop, performed to end a kthread:
@@ -21,16 +20,16 @@ TRACE_EVENT(sched_kthread_stop,
 	TP_ARGS(t),
 
 	TP_STRUCT__entry(
-		__array(	char,	comm,	TASK_COMM_LEN	)
-		__field(	pid_t,	pid			)
+		__string(	comm,	t->comm		)
+		__field(	pid_t,	pid		)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, t->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid	= t->pid;
 	),
 
-	TP_printk("comm=%s pid=%d", __entry->comm, __entry->pid)
+	TP_printk("comm=%s pid=%d", __get_str(comm), __entry->pid)
 );
 
 /*
@@ -137,52 +136,6 @@ TRACE_EVENT(sched_kthread_work_execute_end,
 );
 
 /*
- * Tracepoint for task enqueue/dequeue:
- */
-TRACE_EVENT(sched_enq_deq_task,
-
-	TP_PROTO(struct task_struct *p, bool enqueue,
-				unsigned int cpus_allowed),
-
-	TP_ARGS(p, enqueue, cpus_allowed),
-
-	TP_STRUCT__entry(
-		__array(char,		comm, TASK_COMM_LEN)
-		__field(pid_t,		pid)
-		__field(int,		prio)
-		__field(int,		cpu)
-		__field(bool,		enqueue)
-		__field(unsigned int,	nr_running)
-		__field(unsigned int,	rt_nr_running)
-		__field(unsigned int,	cpus_allowed)
-		__field(unsigned int,	demand)
-		__field(unsigned int,	pred_demand)
-	),
-
-	TP_fast_assign(
-		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
-		__entry->pid		= p->pid;
-		__entry->prio		= p->prio;
-		__entry->cpu		= task_cpu(p);
-		__entry->enqueue	= enqueue;
-		__entry->nr_running	= task_rq(p)->nr_running;
-		__entry->rt_nr_running	= task_rq(p)->rt.rt_nr_running;
-		__entry->cpus_allowed	= cpus_allowed;
-		__entry->demand		= task_load(p);
-		__entry->pred_demand	= task_pl(p);
-	),
-
-	TP_printk("cpu=%d %s comm=%s pid=%d prio=%d nr_running=%u rt_nr_running=%u affine=%x demand=%u pred_demand=%u",
-			__entry->cpu,
-			__entry->enqueue ? "enqueue" : "dequeue",
-			__entry->comm, __entry->pid,
-			__entry->prio, __entry->nr_running,
-			__entry->rt_nr_running,
-			__entry->cpus_allowed, __entry->demand,
-			__entry->pred_demand)
-);
-
-/*
  * Tracepoint for waking up a task:
  */
 DECLARE_EVENT_CLASS(sched_wakeup_template,
@@ -195,7 +148,6 @@ DECLARE_EVENT_CLASS(sched_wakeup_template,
 		__array(	char,	comm,	TASK_COMM_LEN	)
 		__field(	pid_t,	pid			)
 		__field(	int,	prio			)
-		__field(	int,	success			)
 		__field(	int,	target_cpu		)
 	),
 
@@ -203,7 +155,6 @@ DECLARE_EVENT_CLASS(sched_wakeup_template,
 		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
 		__entry->pid		= p->pid;
 		__entry->prio		= p->prio; /* XXX SCHED_DEADLINE */
-		__entry->success	= 1; /* rudiment, kill when possible */
 		__entry->target_cpu	= task_cpu(p);
 	),
 
@@ -221,8 +172,8 @@ DEFINE_EVENT(sched_wakeup_template, sched_waking,
 	     TP_ARGS(p));
 
 /*
- * Tracepoint called when the task is actually woken; p->state == TASK_RUNNNG.
- * It it not always called from the waking context.
+ * Tracepoint called when the task is actually woken; p->state == TASK_RUNNING.
+ * It is not always called from the waking context.
  */
 DEFINE_EVENT(sched_wakeup_template, sched_wakeup,
 	     TP_PROTO(struct task_struct *p),
@@ -236,13 +187,13 @@ DEFINE_EVENT(sched_wakeup_template, sched_wakeup_new,
 	     TP_ARGS(p));
 
 #ifdef CREATE_TRACE_POINTS
-static inline long __trace_sched_switch_state(bool preempt, struct task_struct *p)
+static inline long __trace_sched_switch_state(bool preempt,
+					      unsigned int prev_state,
+					      struct task_struct *p)
 {
 	unsigned int state;
 
-#ifdef CONFIG_SCHED_DEBUG
 	BUG_ON(p != current);
-#endif /* CONFIG_SCHED_DEBUG */
 
 	/*
 	 * Preemption ignores task state, therefore preempted tasks are always
@@ -257,7 +208,7 @@ static inline long __trace_sched_switch_state(bool preempt, struct task_struct *
 	 * it for left shift operation to get the correct task->state
 	 * mapping.
 	 */
-	state = task_state_index(p);
+	state = __task_state_index(prev_state, p->exit_state);
 
 	return state ? (1 << (state - 1)) : state;
 }
@@ -270,9 +221,10 @@ TRACE_EVENT(sched_switch,
 
 	TP_PROTO(bool preempt,
 		 struct task_struct *prev,
-		 struct task_struct *next),
+		 struct task_struct *next,
+		 unsigned int prev_state),
 
-	TP_ARGS(preempt, prev, next),
+	TP_ARGS(preempt, prev, next, prev_state),
 
 	TP_STRUCT__entry(
 		__array(	char,	prev_comm,	TASK_COMM_LEN	)
@@ -285,13 +237,13 @@ TRACE_EVENT(sched_switch,
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->next_comm, next->comm, TASK_COMM_LEN);
-		__entry->prev_pid	= prev->pid;
-		__entry->prev_prio	= prev->prio == -1 ? 150 : prev->prio;
-		__entry->prev_state	= __trace_sched_switch_state(preempt, prev);
 		memcpy(__entry->prev_comm, prev->comm, TASK_COMM_LEN);
+		__entry->prev_pid	= prev->pid;
+		__entry->prev_prio	= prev->prio;
+		__entry->prev_state	= __trace_sched_switch_state(preempt, prev_state, prev);
+		memcpy(__entry->next_comm, next->comm, TASK_COMM_LEN);
 		__entry->next_pid	= next->pid;
-		__entry->next_prio	= next->prio == -1 ? 150 : next->prio;
+		__entry->next_prio	= next->prio;
 		/* XXX SCHED_DEADLINE */
 	),
 
@@ -324,219 +276,25 @@ TRACE_EVENT(sched_migrate_task,
 	TP_ARGS(p, dest_cpu),
 
 	TP_STRUCT__entry(
-		__array(	char,	comm,	TASK_COMM_LEN	)
-		__field(	pid_t,	pid			)
-		__field(	int,	prio			)
-		__field(	int,	orig_cpu		)
-		__field(	int,	dest_cpu		)
-		__field(	int,	running			)
+		__string(	comm,	p->comm		)
+		__field(	pid_t,	pid		)
+		__field(	int,	prio		)
+		__field(	int,	orig_cpu	)
+		__field(	int,	dest_cpu	)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid		= p->pid;
 		__entry->prio		= p->prio; /* XXX SCHED_DEADLINE */
 		__entry->orig_cpu	= task_cpu(p);
 		__entry->dest_cpu	= dest_cpu;
-		__entry->running	= (p->state == TASK_RUNNING);
 	),
 
-	TP_printk("comm=%s pid=%d prio=%d orig_cpu=%d dest_cpu=%d running=%d",
-		  __entry->comm, __entry->pid, __entry->prio,
-		  __entry->orig_cpu, __entry->dest_cpu,
-		  __entry->running)
+	TP_printk("comm=%s pid=%d prio=%d orig_cpu=%d dest_cpu=%d",
+		  __get_str(comm), __entry->pid, __entry->prio,
+		  __entry->orig_cpu, __entry->dest_cpu)
 );
-
-/*
- * Tracepoint for load balancing:
- */
-#ifdef CONFIG_SMP
-#if NR_CPUS > BITS_PER_LONG
-#define trace_sched_load_balance_sg_stats(...)
-#define trace_sched_load_balance_stats(...)
-#define trace_sched_load_balance(...)
-#define trace_sched_load_balance_nohz_kick(...)
-#else
-TRACE_EVENT(sched_load_balance,
-
-	TP_PROTO(int cpu, enum cpu_idle_type idle, int balance,
-		unsigned long group_mask, int busiest_nr_running,
-		unsigned long imbalance, unsigned int env_flags, int ld_moved,
-		unsigned int balance_interval, int active_balance,
-		int overutilized, int prefer_spread),
-
-	TP_ARGS(cpu, idle, balance, group_mask, busiest_nr_running,
-		imbalance, env_flags, ld_moved, balance_interval,
-		active_balance, overutilized, prefer_spread),
-
-	TP_STRUCT__entry(
-		__field(int,                    cpu)
-		__field(enum cpu_idle_type,     idle)
-		__field(int,                    balance)
-		__field(unsigned long,          group_mask)
-		__field(int,                    busiest_nr_running)
-		__field(unsigned long,          imbalance)
-		__field(unsigned int,           env_flags)
-		__field(int,                    ld_moved)
-		__field(unsigned int,           balance_interval)
-		__field(int,                    active_balance)
-		__field(int,                    overutilized)
-		__field(int,                    prefer_spread)
-	),
-
-	TP_fast_assign(
-		__entry->cpu                    = cpu;
-		__entry->idle                   = idle;
-		__entry->balance                = balance;
-		__entry->group_mask             = group_mask;
-		__entry->busiest_nr_running     = busiest_nr_running;
-		__entry->imbalance              = imbalance;
-		__entry->env_flags              = env_flags;
-		__entry->ld_moved               = ld_moved;
-		__entry->balance_interval       = balance_interval;
-		__entry->active_balance		= active_balance;
-		__entry->overutilized		= overutilized;
-		__entry->prefer_spread		= prefer_spread;
-	),
-
-	TP_printk("cpu=%d state=%s balance=%d group=%#lx busy_nr=%d imbalance=%ld flags=%#x ld_moved=%d bal_int=%d active_balance=%d sd_overutilized=%d prefer_spread=%d",
-		__entry->cpu,
-		__entry->idle == CPU_IDLE ? "idle" :
-		(__entry->idle == CPU_NEWLY_IDLE ? "newly_idle" : "busy"),
-		__entry->balance,
-		__entry->group_mask, __entry->busiest_nr_running,
-		__entry->imbalance, __entry->env_flags, __entry->ld_moved,
-		__entry->balance_interval, __entry->active_balance,
-		__entry->overutilized, __entry->prefer_spread)
-);
-
-TRACE_EVENT(sched_load_balance_nohz_kick,
-
-	TP_PROTO(int cpu, int kick_cpu),
-
-	TP_ARGS(cpu, kick_cpu),
-
-	TP_STRUCT__entry(
-		__field(int,		cpu)
-		__field(unsigned int,	cpu_nr)
-		__field(unsigned long,	misfit_task_load)
-		__field(int,		cpu_overutil)
-		__field(int,		kick_cpu)
-		__field(unsigned long,	nohz_flags)
-	),
-
-	TP_fast_assign(
-		__entry->cpu	          = cpu;
-		__entry->cpu_nr		  = cpu_rq(cpu)->nr_running;
-		__entry->misfit_task_load = cpu_rq(cpu)->misfit_task_load;
-		__entry->cpu_overutil	  = cpu_overutilized(cpu);
-		__entry->kick_cpu	  = kick_cpu;
-		__entry->nohz_flags	  = atomic_read(nohz_flags(kick_cpu));
-	),
-
-	TP_printk("cpu=%d nr_run=%u misfit_task_load=%lu overutilized=%d kick_cpu=%d nohz_flags=0x%lx",
-			__entry->cpu, __entry->cpu_nr,
-			__entry->misfit_task_load, __entry->cpu_overutil,
-			__entry->kick_cpu, __entry->nohz_flags)
-
-);
-
-TRACE_EVENT(sched_load_balance_sg_stats,
-
-	TP_PROTO(unsigned long sg_cpus, int group_type, unsigned int idle_cpus,
-		unsigned int sum_nr_running, unsigned long group_load,
-		unsigned long group_capacity, unsigned long group_util,
-		int group_no_capacity, unsigned long load_per_task,
-		unsigned long misfit_load, unsigned long busiest),
-
-	TP_ARGS(sg_cpus, group_type, idle_cpus, sum_nr_running, group_load,
-		group_capacity, group_util, group_no_capacity, load_per_task,
-		misfit_load, busiest),
-
-	TP_STRUCT__entry(
-		__field(unsigned long,		group_mask)
-		__field(int,			group_type)
-		__field(unsigned int,		group_idle_cpus)
-		__field(unsigned int,		sum_nr_running)
-		__field(unsigned long,		group_load)
-		__field(unsigned long,		group_capacity)
-		__field(unsigned long,		group_util)
-		__field(int,			group_no_capacity)
-		__field(unsigned long,		load_per_task)
-		__field(unsigned long,		misfit_task_load)
-		__field(unsigned long,		busiest)
-	),
-
-	TP_fast_assign(
-		__entry->group_mask			= sg_cpus;
-		__entry->group_type			= group_type;
-		__entry->group_idle_cpus		= idle_cpus;
-		__entry->sum_nr_running			= sum_nr_running;
-		__entry->group_load			= group_load;
-		__entry->group_capacity			= group_capacity;
-		__entry->group_util			= group_util;
-		__entry->group_no_capacity		= group_no_capacity;
-		__entry->load_per_task			= load_per_task;
-		__entry->misfit_task_load		= misfit_load;
-		__entry->busiest			= busiest;
-	),
-
-	TP_printk("sched_group=%#lx type=%d idle_cpus=%u sum_nr_run=%u group_load=%lu capacity=%lu util=%lu no_capacity=%d lpt=%lu misfit_tload=%lu busiest_group=%#lx",
-		__entry->group_mask, __entry->group_type,
-		__entry->group_idle_cpus, __entry->sum_nr_running,
-		__entry->group_load, __entry->group_capacity,
-		__entry->group_util, __entry->group_no_capacity,
-		__entry->load_per_task, __entry->misfit_task_load,
-		__entry->busiest)
-);
-
-TRACE_EVENT(sched_load_balance_stats,
-
-	TP_PROTO(unsigned long busiest, int bgroup_type,
-		unsigned long bavg_load, unsigned long bload_per_task,
-		unsigned long local, int lgroup_type, unsigned long lavg_load,
-		unsigned long lload_per_task, unsigned long sds_avg_load,
-		unsigned long imbalance),
-
-	TP_ARGS(busiest, bgroup_type, bavg_load, bload_per_task, local,
-		lgroup_type, lavg_load, lload_per_task, sds_avg_load,
-		imbalance),
-
-	TP_STRUCT__entry(
-		__field(unsigned long,		busiest)
-		__field(int,			bgp_type)
-		__field(unsigned long,		bavg_load)
-		__field(unsigned long,		blpt)
-		__field(unsigned long,		local)
-		__field(int,			lgp_type)
-		__field(unsigned long,		lavg_load)
-		__field(unsigned long,		llpt)
-		__field(unsigned long,		sds_avg)
-		__field(unsigned long,		imbalance)
-	),
-
-	TP_fast_assign(
-		__entry->busiest			= busiest;
-		__entry->bgp_type			= bgroup_type;
-		__entry->bavg_load			= bavg_load;
-		__entry->blpt				= bload_per_task;
-		__entry->bgp_type			= bgroup_type;
-		__entry->local				= local;
-		__entry->lgp_type			= lgroup_type;
-		__entry->lavg_load			= lavg_load;
-		__entry->llpt				= lload_per_task;
-		__entry->sds_avg			= sds_avg_load;
-		__entry->imbalance			= imbalance;
-	),
-
-	TP_printk("busiest_group=%#lx busiest_type=%d busiest_avg_load=%ld busiest_lpt=%ld local_group=%#lx local_type=%d local_avg_load=%ld local_lpt=%ld domain_avg_load=%ld imbalance=%ld",
-		__entry->busiest, __entry->bgp_type, __entry->bavg_load,
-		__entry->blpt, __entry->local, __entry->lgp_type,
-		__entry->lavg_load, __entry->llpt, __entry->sds_avg,
-		__entry->imbalance)
-);
-#endif /* NR_CPUS > BITS_PER_LONG */
-#endif /* CONFIG_SMP */
 
 DECLARE_EVENT_CLASS(sched_process_template,
 
@@ -545,19 +303,19 @@ DECLARE_EVENT_CLASS(sched_process_template,
 	TP_ARGS(p),
 
 	TP_STRUCT__entry(
-		__array(	char,	comm,	TASK_COMM_LEN	)
-		__field(	pid_t,	pid			)
-		__field(	int,	prio			)
+		__string(	comm,	p->comm		)
+		__field(	pid_t,	pid		)
+		__field(	int,	prio		)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid		= p->pid;
 		__entry->prio		= p->prio; /* XXX SCHED_DEADLINE */
 	),
 
 	TP_printk("comm=%s pid=%d prio=%d",
-		  __entry->comm, __entry->pid, __entry->prio)
+		  __get_str(comm), __entry->pid, __entry->prio)
 );
 
 /*
@@ -568,11 +326,37 @@ DEFINE_EVENT(sched_process_template, sched_process_free,
 	     TP_ARGS(p));
 
 /*
- * Tracepoint for a task exiting:
+ * Tracepoint for a task exiting.
+ * Note, it's a superset of sched_process_template and should be kept
+ * compatible as much as possible. sched_process_exits has an extra
+ * `group_dead` argument, so sched_process_template can't be used,
+ * unfortunately, just like sched_migrate_task above.
  */
-DEFINE_EVENT(sched_process_template, sched_process_exit,
-	     TP_PROTO(struct task_struct *p),
-	     TP_ARGS(p));
+TRACE_EVENT(sched_process_exit,
+
+	TP_PROTO(struct task_struct *p, bool group_dead),
+
+	TP_ARGS(p, group_dead),
+
+	TP_STRUCT__entry(
+		__array(	char,	comm,	TASK_COMM_LEN	)
+		__field(	pid_t,	pid			)
+		__field(	int,	prio			)
+		__field(	bool,	group_dead		)
+	),
+
+	TP_fast_assign(
+		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
+		__entry->pid		= p->pid;
+		__entry->prio		= p->prio; /* XXX SCHED_DEADLINE */
+		__entry->group_dead	= group_dead;
+	),
+
+	TP_printk("comm=%s pid=%d prio=%d group_dead=%s",
+		  __entry->comm, __entry->pid, __entry->prio,
+		  __entry->group_dead ? "true" : "false"
+	)
+);
 
 /*
  * Tracepoint for waiting on task to unschedule:
@@ -591,23 +375,23 @@ TRACE_EVENT(sched_process_wait,
 	TP_ARGS(pid),
 
 	TP_STRUCT__entry(
-		__array(	char,	comm,	TASK_COMM_LEN	)
+		__string(	comm,	current->comm		)
 		__field(	pid_t,	pid			)
 		__field(	int,	prio			)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, current->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid		= pid_nr(pid);
 		__entry->prio		= current->prio; /* XXX SCHED_DEADLINE */
 	),
 
 	TP_printk("comm=%s pid=%d prio=%d",
-		  __entry->comm, __entry->pid, __entry->prio)
+		  __get_str(comm), __entry->pid, __entry->prio)
 );
 
 /*
- * Tracepoint for do_fork:
+ * Tracepoint for kernel_clone:
  */
 TRACE_EVENT(sched_process_fork,
 
@@ -616,22 +400,22 @@ TRACE_EVENT(sched_process_fork,
 	TP_ARGS(parent, child),
 
 	TP_STRUCT__entry(
-		__array(	char,	parent_comm,	TASK_COMM_LEN	)
-		__field(	pid_t,	parent_pid			)
-		__array(	char,	child_comm,	TASK_COMM_LEN	)
-		__field(	pid_t,	child_pid			)
+		__string(	parent_comm,	parent->comm	)
+		__field(	pid_t,		parent_pid	)
+		__string(	child_comm,	child->comm	)
+		__field(	pid_t,		child_pid	)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->parent_comm, parent->comm, TASK_COMM_LEN);
+		__assign_str(parent_comm);
 		__entry->parent_pid	= parent->pid;
-		memcpy(__entry->child_comm, child->comm, TASK_COMM_LEN);
+		__assign_str(child_comm);
 		__entry->child_pid	= child->pid;
 	),
 
 	TP_printk("comm=%s pid=%d child_comm=%s child_pid=%d",
-		__entry->parent_comm, __entry->parent_pid,
-		__entry->child_comm, __entry->child_pid)
+		__get_str(parent_comm), __entry->parent_pid,
+		__get_str(child_comm), __entry->child_pid)
 );
 
 /*
@@ -651,7 +435,7 @@ TRACE_EVENT(sched_process_exec,
 	),
 
 	TP_fast_assign(
-		__assign_str(filename, bprm->filename);
+		__assign_str(filename);
 		__entry->pid		= p->pid;
 		__entry->old_pid	= old_pid;
 	),
@@ -660,6 +444,41 @@ TRACE_EVENT(sched_process_exec,
 		  __entry->pid, __entry->old_pid)
 );
 
+/**
+ * sched_prepare_exec - called before setting up new exec
+ * @task:	pointer to the current task
+ * @bprm:	pointer to linux_binprm used for new exec
+ *
+ * Called before flushing the old exec, where @task is still unchanged, but at
+ * the point of no return during switching to the new exec. At the point it is
+ * called the exec will either succeed, or on failure terminate the task. Also
+ * see the "sched_process_exec" tracepoint, which is called right after @task
+ * has successfully switched to the new exec.
+ */
+TRACE_EVENT(sched_prepare_exec,
+
+	TP_PROTO(struct task_struct *task, struct linux_binprm *bprm),
+
+	TP_ARGS(task, bprm),
+
+	TP_STRUCT__entry(
+		__string(	interp,		bprm->interp	)
+		__string(	filename,	bprm->filename	)
+		__field(	pid_t,		pid		)
+		__string(	comm,		task->comm	)
+	),
+
+	TP_fast_assign(
+		__assign_str(interp);
+		__assign_str(filename);
+		__entry->pid = task->pid;
+		__assign_str(comm);
+	),
+
+	TP_printk("interp=%s filename=%s pid=%d comm=%s",
+		  __get_str(interp), __get_str(filename),
+		  __entry->pid, __get_str(comm))
+);
 
 #ifdef CONFIG_SCHEDSTATS
 #define DEFINE_EVENT_SCHEDSTAT DEFINE_EVENT
@@ -680,19 +499,19 @@ DECLARE_EVENT_CLASS_SCHEDSTAT(sched_stat_template,
 	TP_ARGS(__perf_task(tsk), __perf_count(delay)),
 
 	TP_STRUCT__entry(
-		__array( char,	comm,	TASK_COMM_LEN	)
-		__field( pid_t,	pid			)
-		__field( u64,	delay			)
+		__string( comm,	tsk->comm	)
+		__field(  pid_t,	pid	)
+		__field(  u64,		delay	)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid	= tsk->pid;
 		__entry->delay	= delay;
 	),
 
 	TP_printk("comm=%s pid=%d delay=%Lu [ns]",
-			__entry->comm, __entry->pid,
+			__get_str(comm), __entry->pid,
 			(unsigned long long)__entry->delay)
 );
 
@@ -744,7 +563,7 @@ TRACE_EVENT(sched_blocked_reason,
 
 	TP_fast_assign(
 		__entry->pid	= tsk->pid;
-		__entry->caller = (void *)get_wchan(tsk);
+		__entry->caller = (void *)__get_wchan(tsk);
 		__entry->io_wait = tsk->in_iowait;
 	),
 
@@ -757,33 +576,30 @@ TRACE_EVENT(sched_blocked_reason,
  */
 DECLARE_EVENT_CLASS(sched_stat_runtime,
 
-	TP_PROTO(struct task_struct *tsk, u64 runtime, u64 vruntime),
+	TP_PROTO(struct task_struct *tsk, u64 runtime),
 
-	TP_ARGS(tsk, __perf_count(runtime), vruntime),
+	TP_ARGS(tsk, __perf_count(runtime)),
 
 	TP_STRUCT__entry(
-		__array( char,	comm,	TASK_COMM_LEN	)
-		__field( pid_t,	pid			)
-		__field( u64,	runtime			)
-		__field( u64,	vruntime			)
+		__string( comm,		tsk->comm	)
+		__field(  pid_t,	pid		)
+		__field(  u64,		runtime		)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid		= tsk->pid;
 		__entry->runtime	= runtime;
-		__entry->vruntime	= vruntime;
 	),
 
-	TP_printk("comm=%s pid=%d runtime=%Lu [ns] vruntime=%Lu [ns]",
-			__entry->comm, __entry->pid,
-			(unsigned long long)__entry->runtime,
-			(unsigned long long)__entry->vruntime)
+	TP_printk("comm=%s pid=%d runtime=%Lu [ns]",
+			__get_str(comm), __entry->pid,
+			(unsigned long long)__entry->runtime)
 );
 
 DEFINE_EVENT(sched_stat_runtime, sched_stat_runtime,
-	     TP_PROTO(struct task_struct *tsk, u64 runtime, u64 vruntime),
-	     TP_ARGS(tsk, runtime, vruntime));
+	     TP_PROTO(struct task_struct *tsk, u64 runtime),
+	     TP_ARGS(tsk, runtime));
 
 /*
  * Tracepoint for showing priority inheritance modifying a tasks
@@ -796,14 +612,14 @@ TRACE_EVENT(sched_pi_setprio,
 	TP_ARGS(tsk, pi_task),
 
 	TP_STRUCT__entry(
-		__array( char,	comm,	TASK_COMM_LEN	)
-		__field( pid_t,	pid			)
-		__field( int,	oldprio			)
-		__field( int,	newprio			)
+		__string( comm,		tsk->comm	)
+		__field(  pid_t,	pid		)
+		__field(  int,		oldprio		)
+		__field(  int,		newprio		)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid		= tsk->pid;
 		__entry->oldprio	= tsk->prio;
 		__entry->newprio	= pi_task ?
@@ -813,7 +629,7 @@ TRACE_EVENT(sched_pi_setprio,
 	),
 
 	TP_printk("comm=%s pid=%d oldprio=%d newprio=%d",
-			__entry->comm, __entry->pid,
+			__get_str(comm), __entry->pid,
 			__entry->oldprio, __entry->newprio)
 );
 
@@ -823,20 +639,25 @@ TRACE_EVENT(sched_process_hang,
 	TP_ARGS(tsk),
 
 	TP_STRUCT__entry(
-		__array( char,	comm,	TASK_COMM_LEN	)
-		__field( pid_t,	pid			)
+		__string( comm,		tsk->comm	)
+		__field(  pid_t,	pid		)
 	),
 
 	TP_fast_assign(
-		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+		__assign_str(comm);
 		__entry->pid = tsk->pid;
 	),
 
-	TP_printk("comm=%s pid=%d", __entry->comm, __entry->pid)
+	TP_printk("comm=%s pid=%d", __get_str(comm), __entry->pid)
 );
 #endif /* CONFIG_DETECT_HUNG_TASK */
 
-DECLARE_EVENT_CLASS(sched_move_task_template,
+#ifdef CONFIG_NUMA_BALANCING
+/*
+ * Tracks migration of tasks from one runqueue to another. Can be used to
+ * detect if automatic NUMA balancing is bouncing between nodes.
+ */
+TRACE_EVENT(sched_move_numa,
 
 	TP_PROTO(struct task_struct *tsk, int src_cpu, int dst_cpu),
 
@@ -868,23 +689,7 @@ DECLARE_EVENT_CLASS(sched_move_task_template,
 			__entry->dst_cpu, __entry->dst_nid)
 );
 
-/*
- * Tracks migration of tasks from one runqueue to another. Can be used to
- * detect if automatic NUMA balancing is bouncing between nodes
- */
-DEFINE_EVENT(sched_move_task_template, sched_move_numa,
-	TP_PROTO(struct task_struct *tsk, int src_cpu, int dst_cpu),
-
-	TP_ARGS(tsk, src_cpu, dst_cpu)
-);
-
-DEFINE_EVENT(sched_move_task_template, sched_stick_numa,
-	TP_PROTO(struct task_struct *tsk, int src_cpu, int dst_cpu),
-
-	TP_ARGS(tsk, src_cpu, dst_cpu)
-);
-
-TRACE_EVENT(sched_swap_numa,
+DECLARE_EVENT_CLASS(sched_numa_pair_template,
 
 	TP_PROTO(struct task_struct *src_tsk, int src_cpu,
 		 struct task_struct *dst_tsk, int dst_cpu),
@@ -910,11 +715,11 @@ TRACE_EVENT(sched_swap_numa,
 		__entry->src_ngid	= task_numa_group_id(src_tsk);
 		__entry->src_cpu	= src_cpu;
 		__entry->src_nid	= cpu_to_node(src_cpu);
-		__entry->dst_pid	= task_pid_nr(dst_tsk);
-		__entry->dst_tgid	= task_tgid_nr(dst_tsk);
-		__entry->dst_ngid	= task_numa_group_id(dst_tsk);
+		__entry->dst_pid	= dst_tsk ? task_pid_nr(dst_tsk) : 0;
+		__entry->dst_tgid	= dst_tsk ? task_tgid_nr(dst_tsk) : 0;
+		__entry->dst_ngid	= dst_tsk ? task_numa_group_id(dst_tsk) : 0;
 		__entry->dst_cpu	= dst_cpu;
-		__entry->dst_nid	= cpu_to_node(dst_cpu);
+		__entry->dst_nid	= dst_cpu >= 0 ? cpu_to_node(dst_cpu) : -1;
 	),
 
 	TP_printk("src_pid=%d src_tgid=%d src_ngid=%d src_cpu=%d src_nid=%d dst_pid=%d dst_tgid=%d dst_ngid=%d dst_cpu=%d dst_nid=%d",
@@ -923,6 +728,107 @@ TRACE_EVENT(sched_swap_numa,
 			__entry->dst_pid, __entry->dst_tgid, __entry->dst_ngid,
 			__entry->dst_cpu, __entry->dst_nid)
 );
+
+DEFINE_EVENT(sched_numa_pair_template, sched_stick_numa,
+
+	TP_PROTO(struct task_struct *src_tsk, int src_cpu,
+		 struct task_struct *dst_tsk, int dst_cpu),
+
+	TP_ARGS(src_tsk, src_cpu, dst_tsk, dst_cpu)
+);
+
+DEFINE_EVENT(sched_numa_pair_template, sched_swap_numa,
+
+	TP_PROTO(struct task_struct *src_tsk, int src_cpu,
+		 struct task_struct *dst_tsk, int dst_cpu),
+
+	TP_ARGS(src_tsk, src_cpu, dst_tsk, dst_cpu)
+);
+
+#define NUMAB_SKIP_REASON					\
+	EM( NUMAB_SKIP_UNSUITABLE,		"unsuitable" )	\
+	EM( NUMAB_SKIP_SHARED_RO,		"shared_ro" )	\
+	EM( NUMAB_SKIP_INACCESSIBLE,		"inaccessible" )	\
+	EM( NUMAB_SKIP_SCAN_DELAY,		"scan_delay" )	\
+	EM( NUMAB_SKIP_PID_INACTIVE,		"pid_inactive" )	\
+	EM( NUMAB_SKIP_IGNORE_PID,		"ignore_pid_inactive" )		\
+	EMe(NUMAB_SKIP_SEQ_COMPLETED,		"seq_completed" )
+
+/* Redefine for export. */
+#undef EM
+#undef EMe
+#define EM(a, b)	TRACE_DEFINE_ENUM(a);
+#define EMe(a, b)	TRACE_DEFINE_ENUM(a);
+
+NUMAB_SKIP_REASON
+
+/* Redefine for symbolic printing. */
+#undef EM
+#undef EMe
+#define EM(a, b)	{ a, b },
+#define EMe(a, b)	{ a, b }
+
+TRACE_EVENT(sched_skip_vma_numa,
+
+	TP_PROTO(struct mm_struct *mm, struct vm_area_struct *vma,
+		 enum numa_vmaskip_reason reason),
+
+	TP_ARGS(mm, vma, reason),
+
+	TP_STRUCT__entry(
+		__field(unsigned long, numa_scan_offset)
+		__field(unsigned long, vm_start)
+		__field(unsigned long, vm_end)
+		__field(enum numa_vmaskip_reason, reason)
+	),
+
+	TP_fast_assign(
+		__entry->numa_scan_offset	= mm->numa_scan_offset;
+		__entry->vm_start		= vma->vm_start;
+		__entry->vm_end			= vma->vm_end;
+		__entry->reason			= reason;
+	),
+
+	TP_printk("numa_scan_offset=%lX vm_start=%lX vm_end=%lX reason=%s",
+		  __entry->numa_scan_offset,
+		  __entry->vm_start,
+		  __entry->vm_end,
+		  __print_symbolic(__entry->reason, NUMAB_SKIP_REASON))
+);
+
+TRACE_EVENT(sched_skip_cpuset_numa,
+
+	TP_PROTO(struct task_struct *tsk, nodemask_t *mem_allowed_ptr),
+
+	TP_ARGS(tsk, mem_allowed_ptr),
+
+	TP_STRUCT__entry(
+		__array( char,		comm,		TASK_COMM_LEN		)
+		__field( pid_t,		pid					)
+		__field( pid_t,		tgid					)
+		__field( pid_t,		ngid					)
+		__array( unsigned long, mem_allowed, BITS_TO_LONGS(MAX_NUMNODES))
+	),
+
+	TP_fast_assign(
+		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+		__entry->pid		 = task_pid_nr(tsk);
+		__entry->tgid		 = task_tgid_nr(tsk);
+		__entry->ngid		 = task_numa_group_id(tsk);
+		BUILD_BUG_ON(sizeof(nodemask_t) != \
+			     BITS_TO_LONGS(MAX_NUMNODES) * sizeof(long));
+		memcpy(__entry->mem_allowed, mem_allowed_ptr->bits,
+		       sizeof(__entry->mem_allowed));
+	),
+
+	TP_printk("comm=%s pid=%d tgid=%d ngid=%d mem_nodes_allowed=%*pbl",
+		  __entry->comm,
+		  __entry->pid,
+		  __entry->tgid,
+		  __entry->ngid,
+		  MAX_NUMNODES, __entry->mem_allowed)
+);
+#endif /* CONFIG_NUMA_BALANCING */
 
 /*
  * Tracepoint for waking a polling cpu without an IPI.
@@ -944,316 +850,395 @@ TRACE_EVENT(sched_wake_idle_without_ipi,
 	TP_printk("cpu=%d", __entry->cpu)
 );
 
+#ifdef CONFIG_SCHED_PROXY_EXEC
+/**
+ * sched_pe_enqueue_sleeping_task - called when a task is enqueued on wait
+ *				    queue of a sleeping task (mutex owner).
+ * @mutex_owner: pointer to struct task_struct
+ * @blocked:     pointer to struct task_struct
+ */
+TRACE_EVENT(sched_pe_enqueue_sleeping_task,
+
+	TP_PROTO(struct task_struct *mutex_owner, struct task_struct *blocked),
+
+	TP_ARGS(mutex_owner, blocked),
+
+	TP_STRUCT__entry(
+		__array(char,	owner_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	owner_pid			)
+		__field(int,	owner_prio			)
+		__field(int,	owner_cpu			)
+		__array(char,	blocked_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	blocked_pid			)
+		__field(int,	blocked_prio			)
+		__field(int,	blocked_cpu			)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->owner_comm, mutex_owner->comm, TASK_COMM_LEN);
+		__entry->owner_pid	= mutex_owner->pid;
+		__entry->owner_prio	= mutex_owner->prio; /* XXX SCHED_DEADLINE */
+		__entry->owner_cpu	= task_cpu(mutex_owner);
+
+		strscpy(__entry->blocked_comm, blocked->comm, TASK_COMM_LEN);
+		__entry->blocked_pid	= blocked->pid;
+		__entry->blocked_prio	= blocked->prio; /* XXX SCHED_DEADLINE */
+		__entry->blocked_cpu	= task_cpu(blocked);
+	),
+
+	TP_printk("task=%s pid=%d prio=%d cpu=%d blocked_on owner_task=%s owner_pid=%d owner_prio=%d owner_cpu=%d",
+		  __entry->blocked_comm, __entry->blocked_pid,
+		  __entry->blocked_prio, __entry->blocked_cpu,
+		  __entry->owner_comm, __entry->owner_pid,
+		  __entry->owner_prio, __entry->owner_cpu)
+);
+
+/**
+ * sched_pe_activate_blocked_entity - called when a blocked entity is activated
+ *				      when mutex owner wakes
+ * @owner: pointer to struct task_struct
+ * @blocked:     pointer to struct task_struct
+ */
+TRACE_EVENT(sched_pe_activate_blocked_entity,
+
+	TP_PROTO(struct task_struct *owner, struct task_struct *blocked),
+
+	TP_ARGS(owner, blocked),
+
+	TP_STRUCT__entry(
+		__array(char,	owner_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	owner_pid			)
+		__field(int,	owner_prio			)
+		__field(int,	owner_cpu			)
+		__array(char,	blocked_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	blocked_pid			)
+		__field(int,	blocked_prio			)
+		__field(int,	blocked_cpu			)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->owner_comm, owner->comm, TASK_COMM_LEN);
+		__entry->owner_pid	= owner->pid;
+		__entry->owner_prio	= owner->prio; /* XXX SCHED_DEADLINE */
+		__entry->owner_cpu	= task_cpu(owner);
+
+		strscpy(__entry->blocked_comm, blocked->comm, TASK_COMM_LEN);
+		__entry->blocked_pid	= blocked->pid;
+		__entry->blocked_prio	= blocked->prio; /* XXX SCHED_DEADLINE */
+		__entry->blocked_cpu	= task_cpu(blocked);
+	),
+
+	TP_printk("activating task=%s pid=%d prio=%d cpu=%d, blocked_on owner=%s pid=%d prio=%d cpu=%d",
+		  __entry->blocked_comm, __entry->blocked_pid,
+		  __entry->blocked_prio, __entry->blocked_cpu,
+		  __entry->owner_comm, __entry->owner_pid,
+		  __entry->owner_prio, __entry->owner_cpu)
+);
+
+/**
+ * sched_pe_cross_remote_cpu - called when dependency chain crosses remote CPU
+ * @p: pointer to struct task_struct
+ */
+TRACE_EVENT(sched_pe_migration,
+
+	TP_PROTO(struct task_struct *next, struct task_struct *owner),
+
+	TP_ARGS(next, owner),
+
+	TP_STRUCT__entry(
+		__array(char,	next_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	next_pid			)
+		__field(int,	next_prio			)
+		__array(char,	owner_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	owner_pid			)
+		__field(int,	owner_prio			)
+		__field(int,	remote_cpu			)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->next_comm, next->comm, TASK_COMM_LEN);
+		__entry->next_pid	= next->pid;
+		__entry->next_prio	= next->prio; /* XXX SCHED_DEADLINE */
+		strscpy(__entry->owner_comm, owner->comm, TASK_COMM_LEN);
+		__entry->owner_pid	= owner->pid;
+		__entry->owner_prio	= owner->prio; /* XXX SCHED_DEADLINE */
+		__entry->remote_cpu	= task_cpu(owner);
+	),
+
+	TP_printk("next=%s pid=%d prio=%d owner=%s pid=%d prio=%d remote_cpu=%d",
+		  __entry->next_comm, __entry->next_pid, __entry->next_prio,
+		  __entry->owner_comm, __entry->owner_pid, __entry->owner_prio,
+		  __entry->remote_cpu)
+);
+
+/**
+ * sched_pe_task_is_migrating - called when mutex owner is in migrating state
+ * @p: pointer to struct task_struct
+ */
+TRACE_EVENT(sched_pe_owner_is_migrating,
+
+	TP_PROTO(struct task_struct *owner, struct task_struct *waiter),
+
+	TP_ARGS(owner, waiter),
+
+	TP_STRUCT__entry(
+		__array(char,	owner_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	owner_pid			)
+		__field(int,	owner_prio			)
+		__array(char,	waiter_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	waiter_pid			)
+		__field(int,	waiter_prio			)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->owner_comm, owner->comm, TASK_COMM_LEN);
+		__entry->owner_pid	= owner->pid;
+		__entry->owner_prio	= owner->prio; /* XXX SCHED_DEADLINE */
+		strscpy(__entry->waiter_comm, waiter->comm, TASK_COMM_LEN);
+		__entry->waiter_pid	= waiter->pid;
+		__entry->waiter_prio	= waiter->prio; /* XXX SCHED_DEADLINE */
+	),
+
+	TP_printk("owner comm=%s pid=%d prio=%d  waiter comm=%s pid=%d prio=%d",
+		  __entry->owner_comm, __entry->owner_pid, __entry->owner_prio,
+		  __entry->waiter_comm, __entry->waiter_pid, __entry->waiter_prio)
+);
+#endif /* CONFIG_SCHED_PROXY_EXEC */
+
+/**
+ * sched_pe_cross_remote_cpu - called when dependency chain crosses remote CPU
+ * @p: pointer to struct task_struct
+ */
+TRACE_EVENT(sched_pe_return_migration,
+
+	TP_PROTO(struct task_struct *task, int target_cpu),
+
+	TP_ARGS(task, target_cpu),
+
+	TP_STRUCT__entry(
+		__array(char,	comm,	TASK_COMM_LEN	)
+		__field(pid_t,	pid			)
+		__field(int,	prio			)
+		__field(int,	target_cpu		)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->comm, task->comm, TASK_COMM_LEN);
+		__entry->pid	= task->pid;
+		__entry->prio	= task->prio; /* XXX SCHED_DEADLINE */
+		__entry->target_cpu	= target_cpu;
+	),
+
+	TP_printk("task=%s pid=%d prio=%d target_cpu=%d",
+		  __entry->comm, __entry->pid, __entry->prio,
+		  __entry->target_cpu)
+);
+
+TRACE_EVENT(sched_start_task_selection,
+
+	TP_PROTO(struct task_struct *prev, int cpu, bool is_blocked),
+
+	TP_ARGS(prev, cpu, is_blocked),
+
+	TP_STRUCT__entry(
+		__array(char,	comm,	TASK_COMM_LEN	)
+		__field(pid_t,	pid			)
+		__field(int,	prio			)
+		__field(bool,	is_blocked		)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->comm, prev->comm, TASK_COMM_LEN);
+		__entry->pid		= prev->pid;
+		__entry->prio		= prev->prio; /* XXX SCHED_DEADLINE */
+		__entry->is_blocked	= is_blocked;
+	),
+
+	TP_printk("prev=%s pid=%d prio=%d is_blocked: %i",
+		  __entry->comm, __entry->pid, __entry->prio, __entry->is_blocked)
+);
+
+TRACE_EVENT(sched_picking_again,
+
+	TP_PROTO(struct task_struct *donor, int cpu, bool is_blocked),
+
+	TP_ARGS(donor, cpu, is_blocked),
+
+	TP_STRUCT__entry(
+		__array(char,	comm,	TASK_COMM_LEN	)
+		__field(pid_t,	pid			)
+		__field(int,	prio			)
+		__field(bool,	is_blocked		)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->comm, donor->comm, TASK_COMM_LEN);
+		__entry->pid		= donor->pid;
+		__entry->prio		= donor->prio; /* XXX SCHED_DEADLINE */
+		__entry->is_blocked	= is_blocked;
+	),
+
+	TP_printk("donor=%s pid=%d prio=%d is_blocked: %i",
+		  __entry->comm, __entry->pid, __entry->prio, __entry->is_blocked)
+);
+
+TRACE_EVENT(sched_proxy_resched_idle,
+
+	TP_PROTO(struct task_struct *donor, int cpu, bool is_blocked),
+
+	TP_ARGS(donor, cpu, is_blocked),
+
+	TP_STRUCT__entry(
+		__array(char,	comm,	TASK_COMM_LEN	)
+		__field(pid_t,	pid			)
+		__field(int,	prio			)
+		__field(bool,	is_blocked		)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->comm, donor->comm, TASK_COMM_LEN);
+		__entry->pid		= donor->pid;
+		__entry->prio		= donor->prio; /* XXX SCHED_DEADLINE */
+		__entry->is_blocked	= is_blocked;
+	),
+
+	TP_printk("donor=%s pid=%d prio=%d is_blocked: %i",
+		  __entry->comm, __entry->pid, __entry->prio, __entry->is_blocked)
+);
+
+TRACE_EVENT(sched_found_proxy_task,
+
+	TP_PROTO(struct task_struct *donor, struct task_struct *next, int cpu),
+
+	TP_ARGS(donor, next, cpu),
+
+	TP_STRUCT__entry(
+		__array(char,	donor_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	donor_pid			)
+		__field(int,	donor_prio			)
+		__array(char,	next_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	next_pid			)
+		__field(int,	next_prio			)
+		__field(int,	cpu				)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->donor_comm, donor->comm, TASK_COMM_LEN);
+		__entry->donor_pid	= donor->pid;
+		__entry->donor_prio	= donor->prio; /* XXX SCHED_DEADLINE */
+		strscpy(__entry->next_comm, next->comm, TASK_COMM_LEN);
+		__entry->next_pid	= next->pid;
+		__entry->next_prio	= next->prio; /* XXX SCHED_DEADLINE */
+		__entry->cpu = cpu;
+	),
+
+	TP_printk("donor=%s pid=%d prio=%d next=%s pid=%d prio=%d cpu=%d",
+		  __entry->donor_comm, __entry->donor_pid, __entry->donor_prio,
+		  __entry->next_comm, __entry->next_pid, __entry->next_prio,
+		  __entry->cpu)
+);
+
+TRACE_EVENT(sched_finish_task_selection,
+
+	TP_PROTO(struct task_struct *donor, struct task_struct *next, int cpu),
+
+	TP_ARGS(donor, next, cpu),
+
+	TP_STRUCT__entry(
+		__array(char,	donor_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	donor_pid			)
+		__field(int,	donor_prio			)
+		__array(char,	next_comm,	TASK_COMM_LEN	)
+		__field(pid_t,	next_pid			)
+		__field(int,	next_prio			)
+		__field(int,	cpu				)
+	),
+
+	TP_fast_assign(
+		strscpy(__entry->donor_comm, donor->comm, TASK_COMM_LEN);
+		__entry->donor_pid	= donor->pid;
+		__entry->donor_prio	= donor->prio; /* XXX SCHED_DEADLINE */
+		strscpy(__entry->next_comm, next->comm, TASK_COMM_LEN);
+		__entry->next_pid	= next->pid;
+		__entry->next_prio	= next->prio; /* XXX SCHED_DEADLINE */
+		__entry->cpu = cpu;
+	),
+
+	TP_printk("donor=%s pid=%d prio=%d next=%s pid=%d prio=%d cpu=%d",
+		  __entry->donor_comm, __entry->donor_pid, __entry->donor_prio,
+		  __entry->next_comm, __entry->next_pid, __entry->next_prio,
+		  __entry->cpu)
+);
+
 /*
  * Following tracepoints are not exported in tracefs and provide hooking
  * mechanisms only for testing and debugging purposes.
- *
- * Postfixed with _tp to make them easily identifiable in the code.
  */
-DECLARE_TRACE(pelt_cfs_tp,
+DECLARE_TRACE(pelt_cfs,
 	TP_PROTO(struct cfs_rq *cfs_rq),
 	TP_ARGS(cfs_rq));
 
-DECLARE_TRACE(pelt_rt_tp,
+DECLARE_TRACE(pelt_rt,
 	TP_PROTO(struct rq *rq),
 	TP_ARGS(rq));
 
-DECLARE_TRACE(pelt_dl_tp,
+DECLARE_TRACE(pelt_dl,
 	TP_PROTO(struct rq *rq),
 	TP_ARGS(rq));
 
-DECLARE_TRACE(pelt_irq_tp,
+DECLARE_TRACE(pelt_hw,
 	TP_PROTO(struct rq *rq),
 	TP_ARGS(rq));
 
-DECLARE_TRACE(pelt_se_tp,
+DECLARE_TRACE(pelt_irq,
+	TP_PROTO(struct rq *rq),
+	TP_ARGS(rq));
+
+DECLARE_TRACE(pelt_se,
 	TP_PROTO(struct sched_entity *se),
 	TP_ARGS(se));
 
-DECLARE_TRACE(sched_overutilized_tp,
+DECLARE_TRACE(sched_cpu_capacity,
+	TP_PROTO(struct rq *rq),
+	TP_ARGS(rq));
+
+DECLARE_TRACE(sched_overutilized,
 	TP_PROTO(struct root_domain *rd, bool overutilized),
 	TP_ARGS(rd, overutilized));
 
-#ifdef CONFIG_SCHED_WALT
-TRACE_EVENT(sched_load_balance_skip_tasks,
+DECLARE_TRACE(sched_util_est_cfs,
+	TP_PROTO(struct cfs_rq *cfs_rq),
+	TP_ARGS(cfs_rq));
 
-	TP_PROTO(int scpu, int dcpu, int grp_type, int pid,
-		unsigned long h_load, unsigned long task_util,
-		unsigned long affinity),
+DECLARE_TRACE(sched_util_est_se,
+	TP_PROTO(struct sched_entity *se),
+	TP_ARGS(se));
 
-	TP_ARGS(scpu, dcpu, grp_type, pid, h_load, task_util, affinity),
+DECLARE_TRACE(sched_update_nr_running,
+	TP_PROTO(struct rq *rq, int change),
+	TP_ARGS(rq, change));
 
-	TP_STRUCT__entry(
-		__field(int,            scpu)
-		__field(unsigned long,  src_util_cum)
-		__field(int,            grp_type)
-		__field(int,            dcpu)
-		__field(unsigned long,  dst_util_cum)
-		__field(int,            pid)
-		__field(unsigned long,  affinity)
-		__field(unsigned long,  task_util)
-		__field(unsigned long,  h_load)
-	),
+DECLARE_TRACE(sched_compute_energy,
+	TP_PROTO(struct task_struct *p, int dst_cpu, unsigned long energy,
+		 unsigned long max_util, unsigned long busy_time),
+	TP_ARGS(p, dst_cpu, energy, max_util, busy_time));
 
-	TP_fast_assign(
-		__entry->scpu           = scpu;
-		__entry->src_util_cum   =
-				cpu_rq(scpu)->wrq.cum_window_demand_scaled;
-		__entry->grp_type       = grp_type;
-		__entry->dcpu           = dcpu;
-		__entry->dst_util_cum   =
-				cpu_rq(dcpu)->wrq.cum_window_demand_scaled;
-		__entry->pid            = pid;
-		__entry->affinity       = affinity;
-		__entry->task_util      = task_util;
-		__entry->h_load         = h_load;
-	),
+DECLARE_TRACE(sched_entry,
+	TP_PROTO(bool preempt),
+	TP_ARGS(preempt));
 
-	TP_printk("source_cpu=%d util_cum=%lu group_type=%d dest_cpu=%d util_cum=%lu pid=%d affinity=%#lx task_util=%lu task_h_load=%lu",
-		__entry->scpu, __entry->src_util_cum, __entry->grp_type,
-		__entry->dcpu, __entry->dst_util_cum, __entry->pid,
-		__entry->affinity, __entry->task_util, __entry->h_load)
-);
+DECLARE_TRACE(sched_exit,
+	TP_PROTO(bool is_switch),
+	TP_ARGS(is_switch));
 
-TRACE_EVENT(sched_cpu_util,
+DECLARE_TRACE_CONDITION(sched_set_state,
+	TP_PROTO(struct task_struct *tsk, int state),
+	TP_ARGS(tsk, state),
+	TP_CONDITION(!!(tsk->__state) != !!state));
 
-	TP_PROTO(int cpu),
-
-	TP_ARGS(cpu),
-
-	TP_STRUCT__entry(
-		__field(unsigned int,	cpu)
-		__field(unsigned int,	nr_running)
-		__field(long,		cpu_util)
-		__field(long,		cpu_util_cum)
-		__field(unsigned int,	capacity_curr)
-		__field(unsigned int,	capacity)
-		__field(unsigned int,	capacity_orig)
-		__field(int,		idle_state)
-		__field(u64,		irqload)
-		__field(int,		online)
-		__field(int,		isolated)
-		__field(int,		reserved)
-		__field(int,		high_irq_load)
-		__field(unsigned int,	nr_rtg_high_prio_tasks)
-	),
-
-	TP_fast_assign(
-		__entry->cpu                = cpu;
-		__entry->nr_running         = cpu_rq(cpu)->nr_running;
-		__entry->cpu_util           = cpu_util(cpu);
-		__entry->cpu_util_cum       = cpu_util_cum(cpu, 0);
-		__entry->capacity_curr      = capacity_curr_of(cpu);
-		__entry->capacity           = capacity_of(cpu);
-		__entry->capacity_orig      = capacity_orig_of(cpu);
-		__entry->idle_state         = idle_get_state_idx(cpu_rq(cpu));
-		__entry->irqload            = sched_irqload(cpu);
-		__entry->online             = cpu_online(cpu);
-		__entry->isolated           = cpu_isolated(cpu);
-		__entry->reserved           = is_reserved(cpu);
-		__entry->high_irq_load      = sched_cpu_high_irqload(cpu);
-		__entry->nr_rtg_high_prio_tasks = walt_nr_rtg_high_prio(cpu);
-	),
-
-	TP_printk("cpu=%d nr_running=%d cpu_util=%ld cpu_util_cum=%ld capacity_curr=%u capacity=%u capacity_orig=%u idle_state=%d irqload=%llu online=%u, isolated=%u, reserved=%u, high_irq_load=%u nr_rtg_hp=%u",
-		__entry->cpu, __entry->nr_running, __entry->cpu_util,
-		__entry->cpu_util_cum, __entry->capacity_curr,
-		__entry->capacity, __entry->capacity_orig,
-		__entry->idle_state, __entry->irqload, __entry->online,
-		__entry->isolated, __entry->reserved, __entry->high_irq_load,
-		__entry->nr_rtg_high_prio_tasks)
-);
-
-TRACE_EVENT(sched_compute_energy,
-
-	TP_PROTO(struct task_struct *p, int eval_cpu,
-		unsigned long eval_energy,
-		unsigned long prev_energy,
-		unsigned long best_energy,
-		unsigned long best_energy_cpu),
-
-	TP_ARGS(p, eval_cpu, eval_energy, prev_energy, best_energy,
-		best_energy_cpu),
-
-	TP_STRUCT__entry(
-		__field(int,            pid)
-		__array(char,           comm, TASK_COMM_LEN)
-		__field(unsigned long,  util)
-		__field(int,            prev_cpu)
-		__field(unsigned long,  prev_energy)
-		__field(int,            eval_cpu)
-		__field(unsigned long,  eval_energy)
-		__field(int,            best_energy_cpu)
-		__field(unsigned long,  best_energy)
-	),
-
-	TP_fast_assign(
-		__entry->pid                    = p->pid;
-		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
-		__entry->util                   = task_util(p);
-		__entry->prev_cpu               = task_cpu(p);
-		__entry->prev_energy            = prev_energy;
-		__entry->eval_cpu               = eval_cpu;
-		__entry->eval_energy            = eval_energy;
-		__entry->best_energy_cpu        = best_energy_cpu;
-		__entry->best_energy            = best_energy;
-	),
-
-	TP_printk("pid=%d comm=%s util=%lu prev_cpu=%d prev_energy=%lu eval_cpu=%d eval_energy=%lu best_energy_cpu=%d best_energy=%lu",
-		__entry->pid, __entry->comm, __entry->util, __entry->prev_cpu,
-		__entry->prev_energy, __entry->eval_cpu, __entry->eval_energy,
-		__entry->best_energy_cpu, __entry->best_energy)
-)
-
-TRACE_EVENT(sched_task_util,
-
-	TP_PROTO(struct task_struct *p, unsigned long candidates,
-		int best_energy_cpu, bool sync, int need_idle, int fastpath,
-		bool placement_boost, u64 start_t,
-		bool uclamp_boosted, bool is_rtg, bool rtg_skip_min,
-		int start_cpu),
-
-	TP_ARGS(p, candidates, best_energy_cpu, sync, need_idle, fastpath,
-		placement_boost, start_t, uclamp_boosted, is_rtg, rtg_skip_min,
-		start_cpu),
-
-	TP_STRUCT__entry(
-		__field(int,            pid)
-		__array(char,           comm, TASK_COMM_LEN)
-		__field(unsigned long,  util)
-		__field(unsigned long,  candidates)
-		__field(int,            prev_cpu)
-		__field(int,            best_energy_cpu)
-		__field(bool,           sync)
-		__field(int,            need_idle)
-		__field(int,            fastpath)
-		__field(int,            placement_boost)
-		__field(int,            rtg_cpu)
-		__field(u64,            latency)
-		__field(bool,           uclamp_boosted)
-		__field(bool,           is_rtg)
-		__field(bool,           rtg_skip_min)
-		__field(int,            start_cpu)
-		__field(u32,            unfilter)
-		__field(unsigned long,	cpus_allowed)
-		__field(int,            task_boost)
-		__field(bool,		low_latency)
-	),
-
-	TP_fast_assign(
-		__entry->pid                    = p->pid;
-		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
-		__entry->util                   = task_util(p);
-		__entry->prev_cpu               = task_cpu(p);
-		__entry->candidates             = candidates;
-		__entry->best_energy_cpu        = best_energy_cpu;
-		__entry->sync                   = sync;
-		__entry->need_idle              = need_idle;
-		__entry->fastpath               = fastpath;
-		__entry->placement_boost        = placement_boost;
-		__entry->latency                = (sched_clock() - start_t);
-		__entry->uclamp_boosted         = uclamp_boosted;
-		__entry->is_rtg                 = is_rtg;
-		__entry->rtg_skip_min           = rtg_skip_min;
-		__entry->start_cpu              = start_cpu;
-		__entry->unfilter               = p->wts.unfilter;
-		__entry->cpus_allowed		=
-					cpumask_bits(&p->cpus_mask)[0];
-		__entry->task_boost		= per_task_boost(p);
-		__entry->low_latency		= walt_low_latency_task(p);
-	),
-
-	TP_printk("pid=%d comm=%s util=%lu prev_cpu=%d candidates=%#lx best_energy_cpu=%d sync=%d need_idle=%d fastpath=%d placement_boost=%d latency=%llu stune_boosted=%d is_rtg=%d rtg_skip_min=%d start_cpu=%d unfilter=%u affinity=%lx task_boost=%d low_latency=%d",
-		__entry->pid, __entry->comm, __entry->util, __entry->prev_cpu,
-		__entry->candidates, __entry->best_energy_cpu, __entry->sync,
-		__entry->need_idle, __entry->fastpath, __entry->placement_boost,
-		__entry->latency, __entry->uclamp_boosted,
-		__entry->is_rtg, __entry->rtg_skip_min, __entry->start_cpu,
-		__entry->unfilter, __entry->cpus_allowed, __entry->task_boost,
-		__entry->low_latency)
-);
-
-/*
- * Tracepoint for find_best_target
- */
-TRACE_EVENT(sched_find_best_target,
-
-	TP_PROTO(struct task_struct *tsk,
-		 unsigned long min_util, int start_cpu,
-		 int best_idle, int most_spare_cap, int target,
-		 int order_index, int end_index,
-		 int skip, bool running),
-
-	TP_ARGS(tsk, min_util, start_cpu,
-		best_idle, most_spare_cap, target,
-		order_index, end_index, skip, running),
-
-	TP_STRUCT__entry(
-		__array(char,		comm, TASK_COMM_LEN)
-		__field(pid_t,		pid)
-		__field(unsigned long,	min_util)
-		__field(int,		start_cpu)
-		__field(int,		best_idle)
-		__field(int,		most_spare_cap)
-		__field(int,		target)
-		__field(int,		order_index)
-		__field(int,		end_index)
-		__field(int,		skip)
-		__field(bool,		running)
-		),
-
-	TP_fast_assign(
-		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
-		__entry->pid            = tsk->pid;
-		__entry->min_util       = min_util;
-		__entry->start_cpu      = start_cpu;
-		__entry->best_idle      = best_idle;
-		__entry->most_spare_cap = most_spare_cap;
-		__entry->target         = target;
-		__entry->order_index    = order_index;
-		__entry->end_index      = end_index;
-		__entry->skip           = skip;
-		__entry->running        = running;
-		),
-
-	TP_printk("pid=%d comm=%s start_cpu=%d best_idle=%d most_spare_cap=%d target=%d order_index=%d end_index=%d skip=%d running=%d",
-		  __entry->pid, __entry->comm,
-		  __entry->start_cpu,
-		  __entry->best_idle,
-		  __entry->most_spare_cap,
-		  __entry->target,
-		  __entry->order_index,
-		  __entry->end_index,
-		  __entry->skip,
-		  __entry->running)
-);
-
-/*
- * Tracepoint for system overutilized flag
- */
-struct sched_domain;
-TRACE_EVENT_CONDITION(sched_overutilized,
-
-	TP_PROTO(struct sched_domain *sd, bool was_overutilized, bool overutilized),
-
-	TP_ARGS(sd, was_overutilized, overutilized),
-
-	TP_CONDITION(overutilized != was_overutilized),
-
-	TP_STRUCT__entry(
-		__field( bool,	overutilized	  )
-		__array( char,  cpulist , 32      )
-	),
-
-	TP_fast_assign(
-		__entry->overutilized	= overutilized;
-		scnprintf(__entry->cpulist, sizeof(__entry->cpulist), "%*pbl", cpumask_pr_args(sched_domain_span(sd)));
-	),
-
-	TP_printk("overutilized=%d sd_span=%s",
-		__entry->overutilized ? 1 : 0, __entry->cpulist)
-);
-#endif /* CONFIG_SCHED_WALT */
+DECLARE_TRACE(sched_set_need_resched,
+	TP_PROTO(struct task_struct *tsk, int cpu, int tif),
+	TP_ARGS(tsk, cpu, tif));
 
 #endif /* _TRACE_SCHED_H */
 

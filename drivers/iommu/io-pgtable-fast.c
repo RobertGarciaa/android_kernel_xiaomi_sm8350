@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2016-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #define pr_fmt(fmt)	"io-pgtable-fast: " fmt
@@ -14,10 +15,10 @@
 #include <linux/io-pgtable.h>
 #include <linux/io-pgtable-fast.h>
 #include <linux/mm.h>
-#include <asm/cacheflush.h>
 #include <linux/vmalloc.h>
 #include <linux/dma-mapping.h>
-
+#include <linux/qcom-iommu-util.h>
+#include <linux/qcom-io-pgtable.h>
 
 #define AV8L_FAST_MAX_ADDR_BITS		48
 
@@ -154,7 +155,7 @@ static void __av8l_clean_range(struct device *dev, void *start, void *end)
 		while (start < end) {
 			page_end = round_down((unsigned long)start + PAGE_SIZE,
 					      PAGE_SIZE);
-			region_end = min_t(void *, end, page_end);
+			region_end = min_t(void *, end, (void *)page_end);
 			size = region_end - start;
 			dma_sync_single_for_device(dev, av8l_dma_addr(start),
 						   size, DMA_TO_DEVICE);
@@ -176,7 +177,6 @@ static void av8l_clean_range(struct io_pgtable_cfg *cfg, av8l_fast_iopte *start,
 
 #ifdef CONFIG_IOMMU_IO_PGTABLE_FAST_PROVE_TLB
 
-#include <asm/cacheflush.h>
 #include <linux/notifier.h>
 
 static ATOMIC_NOTIFIER_HEAD(av8l_notifier_list);
@@ -246,10 +246,9 @@ av8l_fast_prot_to_pte(struct av8l_fast_io_pgtable *data, int prot)
 	else if (prot & IOMMU_CACHE)
 		pte |= (AV8L_FAST_MAIR_ATTR_IDX_CACHE
 			<< AV8L_FAST_PTE_ATTRINDX_SHIFT);
-	else if (prot & IOMMU_USE_UPSTREAM_HINT)
+	else if (prot & IOMMU_SYS_CACHE)
 		pte |= (AV8L_FAST_MAIR_ATTR_IDX_UPSTREAM
 			<< AV8L_FAST_PTE_ATTRINDX_SHIFT);
-
 	if (!(prot & IOMMU_WRITE))
 		pte |= AV8L_FAST_PTE_AP_RO;
 	else
@@ -259,7 +258,7 @@ av8l_fast_prot_to_pte(struct av8l_fast_io_pgtable *data, int prot)
 }
 
 static int av8l_fast_map(struct io_pgtable_ops *ops, unsigned long iova,
-			 phys_addr_t paddr, size_t size, int prot)
+			 phys_addr_t paddr, size_t size, int prot, gfp_t gfp)
 {
 	struct av8l_fast_io_pgtable *data = iof_pgtable_ops_to_data(ops);
 	struct io_pgtable *iop = iof_pgtable_ops_to_pgtable(ops);
@@ -287,7 +286,19 @@ static int av8l_fast_map(struct io_pgtable_ops *ops, unsigned long iova,
 int av8l_fast_map_public(struct io_pgtable_ops *ops, unsigned long iova,
 			 phys_addr_t paddr, size_t size, int prot)
 {
-	return av8l_fast_map(ops, iova, paddr, size, prot);
+	return av8l_fast_map(ops, iova, paddr, size, prot, GFP_ATOMIC);
+}
+
+static int av8l_fast_map_pages(struct io_pgtable_ops *ops, unsigned long iova, phys_addr_t paddr,
+			       size_t pgsize, size_t pgcount, int prot, gfp_t gfp,
+			       size_t *mapped)
+{
+	int ret = av8l_fast_map(ops, iova, paddr, pgsize * pgcount, prot, gfp);
+
+	if (!ret)
+		*mapped = pgsize * pgcount;
+
+	return ret;
 }
 
 static size_t
@@ -332,26 +343,34 @@ static size_t av8l_fast_unmap(struct io_pgtable_ops *ops, unsigned long iova,
 	return __av8l_fast_unmap(ops, iova, size, false);
 }
 
-static int av8l_fast_map_sg(struct io_pgtable_ops *ops,
+static size_t av8l_fast_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova, size_t pgsize,
+				    size_t pgcount, struct iommu_iotlb_gather *gather)
+{
+	return __av8l_fast_unmap(ops, iova, pgsize * pgcount, false);
+}
+
+/* TODO: Add this back in android-mainline */
+static int __maybe_unused av8l_fast_map_sg(struct io_pgtable_ops *ops,
 			unsigned long iova, struct scatterlist *sgl,
-			unsigned int nents, int prot, size_t *size)
+			unsigned int nents, int prot, gfp_t gfp, size_t *mapped)
 {
 	struct scatterlist *sg;
 	int i;
 
 	for_each_sg(sgl, sg, nents, i) {
-		av8l_fast_map(ops, iova, sg_phys(sg), sg->length, prot);
+		av8l_fast_map(ops, iova, sg_phys(sg), sg->length, prot, gfp);
 		iova += sg->length;
+		*mapped += sg->length;
 	}
 
-	return nents;
+	return 0;
 }
 
 int av8l_fast_map_sg_public(struct io_pgtable_ops *ops,
 			    unsigned long iova, struct scatterlist *sgl,
-			    unsigned int nents, int prot, size_t *size)
+			    unsigned int nents, int prot, size_t *mapped)
 {
-	return av8l_fast_map_sg(ops, iova, sgl, nents, prot, size);
+	return av8l_fast_map_sg(ops, iova, sgl, nents, prot, GFP_ATOMIC, mapped);
 }
 
 #if defined(CONFIG_ARM64)
@@ -429,20 +448,17 @@ static struct av8l_fast_io_pgtable *
 av8l_fast_alloc_pgtable_data(struct io_pgtable_cfg *cfg)
 {
 	struct av8l_fast_io_pgtable *data;
-	struct msm_io_pgtable_info *pgtbl_info = to_msm_io_pgtable_info(cfg);
 
 	data = kmalloc(sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return NULL;
 
 	data->iop.ops = (struct io_pgtable_ops) {
-		.map		= av8l_fast_map,
-		.unmap		= av8l_fast_unmap,
+		.map_pages	= av8l_fast_map_pages,
+		.unmap_pages	= av8l_fast_unmap_pages,
 		.iova_to_phys	= av8l_fast_iova_to_phys,
 	};
 
-	pgtbl_info->map_sg = av8l_fast_map_sg;
-	pgtbl_info->is_iova_coherent = av8l_fast_iova_coherent;
 	return data;
 }
 
@@ -484,9 +500,9 @@ av8l_fast_prepopulate_pgtables(struct av8l_fast_io_pgtable *data,
 {
 	int i, j, pg = 0;
 	struct page **pages, *page;
+	struct qcom_io_pgtable_info *pgtbl_info = to_qcom_io_pgtable_info(cfg);
 	dma_addr_t pud, pmd;
 	int pmd_pg_index;
-	struct msm_io_pgtable_info *pgtbl_info = to_msm_io_pgtable_info(cfg);
 	dma_addr_t base = pgtbl_info->iova_base;
 	dma_addr_t end = pgtbl_info->iova_end;
 
@@ -583,6 +599,7 @@ av8l_fast_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 	u64 reg;
 	struct av8l_fast_io_pgtable *data =
 		av8l_fast_alloc_pgtable_data(cfg);
+	typeof(&cfg->arm_lpae_s1_cfg.tcr) tcr = &cfg->arm_lpae_s1_cfg.tcr;
 
 	if (!data)
 		return NULL;
@@ -592,50 +609,50 @@ av8l_fast_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 	cfg->pgsize_bitmap = SZ_4K;
 
 	/* TCR */
-	if (cfg->quirks & IO_PGTABLE_QUIRK_QCOM_USE_UPSTREAM_HINT)
-		reg = (AV8L_FAST_TCR_SH_OS << AV8L_FAST_TCR_SH0_SHIFT) |
-			(AV8L_FAST_TCR_RGN_NC << AV8L_FAST_TCR_IRGN0_SHIFT) |
-			(AV8L_FAST_TCR_RGN_WBWA << AV8L_FAST_TCR_ORGN0_SHIFT);
-	else if (cfg->coherent_walk)
-		reg = (AV8L_FAST_TCR_SH_OS << AV8L_FAST_TCR_SH0_SHIFT) |
-			(AV8L_FAST_TCR_RGN_WBWA << AV8L_FAST_TCR_IRGN0_SHIFT) |
-			(AV8L_FAST_TCR_RGN_WBWA << AV8L_FAST_TCR_ORGN0_SHIFT);
-	else
-		reg = (AV8L_FAST_TCR_SH_OS << AV8L_FAST_TCR_SH0_SHIFT) |
-			(AV8L_FAST_TCR_RGN_NC << AV8L_FAST_TCR_IRGN0_SHIFT) |
-			(AV8L_FAST_TCR_RGN_NC << AV8L_FAST_TCR_ORGN0_SHIFT);
+	if (cfg->coherent_walk) {
+		tcr->sh = AV8L_FAST_TCR_SH_IS;
+		if (cfg->quirks & IO_PGTABLE_QUIRK_QCOM_TCR_IRGN_NC)
+			tcr->irgn = AV8L_FAST_TCR_RGN_NC;
+		else
+			tcr->irgn = AV8L_FAST_TCR_RGN_WBWA;
+		tcr->orgn = AV8L_FAST_TCR_RGN_WBWA;
+		if (WARN_ON(cfg->quirks & IO_PGTABLE_QUIRK_ARM_OUTER_WBWA))
+			goto out_free_data;
+	} else {
+		tcr->sh = AV8L_FAST_TCR_SH_OS;
+		tcr->irgn = AV8L_FAST_TCR_RGN_NC;
+		if (!(cfg->quirks & IO_PGTABLE_QUIRK_ARM_OUTER_WBWA))
+			tcr->orgn = AV8L_FAST_TCR_RGN_NC;
+		else
+			tcr->orgn = AV8L_FAST_TCR_RGN_WBWA;
+	}
 
-	reg |= AV8L_FAST_TCR_TG0_4K;
+	tcr->tg = AV8L_FAST_TCR_TG0_4K;
 
 	switch (cfg->oas) {
 	case 32:
-		reg |= (AV8L_FAST_TCR_PS_32_BIT << AV8L_FAST_TCR_IPS_SHIFT);
+		tcr->ips = AV8L_FAST_TCR_PS_32_BIT;
 		break;
 	case 36:
-		reg |= (AV8L_FAST_TCR_PS_36_BIT << AV8L_FAST_TCR_IPS_SHIFT);
+		tcr->ips = AV8L_FAST_TCR_PS_36_BIT;
 		break;
 	case 40:
-		reg |= (AV8L_FAST_TCR_PS_40_BIT << AV8L_FAST_TCR_IPS_SHIFT);
+		tcr->ips = AV8L_FAST_TCR_PS_40_BIT;
 		break;
 	case 42:
-		reg |= (AV8L_FAST_TCR_PS_42_BIT << AV8L_FAST_TCR_IPS_SHIFT);
+		tcr->ips = AV8L_FAST_TCR_PS_42_BIT;
 		break;
 	case 44:
-		reg |= (AV8L_FAST_TCR_PS_44_BIT << AV8L_FAST_TCR_IPS_SHIFT);
+		tcr->ips = AV8L_FAST_TCR_PS_44_BIT;
 		break;
 	case 48:
-		reg |= (AV8L_FAST_TCR_PS_48_BIT << AV8L_FAST_TCR_IPS_SHIFT);
+		tcr->ips = AV8L_FAST_TCR_PS_48_BIT;
 		break;
 	default:
 		goto out_free_data;
 	}
 
-	reg |= (64ULL - cfg->ias) << AV8L_FAST_TCR_T0SZ_SHIFT;
-	reg |= AV8L_FAST_TCR_EPD1_FAULT << AV8L_FAST_TCR_EPD1_SHIFT;
-#if defined(CONFIG_ARM)
-	reg |= ARM_32_LPAE_TCR_EAE;
-#endif
-	cfg->arm_lpae_s1_cfg.tcr = reg;
+	tcr->tsz = 64ULL - cfg->ias;
 
 	/* MAIRs */
 	reg = (AV8L_FAST_MAIR_ATTR_NC
@@ -647,16 +664,14 @@ av8l_fast_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 	      (AV8L_FAST_MAIR_ATTR_UPSTREAM
 	       << AV8L_FAST_MAIR_ATTR_SHIFT(AV8L_FAST_MAIR_ATTR_IDX_UPSTREAM));
 
-	cfg->arm_lpae_s1_cfg.mair[0] = reg;
-	cfg->arm_lpae_s1_cfg.mair[1] = 0;
+	cfg->arm_lpae_s1_cfg.mair = reg;
 
 	/* Allocate all page table memory! */
 	if (av8l_fast_prepopulate_pgtables(data, cfg, cookie))
 		goto out_free_data;
 
 	/* TTBRs */
-	cfg->arm_lpae_s1_cfg.ttbr[0] = virt_to_phys(data->pgd);
-	cfg->arm_lpae_s1_cfg.ttbr[1] = 0;
+	cfg->arm_lpae_s1_cfg.ttbr = virt_to_phys(data->pgd);
 	return &data->iop;
 
 out_free_data:
@@ -684,7 +699,7 @@ struct io_pgtable_init_fns io_pgtable_av8l_fast_init_fns = {
 
 #ifdef CONFIG_IOMMU_IO_PGTABLE_FAST_SELFTEST
 
-#include <linux/dma-contiguous.h>
+#include <linux/dma-map-ops.h>
 
 static struct io_pgtable_cfg *cfg_cookie;
 
@@ -708,7 +723,6 @@ static void dummy_tlb_add_page(struct iommu_iotlb_gather *gather,
 static struct iommu_flush_ops dummy_tlb_ops __initdata = {
 	.tlb_flush_all	= dummy_tlb_flush_all,
 	.tlb_flush_walk	= dummy_tlb_flush,
-	.tlb_flush_leaf	= dummy_tlb_flush,
 	.tlb_add_page	= dummy_tlb_add_page,
 };
 
@@ -739,7 +753,7 @@ static int __init av8l_fast_positive_testing(void)
 	int failed = 0;
 	u64 iova;
 	struct io_pgtable_ops *ops;
-	struct msm_io_pgtable_info pgtable_info;
+	struct qcom_io_pgtable_info pgtable_info;
 	struct av8l_fast_io_pgtable *data;
 	av8l_fast_iopte *pmds;
 	u64 max = SZ_1G * 4ULL - 1;
@@ -747,7 +761,7 @@ static int __init av8l_fast_positive_testing(void)
 
 	pgtable_info.iova_base = base;
 	pgtable_info.iova_end = max;
-	pgtable_info.pgtbl_cfg = (struct io_pgtable_cfg) {
+	pgtable_info.cfg = (struct io_pgtable_cfg) {
 		.quirks = 0,
 		.tlb = &dummy_tlb_ops,
 		.ias = 32,

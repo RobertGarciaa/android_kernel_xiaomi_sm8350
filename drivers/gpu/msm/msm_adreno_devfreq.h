@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2016-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef MSM_ADRENO_DEVFREQ_H
@@ -9,29 +10,21 @@
 #include <linux/devfreq.h>
 #include <linux/notifier.h>
 
-#define ADRENO_DEVFREQ_NOTIFY_SUBMIT	1
-#define ADRENO_DEVFREQ_NOTIFY_RETIRE	2
-#define ADRENO_DEVFREQ_NOTIFY_IDLE	3
-
-#define DEVFREQ_FLAG_WAKEUP_MAXFREQ	0x2
-#define DEVFREQ_FLAG_FAST_HINT		0x4
-#define DEVFREQ_FLAG_SLOW_HINT		0x8
+/* Flags used to send bus modifier hint from busmon governer to driver */
+#define BUSMON_FLAG_FAST_HINT		BIT(0)
+#define BUSMON_FLAG_SUPER_FAST_HINT	BIT(1)
+#define BUSMON_FLAG_SLOW_HINT		BIT(2)
 
 struct device;
 
-int kgsl_devfreq_add_notifier(struct device *device,
-	struct notifier_block *block);
-
-int kgsl_devfreq_del_notifier(struct device *device,
-	struct notifier_block *block);
-
 /* same as KGSL_MAX_PWRLEVELS */
-#define MSM_ADRENO_MAX_PWRLEVELS 16
+#define MSM_ADRENO_MAX_PWRLEVELS 32
 
 struct xstats {
 	u64 ram_time;
 	u64 ram_wait;
 	int buslevel;
+	unsigned long gpu_minfreq;
 };
 
 struct devfreq_msm_adreno_tz_data {
@@ -63,16 +56,12 @@ struct devfreq_msm_adreno_tz_data {
 	bool ctxt_aware_enable;
 	/* Multiplier to change gpu busy status */
 	u32 mod_percent;
+	/* Increase IB vote on high ddr stall */
+	bool fast_bus_hint;
 };
 
 struct msm_adreno_extended_profile {
 	struct devfreq_msm_adreno_tz_data *private_data;
-	struct devfreq *bus_devfreq;
-	struct workqueue_struct *partner_wq;
-	struct work_struct partner_start_event_ws;
-	struct work_struct partner_stop_event_ws;
-	struct work_struct partner_suspend_event_ws;
-	struct work_struct partner_resume_event_ws;
 	struct devfreq_dev_profile profile;
 };
 

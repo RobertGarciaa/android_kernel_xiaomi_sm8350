@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt) "%s:%s " fmt, KBUILD_MODNAME, __func__
@@ -17,93 +18,17 @@
 #include <linux/suspend.h>
 
 #include "thermal_sensor_service_v01.h"
-#include "../thermal_core.h"
+#include "qmi_sensors.h"
+#include "thermal_zone_internal.h"
 
 #define QMI_SENS_DRIVER		"qmi-therm-sensors"
 #define QMI_TS_RESP_TOUT	msecs_to_jiffies(100)
-#define QMI_CLIENT_NAME_LENGTH	40
 #define QMI_FL_SIGN		0x80000000
 #define QMI_FL_EXP		0x7f800000
 #define QMI_FL_MANTISSA		0x007fffff
 #define QMI_FL_NORM		0x00800000
 #define QMI_FL_SIGN_BIT		31
 #define QMI_MANTISSA_MSB	23
-
-enum qmi_ts_sensor {
-	QMI_TS_PA,
-	QMI_TS_PA_1,
-	QMI_TS_PA_2,
-	QMI_TS_QFE_PA_0,
-	QMI_TS_QFE_WTR_0,
-	QMI_TS_MODEM_MODEM,
-	QMI_TS_MMW_0,
-	QMI_TS_MMW_1,
-	QMI_TS_MMW_2,
-	QMI_TS_MMW_3,
-	QMI_TS_MODEM_SKIN,
-	QMI_TS_QFE_PA_MDM,
-	QMI_TS_QFE_PA_WTR,
-	QMI_TS_STREAMER_0,
-	QMI_TS_MOD_MMW_0,
-	QMI_TS_MOD_MMW_1,
-	QMI_TS_MOD_MMW_2,
-	QMI_TS_MOD_MMW_3,
-	QMI_TS_RET_PA_0,
-	QMI_TS_WTR_PA_0,
-	QMI_TS_WTR_PA_1,
-	QMI_TS_WTR_PA_2,
-	QMI_TS_WTR_PA_3,
-	QMI_SYS_THERM1,
-	QMI_SYS_THERM2,
-	QMI_TS_TSENS_1,
-	QMI_TS_MMW_PA1,
-	QMI_TS_MMW_PA2,
-	QMI_TS_MMW_PA3,
-	QMI_TS_SDR_MMW,
-	QMI_TS_MSM_SKIN,
-	QMI_TS_BEAMER_N_THERM,
-	QMI_TS_BEAMER_E_THERM,
-	QMI_TS_BEAMER_W_THERM,
-	QMI_TS_QFE_RET_PA0_FR1,
-	QMI_TS_QFE_WTR_PA0_FR1,
-	QMI_TS_QFE_WTR_PA1_FR1,
-	QMI_TS_QFE_WTR_PA2_FR1,
-	QMI_TS_QFE_WTR_PA3_FR1,
-	QMI_TS_QFE_WTR0_FR1,
-	QMI_TS_QTM_THERM,
-	QMI_TS_BCL_WARN,
-	QMI_TS_SDR0_PA0,
-	QMI_TS_SDR0_PA1,
-	QMI_TS_SDR0_PA2,
-	QMI_TS_SDR0_PA3,
-	QMI_TS_SDR0_PA4,
-	QMI_TS_SDR0_PA5,
-	QMI_TS_SDR0,
-	QMI_TS_SDR1_PA0,
-	QMI_TS_SDR1_PA1,
-	QMI_TS_SDR1_PA2,
-	QMI_TS_SDR1_PA3,
-	QMI_TS_SDR1_PA4,
-	QMI_TS_SDR1_PA5,
-	QMI_TS_SDR1,
-	QMI_TS_MMW0,
-	QMI_TS_MMW1,
-	QMI_TS_MMW2,
-	QMI_TS_MMW3,
-	QMI_TS_MMW_IFIC0,
-	QMI_TS_RF_CAL,
-	QMI_TS_WTR_PA_4,
-	QMI_TS_WTR_PA_5,
-	QMI_TS_WTR_PA_6,
-	QMI_TS_QFE_WTR_PA4_FR1,
-	QMI_TS_QFE_WTR_PA5_FR1,
-	QMI_TS_QFE_WTR_PA6_FR1,
-	QMI_TS_RET_PA_1,
-	QMI_TS_QFE_RET_PA1_FR1,
-	QMI_TS_SDR0_PA,
-	QMI_TS_SDR1_PA,
-	QMI_TS_MAX_NR
-};
 
 struct qmi_sensor {
 	struct device			*dev;
@@ -132,81 +57,6 @@ static struct qmi_ts_instance *ts_instances;
 static int ts_inst_cnt;
 static atomic_t in_suspend;
 
-static char sensor_clients[QMI_TS_MAX_NR][QMI_CLIENT_NAME_LENGTH] = {
-	{"pa"},
-	{"pa_1"},
-	{"pa_2"},
-	{"qfe_pa0"},
-	{"qfe_wtr0"},
-	{"modem_tsens"},
-	{"qfe_mmw0"},
-	{"qfe_mmw1"},
-	{"qfe_mmw2"},
-	{"qfe_mmw3"},
-	{"xo_therm"},
-	{"qfe_pa_mdm"},
-	{"qfe_pa_wtr"},
-	{"qfe_mmw_streamer0"},
-	{"qfe_mmw0_mod"},
-	{"qfe_mmw1_mod"},
-	{"qfe_mmw2_mod"},
-	{"qfe_mmw3_mod"},
-	{"qfe_ret_pa0"},
-	{"qfe_wtr_pa0"},
-	{"qfe_wtr_pa1"},
-	{"qfe_wtr_pa2"},
-	{"qfe_wtr_pa3"},
-	{"sys_therm1"},
-	{"sys_therm2"},
-	{"modem_tsens1"},
-	{"mmw_pa1"},
-	{"mmw_pa2"},
-	{"mmw_pa3"},
-	{"sdr_mmw_therm"},
-	{"msm_skin_therm"},
-	{"beamer_n_therm"},
-	{"beamer_e_therm"},
-	{"beamer_w_therm"},
-	{"qfe_ret_pa0_fr1"},
-	{"qfe_wtr_pa0_fr1"},
-	{"qfe_wtr_pa1_fr1"},
-	{"qfe_wtr_pa2_fr1"},
-	{"qfe_wtr_pa3_fr1"},
-	{"qfe_wtr0_fr1"},
-	{"qtm_therm"},
-	{"modem_bcl_warn"},
-	{"sdr0_pa0"},
-	{"sdr0_pa1"},
-	{"sdr0_pa2"},
-	{"sdr0_pa3"},
-	{"sdr0_pa4"},
-	{"sdr0_pa5"},
-	{"sdr0"},
-	{"sdr1_pa0"},
-	{"sdr1_pa1"},
-	{"sdr1_pa2"},
-	{"sdr1_pa3"},
-	{"sdr1_pa4"},
-	{"sdr1_pa5"},
-	{"sdr1"},
-	{"mmw0"},
-	{"mmw1"},
-	{"mmw2"},
-	{"mmw3"},
-	{"mmw_ific0"},
-	{"rf_cal"},
-	{"qfe_wtr_pa4"},
-	{"qfe_wtr_pa5"},
-	{"qfe_wtr_pa6"},
-	{"qfe_wtr_pa4_fr1"},
-	{"qfe_wtr_pa5_fr1"},
-	{"qfe_wtr_pa6_fr1"},
-	{"qfe_ret_pa1"},
-	{"qfe_ret_pa1_fr1"},
-	{"sdr0_pa"},
-	{"sdr1_pa"},
-};
-
 static int32_t encode_qmi(int32_t val)
 {
 	uint32_t shift = 0, local_val = 0;
@@ -231,19 +81,29 @@ static int32_t encode_qmi(int32_t val)
 	return local_val;
 }
 
-static int32_t decode_qmi(int32_t val)
+static int32_t decode_qmi(int32_t float32)
 {
-	int32_t sign = 0, shift = 0, local_val;
+	int fraction, shift, mantissa, sign, exp, zeropre;
 
-	sign = (val & QMI_FL_SIGN) ? -1 : 1;
-	shift = (val & QMI_FL_EXP) >> QMI_MANTISSA_MSB;
-	shift = QMI_MANTISSA_MSB - (shift - 127);
-	local_val = (val & QMI_FL_MANTISSA) | QMI_FL_NORM;
-	pr_debug("val:0x%x sign:%d shift:%d mantissa:%x temp:%d\n",
-			val, sign, shift, local_val,
-			sign * (local_val >> shift));
+	mantissa = float32 & GENMASK(22, 0);
+	sign = (float32 & BIT(31)) ? -1 : 1;
+	exp = (float32 & ~BIT(31)) >> 23;
 
-	return sign * (local_val >> shift);
+	if (!exp && !mantissa)
+		return 0;
+
+	exp -= 127;
+	if (exp < 0) {
+		exp = -exp;
+		zeropre = (((BIT(23) + mantissa) * 100) >> 23) >> exp;
+		return zeropre >= 50 ? sign : 0;
+	}
+
+	shift = 23 - exp;
+	float32 = BIT(exp) + (mantissa >> shift);
+	fraction = mantissa & GENMASK(shift - 1, 0);
+
+	return (((fraction * 100) >> shift) >= 50) ? sign * (float32 + 1) : sign * float32;
 }
 
 static int qmi_sensor_pm_notify(struct notifier_block *nb,
@@ -276,8 +136,7 @@ static void qmi_ts_thresh_notify(struct work_struct *work)
 						struct qmi_sensor,
 						therm_notify_work);
 
-	of_thermal_handle_trip_temp(qmi_sens->dev, qmi_sens->tz_dev,
-				qmi_sens->last_reading);
+	thermal_zone_device_update(qmi_sens->tz_dev, THERMAL_TRIP_VIOLATED);
 };
 
 static void qmi_ts_update_temperature(struct qmi_ts_instance *ts,
@@ -302,7 +161,7 @@ static void qmi_ts_update_temperature(struct qmi_ts_instance *ts,
 		if (notify &&
 			((qmi_sens->high_thresh != INT_MAX &&
 			qmi_sens->last_reading >= qmi_sens->high_thresh) ||
-			(qmi_sens->low_thresh != INT_MIN &&
+			(qmi_sens->low_thresh != (-INT_MAX) &&
 			 qmi_sens->last_reading <= qmi_sens->low_thresh))) {
 			pr_debug("Sensor:%s Notify. temp:%d\n",
 					ind_msg->sensor_id.sensor_id,
@@ -349,7 +208,7 @@ static int qmi_ts_request(struct qmi_sensor *qmi_sens,
 	memset(&req, 0, sizeof(req));
 	memset(&resp, 0, sizeof(resp));
 
-	strlcpy(req.sensor_id.sensor_id, qmi_sens->qmi_name,
+	strscpy(req.sensor_id.sensor_id, qmi_sens->qmi_name,
 		QMI_TS_SENSOR_ID_LENGTH_MAX_V01);
 	req.seq_num = 0;
 	if (send_current_temp_report) {
@@ -362,7 +221,7 @@ static int qmi_ts_request(struct qmi_sensor *qmi_sens,
 		req.temp_threshold_high =
 			encode_qmi(qmi_sens->high_thresh);
 		req.temp_threshold_low_valid =
-			qmi_sens->low_thresh != INT_MIN;
+			qmi_sens->low_thresh != (-INT_MAX);
 		req.temp_threshold_low =
 			encode_qmi(qmi_sens->low_thresh);
 
@@ -414,9 +273,9 @@ qmi_send_exit:
 	return ret;
 }
 
-static int qmi_sensor_read(void *data, int *temp)
+static int qmi_sensor_read(struct thermal_zone_device *tz, int *temp)
 {
-	struct qmi_sensor *qmi_sens = (struct qmi_sensor *)data;
+	struct qmi_sensor *qmi_sens = (struct qmi_sensor *)tz->devdata;
 
 	if (qmi_sens->connection_active && !atomic_read(&in_suspend))
 		qmi_ts_request(qmi_sens, true);
@@ -425,9 +284,9 @@ static int qmi_sensor_read(void *data, int *temp)
 	return 0;
 }
 
-static int qmi_sensor_set_trips(void *data, int low, int high)
+static int qmi_sensor_set_trips(struct thermal_zone_device *tz, int low, int high)
 {
-	struct qmi_sensor *qmi_sens = (struct qmi_sensor *)data;
+	struct qmi_sensor *qmi_sens = (struct qmi_sensor *)tz->devdata;
 	int ret = 0;
 
 	if (qmi_sens->high_thresh == high &&
@@ -448,7 +307,7 @@ static int qmi_sensor_set_trips(void *data, int low, int high)
 	return ret;
 }
 
-static struct thermal_zone_of_device_ops qmi_sensor_ops = {
+static struct thermal_zone_device_ops qmi_sensor_ops = {
 	.get_temp = qmi_sensor_read,
 	.set_trips = qmi_sensor_set_trips,
 };
@@ -468,7 +327,7 @@ static int qmi_register_sensor_device(struct qmi_sensor *qmi_sens)
 {
 	int ret = 0;
 
-	qmi_sens->tz_dev = thermal_zone_of_sensor_register(
+	qmi_sens->tz_dev = devm_thermal_of_zone_register(
 				qmi_sens->dev,
 				qmi_sens->sens_type + qmi_sens->ts->inst_id,
 				qmi_sens, &qmi_sensor_ops);
@@ -480,6 +339,8 @@ static int qmi_register_sensor_device(struct qmi_sensor *qmi_sens)
 		qmi_sens->tz_dev = NULL;
 		return ret;
 	}
+	qti_update_tz_ops(qmi_sens->tz_dev, true);
+
 	pr_debug("Sensor register success for %s\n", qmi_sens->qmi_name);
 
 	return 0;
@@ -533,7 +394,7 @@ static int verify_sensor_and_register(struct qmi_ts_instance *ts)
 
 	for (i = 0; i < ts_resp->sensor_list_len; i++) {
 		struct qmi_sensor *qmi_sens = NULL;
-		pr_debug("QMI sensor:%s\n", ts_resp->sensor_list[i].sensor_id);
+
 		list_for_each_entry(qmi_sens, &ts->ts_sensor_list,
 					ts_node) {
 			if ((strncasecmp(qmi_sens->qmi_name,
@@ -665,10 +526,10 @@ static void qmi_ts_cleanup(void)
 		list_for_each_entry_safe(qmi_sens, c_next,
 			&ts->ts_sensor_list, ts_node) {
 			qmi_sens->connection_active = false;
-			if (qmi_sens->tz_dev)
-				thermal_zone_of_sensor_unregister(
-				qmi_sens->dev, qmi_sens->tz_dev);
-
+			if (qmi_sens->tz_dev) {
+				qti_update_tz_ops(qmi_sens->tz_dev, false);
+				qmi_sens->tz_dev = NULL;
+			}
 			list_del(&qmi_sens->ts_node);
 		}
 		qmi_handle_release(&ts->handle);
@@ -736,7 +597,7 @@ static int of_get_qmi_ts_platform_data(struct device *dev)
 			of_property_read_string_index(subsys_np,
 					"qcom,qmi-sensor-names", sens_idx,
 					&qmi_name);
-			strlcpy(qmi_sens->qmi_name, qmi_name,
+			strscpy(qmi_sens->qmi_name, qmi_name,
 						QMI_CLIENT_NAME_LENGTH);
 			/* Check for supported qmi sensors */
 			for (i = 0; i < QMI_TS_MAX_NR; i++) {
@@ -757,7 +618,7 @@ static int of_get_qmi_ts_platform_data(struct device *dev)
 			qmi_sens->dev = dev;
 			qmi_sens->last_reading = 0;
 			qmi_sens->high_thresh = INT_MAX;
-			qmi_sens->low_thresh = INT_MIN;
+			qmi_sens->low_thresh = -INT_MAX;
 			INIT_WORK(&qmi_sens->therm_notify_work,
 					qmi_ts_thresh_notify);
 			list_add(&qmi_sens->ts_node, &ts[idx].ts_sensor_list);
@@ -800,6 +661,8 @@ static int qmi_sens_device_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			dev_err(dev, "QMI[0x%x] handle init failed. err:%d\n",
 					ts->inst_id, ret);
+			ts_inst_cnt = idx;
+			ret = -EPROBE_DEFER;
 			goto probe_err;
 		}
 		ret = qmi_add_lookup(&ts->handle, TS_SERVICE_ID_V01,
@@ -807,6 +670,7 @@ static int qmi_sens_device_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			dev_err(dev, "QMI register failed for 0x%x, ret:%d\n",
 				ts->inst_id, ret);
+			ret = -EPROBE_DEFER;
 			goto probe_err;
 		}
 	}
@@ -819,12 +683,10 @@ probe_err:
 	return ret;
 }
 
-static int qmi_sens_device_remove(struct platform_device *pdev)
+static void qmi_sens_device_remove(struct platform_device *pdev)
 {
 	qmi_ts_cleanup();
 	unregister_pm_notifier(&qmi_sensor_pm_nb);
-
-	return 0;
 }
 
 static const struct of_device_id qmi_sens_device_match[] = {
@@ -842,4 +704,4 @@ static struct platform_driver qmi_sens_device_driver = {
 };
 
 module_platform_driver(qmi_sens_device_driver);
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

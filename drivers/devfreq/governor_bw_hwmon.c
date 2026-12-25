@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt) "bw-hwmon: " fmt
@@ -218,10 +219,10 @@ static int __bw_hwmon_sw_sample_end(struct bw_hwmon *hwmon)
 	node->wake = wake;
 	node->sampled = true;
 
-	trace_bw_hwmon_meas(dev_name(df->dev.parent),
-				mbps,
-				us,
-				wake);
+	//trace_bw_hwmon_meas(dev_name(df->dev.parent),
+	//			mbps,
+	//			us,
+	//			wake);
 
 	return wake;
 }
@@ -254,10 +255,10 @@ static int __bw_hwmon_hw_sample_end(struct bw_hwmon *hwmon)
 	node->wake = wake;
 	node->sampled = true;
 
-	trace_bw_hwmon_meas(dev_name(df->dev.parent),
-				mbps,
-				node->sample_ms * USEC_PER_MSEC,
-				wake);
+	//trace_bw_hwmon_meas(dev_name(df->dev.parent),
+	//			mbps,
+	//			node->sample_ms * USEC_PER_MSEC,
+	//			wake);
 
 	return 1;
 }
@@ -281,7 +282,7 @@ int bw_hwmon_sample_end(struct bw_hwmon *hwmon)
 
 	return wake;
 }
-EXPORT_SYMBOL(bw_hwmon_sample_end);
+EXPORT_SYMBOL_GPL(bw_hwmon_sample_end);
 
 static unsigned long to_mbps_zone(struct hwmon_node *node, unsigned long mbps)
 {
@@ -291,7 +292,7 @@ static unsigned long to_mbps_zone(struct hwmon_node *node, unsigned long mbps)
 		if (node->mbps_zones[i] >= mbps)
 			return node->mbps_zones[i];
 
-	return node->hw->df->max_freq;
+	return node->hw->df->scaling_max_freq;
 }
 
 #define MIN_MBPS	500UL
@@ -457,19 +458,19 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 		*ab = 0;
 
 	*freq = (new_bw * 100) / io_percent;
-	trace_bw_hwmon_update(dev_name(node->hw->df->dev.parent),
-				new_bw,
-				*freq,
-				hw->up_wake_mbps,
-				hw->down_wake_mbps);
+	//trace_bw_hwmon_update(dev_name(node->hw->df->dev.parent),
+	//			new_bw,
+	//			*freq,
+	//			hw->up_wake_mbps,
+	//			hw->down_wake_mbps);
 
-	trace_bw_hwmon_debug(dev_name(node->hw->df->dev.parent),
-				req_mbps,
-				meas_mbps_zone,
-				node->hist_max_mbps,
-				node->hist_mem,
-				node->hyst_mbps,
-				node->hyst_en);
+	//trace_bw_hwmon_debug(dev_name(node->hw->df->dev.parent),
+	//			req_mbps,
+	//			meas_mbps_zone,
+	//			node->hist_max_mbps,
+	//			node->hist_mem,
+	//			node->hyst_mbps,
+	//			node->hyst_en);
 	return req_mbps;
 }
 
@@ -526,7 +527,7 @@ int update_bw_hwmon(struct bw_hwmon *hwmon)
 
 	return 0;
 }
-EXPORT_SYMBOL(update_bw_hwmon);
+EXPORT_SYMBOL_GPL(update_bw_hwmon);
 
 static int start_monitor(struct devfreq *df, bool init)
 {
@@ -622,7 +623,6 @@ static int gov_start(struct devfreq *df)
 	}
 
 	mutex_lock(&df->lock);
-	df->min_freq = df->max_freq;
 	update_devfreq(df);
 	mutex_unlock(&df->lock);
 
@@ -888,7 +888,7 @@ static int devfreq_bw_hwmon_ev_handler(struct devfreq *df,
 		dev_dbg(df->dev.parent,
 			"Disabled dev BW HW monitor governor\n");
 		break;
-	case DEVFREQ_GOV_INTERVAL:
+	case DEVFREQ_GOV_UPDATE_INTERVAL:
 		node = df->data;
 		sample_ms = *(unsigned int *)data;
 		if (sample_ms < node->sample_ms) {
@@ -906,7 +906,7 @@ static int devfreq_bw_hwmon_ev_handler(struct devfreq *df,
 		 */
 		hw = node->hw;
 		hw->suspend_hwmon(hw);
-		devfreq_interval_update(df, &sample_ms);
+		devfreq_update_interval(df, &sample_ms);
 		ret = hw->resume_hwmon(hw);
 		if (ret < 0) {
 			dev_err(df->dev.parent,
@@ -948,7 +948,8 @@ out:
 
 static struct devfreq_governor devfreq_gov_bw_hwmon = {
 	.name = "bw_hwmon",
-	.immutable = 1,
+	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL,
+	.flags = DEVFREQ_GOV_FLAG_IMMUTABLE,
 	.get_target_freq = devfreq_bw_hwmon_get_freq,
 	.event_handler = devfreq_bw_hwmon_ev_handler,
 };
@@ -1007,6 +1008,7 @@ int register_bw_hwmon(struct device *dev, struct bw_hwmon *hwmon)
 
 	if (hwmon->gov) {
 		ret = devfreq_add_governor(hwmon->gov);
+		dev_err(dev, "BW HWmon governor name %s\n", hwmon->gov->name);
 	} else {
 		mutex_lock(&state_lock);
 		if (!use_cnt)
@@ -1014,16 +1016,17 @@ int register_bw_hwmon(struct device *dev, struct bw_hwmon *hwmon)
 		if (!ret)
 			use_cnt++;
 		mutex_unlock(&state_lock);
+		dev_err(dev, "BW HWmon governor name %s\n", devfreq_gov_bw_hwmon.name);
 	}
 
 	if (!ret)
-		dev_dbg(dev, "BW HWmon governor registered.\n");
+		dev_err(dev, "BW HWmon governor registered.\n");
 	else
 		dev_err(dev, "BW HWmon governor registration failed!\n");
 
 	return ret;
 }
-EXPORT_SYMBOL(register_bw_hwmon);
+EXPORT_SYMBOL_GPL(register_bw_hwmon);
 
 MODULE_DESCRIPTION("HW monitor based dev DDR bandwidth voting driver");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

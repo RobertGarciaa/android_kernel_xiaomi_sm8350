@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  */
 
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic.h>
-#include <drm/mi_disp_notifier.h>
+#include <drm/drm_edid.h>
 
 #include "msm_kms.h"
 #include "sde_connector.h"
 #include "dsi_drm.h"
 #include "sde_trace.h"
 #include "sde_dbg.h"
-#include "mi_dsi_display.h"
+#include "msm_drv.h"
+#include "sde_encoder.h"
 
 #define to_dsi_bridge(x)     container_of((x), struct dsi_bridge, base)
 #define to_dsi_state(x)      container_of((x), struct dsi_connector_state, base)
@@ -52,12 +53,19 @@ static void convert_to_dsi_mode(const struct drm_display_mode *drm_mode,
 	dsi_mode->timing.v_front_porch = drm_mode->vsync_start -
 					 drm_mode->vdisplay;
 
-	dsi_mode->timing.refresh_rate = drm_mode->vrefresh;
+	dsi_mode->timing.refresh_rate = drm_mode_vrefresh(drm_mode);
 
-	dsi_mode->pixel_clk_khz = drm_mode->clock;
+	dsi_mode->timing.h_sync_polarity =
+			!!(drm_mode->flags & DRM_MODE_FLAG_PHSYNC);
+	dsi_mode->timing.v_sync_polarity =
+			!!(drm_mode->flags & DRM_MODE_FLAG_PVSYNC);
+}
 
+static void msm_parse_mode_priv_info(const struct msm_display_mode *msm_mode,
+				struct dsi_display_mode *dsi_mode)
+{
 	dsi_mode->priv_info =
-		(struct dsi_display_mode_priv_info *)drm_mode->private;
+		(struct dsi_display_mode_priv_info *)msm_mode->private;
 
 	if (dsi_mode->priv_info) {
 		dsi_mode->timing.dsc_enabled = dsi_mode->priv_info->dsc_enabled;
@@ -65,38 +73,41 @@ static void convert_to_dsi_mode(const struct drm_display_mode *drm_mode,
 		dsi_mode->timing.vdc_enabled = dsi_mode->priv_info->vdc_enabled;
 		dsi_mode->timing.vdc = &dsi_mode->priv_info->vdc;
 		dsi_mode->timing.pclk_scale = dsi_mode->priv_info->pclk_scale;
+		dsi_mode->timing.clk_rate_hz = dsi_mode->priv_info->clk_rate_hz;
 	}
 
-	if (msm_is_mode_seamless(drm_mode))
+	if (msm_is_mode_seamless(msm_mode))
 		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_SEAMLESS;
-	if (msm_is_mode_dynamic_fps(drm_mode))
+	if (msm_is_mode_dynamic_fps(msm_mode))
 		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_DFPS;
-	if (msm_needs_vblank_pre_modeset(drm_mode))
+	if (msm_needs_vblank_pre_modeset(msm_mode))
 		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_VBLANK_PRE_MODESET;
-	if (msm_is_mode_seamless_dms(drm_mode))
+	if (msm_is_mode_seamless_dms(msm_mode))
 		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_DMS;
-	if (msm_is_mode_seamless_vrr(drm_mode))
+	if (msm_is_mode_seamless_vrr(msm_mode))
 		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_VRR;
-	if (msm_is_mode_seamless_poms(drm_mode))
-		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_POMS;
-	if (msm_is_mode_seamless_dyn_clk(drm_mode))
+	if (msm_is_mode_seamless_poms_to_vid(msm_mode))
+		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_POMS_TO_VID;
+	if (msm_is_mode_seamless_poms_to_cmd(msm_mode))
+		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_POMS_TO_CMD;
+	if (msm_is_mode_seamless_dyn_clk(msm_mode))
 		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_DYN_CLK;
-
-	dsi_mode->timing.h_sync_polarity =
-			!!(drm_mode->flags & DRM_MODE_FLAG_PHSYNC);
-	dsi_mode->timing.v_sync_polarity =
-			!!(drm_mode->flags & DRM_MODE_FLAG_PVSYNC);
-
-	if (drm_mode->flags & DRM_MODE_FLAG_VID_MODE_PANEL)
-		dsi_mode->panel_mode = DSI_OP_VIDEO_MODE;
-	if (drm_mode->flags & DRM_MODE_FLAG_CMD_MODE_PANEL)
-		dsi_mode->panel_mode = DSI_OP_CMD_MODE;
+	if (msm_is_mode_bpp_switch(msm_mode))
+		dsi_mode->dsi_mode_flags |= DSI_MODE_FLAG_NONDSC_BPP_SWITCH;
 }
 
 void dsi_convert_to_drm_mode(const struct dsi_display_mode *dsi_mode,
 				struct drm_display_mode *drm_mode)
 {
-	bool video_mode = (dsi_mode->panel_mode == DSI_OP_VIDEO_MODE);
+	char *panel_caps = "vid";
+
+	if ((dsi_mode->panel_mode_caps & DSI_OP_VIDEO_MODE) &&
+		(dsi_mode->panel_mode_caps & DSI_OP_CMD_MODE))
+		panel_caps = "vid_cmd";
+	else if (dsi_mode->panel_mode_caps & DSI_OP_VIDEO_MODE)
+		panel_caps = "vid";
+	else if (dsi_mode->panel_mode_caps & DSI_OP_CMD_MODE)
+		panel_caps = "cmd";
 
 	memset(drm_mode, 0, sizeof(*drm_mode));
 
@@ -115,44 +126,49 @@ void dsi_convert_to_drm_mode(const struct dsi_display_mode *dsi_mode,
 			      dsi_mode->timing.v_sync_width;
 	drm_mode->vtotal = drm_mode->vsync_end + dsi_mode->timing.v_back_porch;
 
-	drm_mode->vrefresh = dsi_mode->timing.refresh_rate;
-	drm_mode->clock = dsi_mode->pixel_clk_khz;
-
-	drm_mode->private = (int *)dsi_mode->priv_info;
-
-	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_SEAMLESS)
-		drm_mode->flags |= DRM_MODE_FLAG_SEAMLESS;
-	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_DFPS)
-		drm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_DYNAMIC_FPS;
-	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_VBLANK_PRE_MODESET)
-		drm_mode->private_flags |= MSM_MODE_FLAG_VBLANK_PRE_MODESET;
-	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_DMS)
-		drm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_DMS;
-	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_VRR)
-		drm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_VRR;
-	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_POMS)
-		drm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_POMS;
-	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK)
-		drm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_DYN_CLK;
+	drm_mode->clock = drm_mode->htotal * drm_mode->vtotal * dsi_mode->timing.refresh_rate;
+	drm_mode->clock /= 1000;
 
 	if (dsi_mode->timing.h_sync_polarity)
 		drm_mode->flags |= DRM_MODE_FLAG_PHSYNC;
 	if (dsi_mode->timing.v_sync_polarity)
 		drm_mode->flags |= DRM_MODE_FLAG_PVSYNC;
 
-	if (dsi_mode->panel_mode == DSI_OP_VIDEO_MODE)
-		drm_mode->flags |= DRM_MODE_FLAG_VID_MODE_PANEL;
-	if (dsi_mode->panel_mode == DSI_OP_CMD_MODE)
-		drm_mode->flags |= DRM_MODE_FLAG_CMD_MODE_PANEL;
-
 	/* set mode name */
-	snprintf(drm_mode->name, DRM_DISPLAY_MODE_LEN, "%dx%dx%dx%d%s",
+	snprintf(drm_mode->name, DRM_DISPLAY_MODE_LEN, "%dx%dx%d%s",
 			drm_mode->hdisplay, drm_mode->vdisplay,
-			drm_mode->vrefresh, drm_mode->clock,
-			video_mode ? "vid" : "cmd");
+			drm_mode_vrefresh(drm_mode), panel_caps);
 }
 
-static int dsi_bridge_attach(struct drm_bridge *bridge)
+static void dsi_convert_to_msm_mode(const struct dsi_display_mode *dsi_mode,
+				struct msm_display_mode *msm_mode)
+{
+	msm_mode->private_flags = 0;
+	msm_mode->private = (int *)dsi_mode->priv_info;
+
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_SEAMLESS)
+		msm_mode->private_flags |= DRM_MODE_FLAG_SEAMLESS;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_DFPS)
+		msm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_DYNAMIC_FPS;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_VBLANK_PRE_MODESET)
+		msm_mode->private_flags |= MSM_MODE_FLAG_VBLANK_PRE_MODESET;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_DMS)
+		msm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_DMS;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_VRR)
+		msm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_VRR;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_POMS_TO_VID)
+		msm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_POMS_VID;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_POMS_TO_CMD)
+		msm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_POMS_CMD;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK)
+		msm_mode->private_flags |= MSM_MODE_FLAG_SEAMLESS_DYN_CLK;
+	if (dsi_mode->dsi_mode_flags & DSI_MODE_FLAG_NONDSC_BPP_SWITCH)
+		msm_mode->private_flags |= MSM_MODE_FLAG_NONDSC_BPP_SWITCH;
+}
+
+static int dsi_bridge_attach(struct drm_bridge *bridge,
+			struct drm_encoder *encoder,
+			enum drm_bridge_attach_flags flags)
 {
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 
@@ -171,8 +187,6 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	int rc = 0;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
-	struct mi_disp_notifier notify_data;
-	int power_mode = 0;
 
 	if (!bridge) {
 		DSI_ERR("Invalid params\n");
@@ -186,11 +200,6 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 
 	if (bridge->encoder->crtc->state->active_changed)
 		atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
-
-	power_mode = sde_connector_get_lp(c_bridge->display->drm_conn);
-	notify_data.data = &power_mode;
-	notify_data.disp_id = mi_get_disp_id(c_bridge->display);
-	mi_disp_notifier_call_chain(MI_DISP_DPMS_EARLY_EVENT, &notify_data);
 
 	/* By this point mode should have been validated through mode_fixup */
 	rc = dsi_display_set_mode(c_bridge->display,
@@ -225,8 +234,6 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 				c_bridge->id, rc);
 		(void)dsi_display_unprepare(c_bridge->display);
 	}
-
-	mi_disp_notifier_call_chain(MI_DISP_DPMS_EVENT, &notify_data);
 	SDE_ATRACE_END("dsi_display_enable");
 
 	rc = dsi_display_splash_res_cleanup(c_bridge->display);
@@ -264,17 +271,19 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
 
 	if (display && display->drm_conn) {
 		sde_connector_helper_bridge_enable(display->drm_conn);
-		if (c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS)
+		if (display->poms_pending) {
+			display->poms_pending = false;
 			sde_connector_schedule_status_work(display->drm_conn,
 				true);
+		}
 	}
 }
 
 static void dsi_bridge_disable(struct drm_bridge *bridge)
 {
 	int rc = 0;
-	int private_flags;
 	struct dsi_display *display;
+	struct sde_connector_state *conn_state;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 
 	if (!bridge) {
@@ -282,15 +291,19 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 		return;
 	}
 	display = c_bridge->display;
-	private_flags =
-		bridge->encoder->crtc->state->adjusted_mode.private_flags;
 
 	if (display)
 		display->enabled = false;
 
 	if (display && display->drm_conn) {
-		display->poms_pending =
-			private_flags & MSM_MODE_FLAG_SEAMLESS_POMS;
+		conn_state = to_sde_connector_state(display->drm_conn->state);
+		if (!conn_state) {
+			DSI_ERR("invalid params\n");
+			return;
+		}
+
+		display->poms_pending = msm_is_mode_seamless_poms(
+						&conn_state->msm_mode);
 
 		sde_connector_helper_bridge_disable(display->drm_conn);
 	}
@@ -305,24 +318,15 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 {
 	int rc = 0;
+	struct dsi_display *display;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
-	struct mi_disp_notifier notify_data;
-	int power_mode = 0;
 
 	if (!bridge) {
 		DSI_ERR("Invalid params\n");
 		return;
 	}
 
-	if (!c_bridge || !c_bridge->display || !c_bridge->display->panel) {
-		DSI_ERR("Incorrect bridge details\n");
-		return;
-	}
-
-	power_mode = sde_connector_get_lp(c_bridge->display->drm_conn);
-	notify_data.data = &power_mode;
-	notify_data.disp_id = mi_get_disp_id(c_bridge->display);
-	mi_disp_notifier_call_chain(MI_DISP_DPMS_EARLY_EVENT, &notify_data);
+	display = c_bridge->display;
 
 	SDE_ATRACE_BEGIN("dsi_bridge_post_disable");
 	SDE_ATRACE_BEGIN("dsi_display_disable");
@@ -335,6 +339,9 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 	}
 	SDE_ATRACE_END("dsi_display_disable");
 
+	if (display && display->drm_conn)
+		sde_connector_helper_bridge_post_disable(display->drm_conn);
+
 	rc = dsi_display_unprepare(c_bridge->display);
 	if (rc) {
 		DSI_ERR("[%d] DSI display unprepare failed, rc=%d\n",
@@ -342,8 +349,6 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		SDE_ATRACE_END("dsi_bridge_post_disable");
 		return;
 	}
-
-	mi_disp_notifier_call_chain(MI_DISP_DPMS_EVENT, &notify_data);
 	SDE_ATRACE_END("dsi_bridge_post_disable");
 }
 
@@ -351,21 +356,127 @@ static void dsi_bridge_mode_set(struct drm_bridge *bridge,
 				const struct drm_display_mode *mode,
 				const struct drm_display_mode *adjusted_mode)
 {
-	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+	int rc = 0;
+	struct dsi_bridge *c_bridge = NULL;
+	struct dsi_display *display;
+	struct drm_connector *conn;
+	struct sde_connector_state *conn_state;
 
 	if (!bridge || !mode || !adjusted_mode) {
 		DSI_ERR("Invalid params\n");
 		return;
 	}
 
+	c_bridge = to_dsi_bridge(bridge);
+	if (!c_bridge) {
+		DSI_ERR("invalid dsi bridge\n");
+		return;
+	}
+
+	display = c_bridge->display;
+	if (!display || !display->drm_conn || !display->drm_conn->state) {
+		DSI_ERR("invalid display\n");
+		return;
+	}
+
 	memset(&(c_bridge->dsi_mode), 0x0, sizeof(struct dsi_display_mode));
 	convert_to_dsi_mode(adjusted_mode, &(c_bridge->dsi_mode));
+	conn = sde_encoder_get_connector(bridge->dev, bridge->encoder);
+	if (!conn)
+		return;
 
-	/* restore bit_clk_rate also for dynamic clk use cases */
-	c_bridge->dsi_mode.timing.clk_rate_hz =
-		dsi_drm_find_bit_clk_rate(c_bridge->display, adjusted_mode);
+	conn_state = to_sde_connector_state(conn->state);
+	if (!conn_state) {
+		DSI_ERR("invalid connector state\n");
+		return;
+	}
+
+	msm_parse_mode_priv_info(&conn_state->msm_mode,
+					&(c_bridge->dsi_mode));
+
+	rc = dsi_display_restore_bit_clk(display, &c_bridge->dsi_mode);
+	if (rc) {
+		DSI_ERR("[%s] bit clk rate cannot be restored\n", display->name);
+		return;
+	}
 
 	DSI_DEBUG("clk_rate: %llu\n", c_bridge->dsi_mode.timing.clk_rate_hz);
+}
+
+static bool _dsi_bridge_mode_validate_and_fixup(struct drm_bridge *bridge,
+		struct drm_crtc_state *crtc_state, struct dsi_display *display,
+		struct dsi_display_mode *adj_mode)
+{
+	int rc = 0;
+	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+	struct dsi_display_mode cur_dsi_mode;
+	struct sde_connector_state *old_conn_state;
+	struct drm_display_mode *cur_mode;
+
+	if (!bridge->encoder || !bridge->encoder->crtc || !crtc_state->crtc)
+		return 0;
+
+	cur_mode = &crtc_state->crtc->state->mode;
+	old_conn_state = to_sde_connector_state(display->drm_conn->state);
+
+	convert_to_dsi_mode(cur_mode, &cur_dsi_mode);
+	msm_parse_mode_priv_info(&old_conn_state->msm_mode, &cur_dsi_mode);
+	cur_dsi_mode.pixel_format_caps = display->panel->host_config.dst_format;
+
+	if (cur_dsi_mode.priv_info) {
+		// in TUI, sometimes msm_mode->private == NULL
+		rc = dsi_display_restore_bit_clk(display, &cur_dsi_mode);
+		if (rc) {
+			DSI_WARN("couldn't restore dsi bit clk");
+			return rc;
+		}
+	}
+
+	rc = dsi_display_validate_mode_change(c_bridge->display, &cur_dsi_mode, adj_mode);
+	if (rc) {
+		DSI_ERR("[%s] seamless mode mismatch failure rc=%d\n", c_bridge->display->name, rc);
+		return rc;
+	}
+
+	/* No DMS/VRR when drm pipeline is changing */
+	if (!dsi_display_mode_match(&cur_dsi_mode, adj_mode,
+		DSI_MODE_MATCH_FULL_TIMINGS) &&
+		(!(adj_mode->dsi_mode_flags & DSI_MODE_FLAG_VRR)) &&
+		(!(adj_mode->dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK)) &&
+		(!(adj_mode->dsi_mode_flags & DSI_MODE_FLAG_POMS_TO_VID)) &&
+		(!(adj_mode->dsi_mode_flags & DSI_MODE_FLAG_POMS_TO_CMD)) &&
+		(!crtc_state->active_changed ||
+		 display->is_cont_splash_enabled)) {
+		adj_mode->dsi_mode_flags |= DSI_MODE_FLAG_DMS;
+
+		SDE_EVT32(SDE_EVTLOG_FUNC_CASE2,
+			adj_mode->timing.h_active,
+			adj_mode->timing.v_active,
+			adj_mode->timing.refresh_rate,
+			adj_mode->pixel_clk_khz,
+			adj_mode->panel_mode_caps);
+	}
+
+	/*
+	 * DMS Flag if set during active changed condition cannot be
+	 * treated as seamless. Hence, removing DMS flag in such cases.
+	 */
+	if ((adj_mode->dsi_mode_flags & DSI_MODE_FLAG_DMS) &&
+			crtc_state->active_changed) {
+		DSI_INFO("removing DMS flag splash:%d flags:0x%x\n",
+				display->is_cont_splash_enabled, adj_mode->dsi_mode_flags);
+		adj_mode->dsi_mode_flags &= ~DSI_MODE_FLAG_DMS;
+	}
+
+	if (!dsi_display_mode_match(&cur_dsi_mode, adj_mode,
+			DSI_MODE_MATCH_ACTIVE_TIMINGS) &&
+			(adj_mode->dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK)) {
+		adj_mode->dsi_mode_flags &= ~DSI_MODE_FLAG_DYN_CLK;
+		DSI_ERR("DMS and dyn clk not supported in same commit\n");
+		return false;
+	}
+
+	return rc;
 }
 
 static bool dsi_bridge_mode_fixup(struct drm_bridge *bridge,
@@ -375,19 +486,30 @@ static bool dsi_bridge_mode_fixup(struct drm_bridge *bridge,
 	int rc = 0;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 	struct dsi_display *display;
-	struct dsi_display_mode dsi_mode, cur_dsi_mode, *panel_dsi_mode;
+	struct dsi_display_mode dsi_mode, *panel_dsi_mode;
 	struct drm_crtc_state *crtc_state;
+	struct drm_connector_state *drm_conn_state;
+	struct sde_connector_state *conn_state;
+	struct msm_sub_mode new_sub_mode;
 
 	crtc_state = container_of(mode, struct drm_crtc_state, mode);
 
 	if (!bridge || !mode || !adjusted_mode) {
-		DSI_ERR("Invalid params\n");
+		DSI_ERR("invalid params\n");
 		return false;
 	}
 
 	display = c_bridge->display;
-	if (!display) {
-		DSI_ERR("Invalid params\n");
+	if (!display || !display->drm_conn || !display->drm_conn->state) {
+		DSI_ERR("invalid params\n");
+		return false;
+	}
+
+	drm_conn_state = drm_atomic_get_new_connector_state(crtc_state->state,
+				display->drm_conn);
+	conn_state = to_sde_connector_state(drm_conn_state);
+	if (!conn_state) {
+		DSI_ERR("invalid params\n");
 		return false;
 	}
 
@@ -397,26 +519,46 @@ static bool dsi_bridge_mode_fixup(struct drm_bridge *bridge,
 	 */
 	if (display->panel && !display->panel->num_timing_nodes) {
 		*adjusted_mode = *mode;
-		adjusted_mode->private = (int *)&default_priv_info;
-		adjusted_mode->private_flags = 0;
+		conn_state->msm_mode.base = adjusted_mode;
+		conn_state->msm_mode.private = (int *)&default_priv_info;
+		conn_state->msm_mode.private_flags = 0;
 		return true;
 	}
 
 	convert_to_dsi_mode(mode, &dsi_mode);
-
+	msm_parse_mode_priv_info(&conn_state->msm_mode, &dsi_mode);
+	new_sub_mode.dsc_mode = sde_connector_get_property(drm_conn_state,
+				CONNECTOR_PROP_DSC_MODE);
+	new_sub_mode.pixel_format_mode = sde_connector_get_property(drm_conn_state,
+				CONNECTOR_PROP_BPP_MODE);
 	/*
 	 * retrieve dsi mode from dsi driver's cache since not safe to take
 	 * the drm mode config mutex in all paths
 	 */
-	rc = dsi_display_find_mode(display, &dsi_mode, &panel_dsi_mode);
+	rc = dsi_display_find_mode(display, &dsi_mode, &new_sub_mode,
+						&panel_dsi_mode);
 	if (rc)
 		return rc;
 
 	/* propagate the private info to the adjusted_mode derived dsi mode */
 	dsi_mode.priv_info = panel_dsi_mode->priv_info;
 	dsi_mode.dsi_mode_flags = panel_dsi_mode->dsi_mode_flags;
+	dsi_mode.panel_mode_caps = panel_dsi_mode->panel_mode_caps;
+	dsi_mode.pixel_format_caps = panel_dsi_mode->pixel_format_caps;
 	dsi_mode.timing.dsc_enabled = dsi_mode.priv_info->dsc_enabled;
 	dsi_mode.timing.dsc = &dsi_mode.priv_info->dsc;
+
+	rc = dsi_display_restore_bit_clk(display, &dsi_mode);
+	if (rc) {
+		DSI_ERR("[%s] bit clk rate cannot be restored\n", display->name);
+		return false;
+	}
+
+	rc = dsi_display_update_dyn_bit_clk(display, &dsi_mode);
+	if (rc) {
+		DSI_ERR("[%s] failed to update bit clock\n", display->name);
+		return false;
+	}
 
 	rc = dsi_display_validate_mode(c_bridge->display, &dsi_mode,
 			DSI_VALIDATE_FLAG_ALLOW_ADJUST);
@@ -425,59 +567,18 @@ static bool dsi_bridge_mode_fixup(struct drm_bridge *bridge,
 		return false;
 	}
 
-	if (bridge->encoder && bridge->encoder->crtc &&
-			crtc_state->crtc) {
-		const struct drm_display_mode *cur_mode =
-				&crtc_state->crtc->state->mode;
-		convert_to_dsi_mode(cur_mode, &cur_dsi_mode);
-		cur_dsi_mode.timing.dsc_enabled =
-				dsi_mode.priv_info->dsc_enabled;
-		cur_dsi_mode.timing.dsc = &dsi_mode.priv_info->dsc;
-		rc = dsi_display_validate_mode_change(c_bridge->display,
-					&cur_dsi_mode, &dsi_mode);
-		if (rc) {
-			DSI_ERR("[%s] seamless mode mismatch failure rc=%d\n",
-				c_bridge->display->name, rc);
-			return false;
-		}
-
-		/* No panel mode switch when drm pipeline is changing */
-		if ((dsi_mode.panel_mode != cur_dsi_mode.panel_mode) &&
-			(!(dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR)) &&
-			(crtc_state->enable ==
-				crtc_state->crtc->state->enable)) {
-			dsi_mode.dsi_mode_flags |= DSI_MODE_FLAG_POMS;
-
-			SDE_EVT32(SDE_EVTLOG_FUNC_CASE1,
-				dsi_mode.timing.h_active,
-				dsi_mode.timing.v_active,
-				dsi_mode.timing.refresh_rate,
-				dsi_mode.pixel_clk_khz,
-				dsi_mode.panel_mode);
-		}
-		/* No DMS/VRR when drm pipeline is changing */
-		if (!drm_mode_equal(cur_mode, adjusted_mode) &&
-			(!(dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR)) &&
-			(!(dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS)) &&
-			(!(dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK)) &&
-			(!crtc_state->active_changed ||
-			 display->is_cont_splash_enabled)) {
-			dsi_mode.dsi_mode_flags |= DSI_MODE_FLAG_DMS;
-
-			SDE_EVT32(SDE_EVTLOG_FUNC_CASE2,
-				dsi_mode.timing.h_active,
-				dsi_mode.timing.v_active,
-				dsi_mode.timing.refresh_rate,
-				dsi_mode.pixel_clk_khz,
-				dsi_mode.panel_mode);
-		}
+	rc = _dsi_bridge_mode_validate_and_fixup(bridge, crtc_state, display, &dsi_mode);
+	if (rc) {
+		DSI_ERR("[%s] failed to validate dsi bridge mode.\n", display->name);
+		return false;
 	}
 
 	/* Reject seamless transition when active changed */
 	if (crtc_state->active_changed &&
-			((dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR) ||
-			 (dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS) ||
-			 (dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK))) {
+		((dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR) ||
+		(dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK) ||
+		(dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS_TO_VID) ||
+		(dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_POMS_TO_CMD))) {
 		DSI_INFO("seamless upon active changed 0x%x %d\n",
 			dsi_mode.dsi_mode_flags, crtc_state->active_changed);
 		return false;
@@ -485,7 +586,7 @@ static bool dsi_bridge_mode_fixup(struct drm_bridge *bridge,
 
 	/* convert back to drm mode, propagating the private info & flags */
 	dsi_convert_to_drm_mode(&dsi_mode, adjusted_mode);
-
+	dsi_convert_to_msm_mode(&dsi_mode, &conn_state->msm_mode);
 	return true;
 }
 
@@ -511,33 +612,6 @@ u32 dsi_drm_get_dfps_maxfps(void *display)
 	return dfps_maxfps;
 }
 
-u64 dsi_drm_find_bit_clk_rate(void *display,
-			      const struct drm_display_mode *drm_mode)
-{
-	int i = 0, count = 0;
-	struct dsi_display *dsi_display = display;
-	struct dsi_display_mode *dsi_mode;
-	u64 bit_clk_rate = 0;
-
-	if (!dsi_display || !drm_mode)
-		return 0;
-
-	dsi_display_get_mode_count(dsi_display, &count);
-
-	for (i = 0; i < count; i++) {
-		dsi_mode = &dsi_display->modes[i];
-		if ((dsi_mode->timing.v_active == drm_mode->vdisplay) &&
-		    (dsi_mode->timing.h_active == drm_mode->hdisplay) &&
-		    (dsi_mode->pixel_clk_khz == drm_mode->clock) &&
-		    (dsi_mode->timing.refresh_rate == drm_mode->vrefresh)) {
-			bit_clk_rate = dsi_mode->timing.clk_rate_hz;
-			break;
-		}
-	}
-
-	return bit_clk_rate;
-}
-
 int dsi_conn_get_lm_from_mode(void *display, const struct drm_display_mode *drm_mode)
 {
 	struct dsi_display *dsi_display = display;
@@ -551,7 +625,7 @@ int dsi_conn_get_lm_from_mode(void *display, const struct drm_display_mode *drm_
 
 	convert_to_dsi_mode(drm_mode, &dsi_mode);
 
-	rc = dsi_display_find_mode(dsi_display, &dsi_mode, &panel_dsi_mode);
+	rc = dsi_display_find_mode(dsi_display, &dsi_mode, NULL, &panel_dsi_mode);
 	if (rc) {
 		DSI_ERR("mode not found %d\n", rc);
 		drm_mode_debug_printmodeline(drm_mode);
@@ -563,64 +637,97 @@ int dsi_conn_get_lm_from_mode(void *display, const struct drm_display_mode *drm_
 
 int dsi_conn_get_mode_info(struct drm_connector *connector,
 		const struct drm_display_mode *drm_mode,
+		struct msm_sub_mode *sub_mode,
 		struct msm_mode_info *mode_info,
 		void *display, const struct msm_resource_caps_info *avail_res)
 {
-	struct dsi_display_mode dsi_mode;
+	struct dsi_display_mode partial_dsi_mode, *dsi_mode = NULL;
 	struct dsi_mode_info *timing;
-	int src_bpp, tar_bpp;
+	int src_bpp, tar_bpp, rc = 0;
+	struct dsi_display *dsi_display = (struct dsi_display *) display;
 
 	if (!drm_mode || !mode_info)
 		return -EINVAL;
 
-	convert_to_dsi_mode(drm_mode, &dsi_mode);
-
-	if (!dsi_mode.priv_info)
+	convert_to_dsi_mode(drm_mode, &partial_dsi_mode);
+	rc = dsi_display_find_mode(dsi_display, &partial_dsi_mode, sub_mode, &dsi_mode);
+	if (rc || !dsi_mode->priv_info || !dsi_display || !dsi_display->panel)
 		return -EINVAL;
 
 	memset(mode_info, 0, sizeof(*mode_info));
 
-	timing = &dsi_mode.timing;
-	mode_info->frame_rate = dsi_mode.timing.refresh_rate;
+	timing = &dsi_mode->timing;
+	mode_info->frame_rate = dsi_mode->timing.refresh_rate;
 	mode_info->vtotal = DSI_V_TOTAL(timing);
-	mode_info->prefill_lines = dsi_mode.priv_info->panel_prefill_lines;
-	mode_info->jitter_numer = dsi_mode.priv_info->panel_jitter_numer;
-	mode_info->jitter_denom = dsi_mode.priv_info->panel_jitter_denom;
-	mode_info->clk_rate = dsi_drm_find_bit_clk_rate(display, drm_mode);
+	mode_info->prefill_lines = dsi_mode->priv_info->panel_prefill_lines;
+	mode_info->jitter_numer = dsi_mode->priv_info->panel_jitter_numer;
+	mode_info->jitter_denom = dsi_mode->priv_info->panel_jitter_denom;
 	mode_info->dfps_maxfps = dsi_drm_get_dfps_maxfps(display);
-	mode_info->mdp_transfer_time_us =
-		dsi_mode.priv_info->mdp_transfer_time_us;
+	mode_info->panel_mode_caps = dsi_mode->panel_mode_caps;
+	mode_info->bpp = dsi_mode->bpp;
+	mode_info->pixel_format_caps = dsi_mode->pixel_format_caps;
+	mode_info->mdp_transfer_time_us = dsi_mode->priv_info->mdp_transfer_time_us;
+	mode_info->mdp_transfer_time_us_min = dsi_mode->priv_info->mdp_transfer_time_us_min;
+	mode_info->mdp_transfer_time_us_max = dsi_mode->priv_info->mdp_transfer_time_us_max;
+	mode_info->disable_rsc_solver = dsi_mode->priv_info->disable_rsc_solver;
+	mode_info->qsync_min_fps = dsi_mode->timing.qsync_min_fps;
+	mode_info->avr_step_fps = dsi_mode->timing.avr_step_fps;
+	mode_info->wd_jitter = dsi_mode->priv_info->wd_jitter;
 
-	memcpy(&mode_info->topology, &dsi_mode.priv_info->topology,
+	mode_info->vpadding = dsi_display->panel->host_config.vpadding;
+	if (mode_info->vpadding < drm_mode->vdisplay) {
+		mode_info->vpadding = 0;
+		dsi_display->panel->host_config.line_insertion_enable = 0;
+	}
+
+	memcpy(&mode_info->topology, &dsi_mode->priv_info->topology,
 			sizeof(struct msm_display_topology));
 
-	if (dsi_mode.priv_info->dsc_enabled) {
+	if (dsi_mode->priv_info->bit_clk_list.count) {
+		struct msm_dyn_clk_list *dyn_clk_list = &mode_info->dyn_clk_list;
+
+		dyn_clk_list->rates = dsi_mode->priv_info->bit_clk_list.rates;
+		dyn_clk_list->count = dsi_mode->priv_info->bit_clk_list.count;
+		dyn_clk_list->type = dsi_display->panel->dyn_clk_caps.type;
+		dyn_clk_list->front_porches = dsi_mode->priv_info->bit_clk_list.front_porches;
+		dyn_clk_list->pixel_clks_khz = dsi_mode->priv_info->bit_clk_list.pixel_clks_khz;
+
+		rc = dsi_display_restore_bit_clk(dsi_display, dsi_mode);
+		if (rc) {
+			DSI_ERR("[%s] bit clk rate cannot be restored\n", dsi_display->name);
+			return rc;
+		}
+	}
+
+	mode_info->clk_rate = dsi_mode->timing.clk_rate_hz;
+
+	if (dsi_mode->priv_info->dsc_enabled) {
 		mode_info->comp_info.comp_type = MSM_DISPLAY_COMPRESSION_DSC;
 		mode_info->topology.comp_type = MSM_DISPLAY_COMPRESSION_DSC;
-		memcpy(&mode_info->comp_info.dsc_info, &dsi_mode.priv_info->dsc,
-			sizeof(dsi_mode.priv_info->dsc));
-	} else if (dsi_mode.priv_info->vdc_enabled) {
+		memcpy(&mode_info->comp_info.dsc_info, &dsi_mode->priv_info->dsc,
+			sizeof(dsi_mode->priv_info->dsc));
+	} else if (dsi_mode->priv_info->vdc_enabled) {
 		mode_info->comp_info.comp_type = MSM_DISPLAY_COMPRESSION_VDC;
 		mode_info->topology.comp_type = MSM_DISPLAY_COMPRESSION_VDC;
-		memcpy(&mode_info->comp_info.vdc_info, &dsi_mode.priv_info->vdc,
-			sizeof(dsi_mode.priv_info->vdc));
+		memcpy(&mode_info->comp_info.vdc_info, &dsi_mode->priv_info->vdc,
+			sizeof(dsi_mode->priv_info->vdc));
 	}
 
 	if (mode_info->comp_info.comp_type) {
-		tar_bpp = dsi_mode.priv_info->pclk_scale.numer;
-		src_bpp = dsi_mode.priv_info->pclk_scale.denom;
-		mode_info->comp_info.comp_ratio = mult_frac(1, src_bpp,
+		tar_bpp = dsi_mode->priv_info->pclk_scale.numer;
+		src_bpp = dsi_mode->priv_info->pclk_scale.denom;
+		mode_info->comp_info.comp_ratio = mult_frac(100, src_bpp,
 				tar_bpp);
-		mode_info->wide_bus_en = dsi_mode.priv_info->widebus_support;
+		mode_info->wide_bus_en = dsi_mode->priv_info->widebus_support;
 	}
 
-	if (dsi_mode.priv_info->roi_caps.enabled) {
-		memcpy(&mode_info->roi_caps, &dsi_mode.priv_info->roi_caps,
-			sizeof(dsi_mode.priv_info->roi_caps));
+	if (dsi_mode->priv_info->roi_caps.enabled) {
+		memcpy(&mode_info->roi_caps, &dsi_mode->priv_info->roi_caps,
+			sizeof(dsi_mode->priv_info->roi_caps));
 	}
 
 	mode_info->allowed_mode_switches =
-		dsi_mode.priv_info->allowed_mode_switch;
+		dsi_mode->priv_info->allowed_mode_switch;
 
 	return 0;
 }
@@ -634,6 +741,40 @@ static const struct drm_bridge_funcs dsi_bridge_ops = {
 	.post_disable = dsi_bridge_post_disable,
 	.mode_set     = dsi_bridge_mode_set,
 };
+
+int dsi_conn_get_qsync_min_fps(struct drm_connector_state *conn_state)
+{
+	struct sde_connector_state *sde_conn_state = to_sde_connector_state(conn_state);
+	struct msm_display_mode *msm_mode;
+	struct dsi_display_mode_priv_info *priv_info;
+
+	if (!sde_conn_state)
+		return -EINVAL;
+
+	msm_mode = &sde_conn_state->msm_mode;
+	if (!msm_mode || !msm_mode->private)
+		return -EINVAL;
+
+	priv_info = (struct dsi_display_mode_priv_info *)(msm_mode->private);
+	return priv_info->qsync_min_fps;
+}
+
+int dsi_conn_get_avr_step_fps(struct drm_connector_state *conn_state)
+{
+	struct sde_connector_state *sde_conn_state = to_sde_connector_state(conn_state);
+	struct msm_display_mode *msm_mode;
+	struct dsi_display_mode_priv_info *priv_info;
+
+	if (!sde_conn_state)
+		return -EINVAL;
+
+	msm_mode = &sde_conn_state->msm_mode;
+	if (!msm_mode || !msm_mode->private)
+		return -EINVAL;
+
+	priv_info = (struct dsi_display_mode_priv_info *)(msm_mode->private);
+	return priv_info->avr_step_fps;
+}
 
 int dsi_conn_set_info_blob(struct drm_connector *connector,
 		void *info, void *display, struct msm_mode_info *mode_info)
@@ -683,22 +824,24 @@ int dsi_conn_set_info_blob(struct drm_connector *connector,
 	switch (panel->panel_mode) {
 	case DSI_OP_VIDEO_MODE:
 		sde_kms_info_add_keystr(info, "panel mode", "video");
-		sde_kms_info_add_keystr(info, "qsync support",
-				panel->qsync_caps.qsync_min_fps ?
-				"true" : "false");
 		break;
 	case DSI_OP_CMD_MODE:
 		sde_kms_info_add_keystr(info, "panel mode", "command");
 		sde_kms_info_add_keyint(info, "mdp_transfer_time_us",
 				mode_info->mdp_transfer_time_us);
-		sde_kms_info_add_keystr(info, "qsync support",
-				panel->qsync_caps.qsync_min_fps ?
-				"true" : "false");
 		break;
 	default:
 		DSI_DEBUG("invalid panel type:%d\n", panel->panel_mode);
 		break;
 	}
+
+	sde_kms_info_add_keystr(info, "qsync support",
+		panel->qsync_caps.qsync_support ?
+			"true" : "false");
+	if (panel->qsync_caps.qsync_min_fps)
+		sde_kms_info_add_keyint(info, "qsync_fps",
+			panel->qsync_caps.qsync_min_fps);
+
 	sde_kms_info_add_keystr(info, "dfps support",
 			panel->dfps_caps.dfps_support ? "true" : "false");
 
@@ -748,6 +891,9 @@ int dsi_conn_set_info_blob(struct drm_connector *connector,
 		break;
 	}
 
+	sde_kms_info_add_keyint(info, "max os brightness", panel->bl_config.brightness_max_level);
+	sde_kms_info_add_keyint(info, "max panel backlight", panel->bl_config.bl_max_level);
+
 	if (panel->spr_info.enable)
 		sde_kms_info_add_keystr(info, "spr_pack_type",
 			msm_spr_pack_type_str[panel->spr_info.pack_type]);
@@ -775,11 +921,101 @@ int dsi_conn_set_info_blob(struct drm_connector *connector,
 	bpp = dsi_ctrl_pixel_format_to_bpp(fmt);
 
 	sde_kms_info_add_keyint(info, "bit_depth", bpp);
-	if (dsi_display->panel->host_config.ext_bridge_hpd_en)
-		sde_kms_info_add_keystr(info, "ext bridge hpd support", "true");
 
 end:
 	return 0;
+}
+
+void dsi_conn_set_submode_blob_info(struct drm_connector *conn,
+		void *info, void *display, struct drm_display_mode *drm_mode)
+{
+	struct dsi_display *dsi_display = display;
+	struct dsi_display_mode partial_dsi_mode;
+	int count, i;
+	int preferred_submode_idx = -EINVAL;
+	enum dsi_dyn_clk_feature_type dyn_clk_type;
+	char *dyn_clk_types[DSI_DYN_CLK_TYPE_MAX] = {
+		[DSI_DYN_CLK_TYPE_LEGACY] = "none",
+		[DSI_DYN_CLK_TYPE_CONST_FPS_ADJUST_HFP] = "hfp",
+		[DSI_DYN_CLK_TYPE_CONST_FPS_ADJUST_VFP] = "vfp",
+	};
+
+	if (!conn || !display || !drm_mode) {
+		DSI_ERR("Invalid params\n");
+		return;
+	}
+
+	convert_to_dsi_mode(drm_mode, &partial_dsi_mode);
+
+	mutex_lock(&dsi_display->display_lock);
+	count = dsi_display->panel->num_display_modes;
+	for (i = 0; i < count; i++) {
+		struct dsi_display_mode *dsi_mode = &dsi_display->modes[i];
+
+		u32 panel_mode_caps = 0;
+		u32 pixel_format_caps = 0;
+		const char *topo_name = NULL;
+
+		if (!dsi_display_mode_match(&partial_dsi_mode, dsi_mode,
+				DSI_MODE_MATCH_FULL_TIMINGS))
+			continue;
+
+		sde_kms_info_add_keyint(info, "submode_idx", i);
+
+		if (dsi_mode->is_preferred)
+			preferred_submode_idx = i;
+
+		if (dsi_mode->panel_mode_caps & DSI_OP_CMD_MODE)
+			panel_mode_caps |= DRM_MODE_FLAG_CMD_MODE_PANEL;
+		if (dsi_mode->panel_mode_caps & DSI_OP_VIDEO_MODE)
+			panel_mode_caps |= DRM_MODE_FLAG_VID_MODE_PANEL;
+
+		sde_kms_info_add_keyint(info, "panel_mode_capabilities",
+			panel_mode_caps);
+
+		switch (dsi_mode->pixel_format_caps) {
+		case DSI_PIXEL_FORMAT_RGB888:
+			pixel_format_caps = DRM_MODE_FLAG_DSI_24BPP;
+			break;
+		case DSI_PIXEL_FORMAT_RGB101010:
+			pixel_format_caps = DRM_MODE_FLAG_DSI_30BPP;
+			break;
+		default:
+			break;
+		}
+
+		sde_kms_info_add_keyint(info, "bpp_mode", pixel_format_caps);
+
+		sde_kms_info_add_keyint(info, "dsc_mode",
+			dsi_mode->priv_info->dsc_enabled ? MSM_DISPLAY_DSC_MODE_ENABLED :
+				MSM_DISPLAY_DSC_MODE_DISABLED);
+		topo_name = sde_conn_get_topology_name(conn,
+			dsi_mode->priv_info->topology);
+		if (topo_name)
+			sde_kms_info_add_keystr(info, "topology", topo_name);
+
+		if (!dsi_mode->priv_info->bit_clk_list.count)
+			continue;
+
+		dyn_clk_type = dsi_display->panel->dyn_clk_caps.type;
+		sde_kms_info_add_list(info, "dyn_bitclk_list",
+				dsi_mode->priv_info->bit_clk_list.rates,
+				dsi_mode->priv_info->bit_clk_list.count);
+		sde_kms_info_add_keystr(info, "dyn_fp_type",
+				dyn_clk_types[dyn_clk_type]);
+		sde_kms_info_add_list(info, "dyn_fp_list",
+				dsi_mode->priv_info->bit_clk_list.front_porches,
+				dsi_mode->priv_info->bit_clk_list.count);
+		sde_kms_info_add_list(info, "dyn_pclk_list",
+				dsi_mode->priv_info->bit_clk_list.pixel_clks_khz,
+				dsi_mode->priv_info->bit_clk_list.count);
+	}
+
+	if (preferred_submode_idx >= 0)
+		sde_kms_info_add_keyint(info, "preferred_submode_idx",
+			preferred_submode_idx);
+
+	mutex_unlock(&dsi_display->display_lock);
 }
 
 enum drm_connector_status dsi_conn_detect(struct drm_connector *conn,
@@ -816,20 +1052,21 @@ enum drm_connector_status dsi_conn_detect(struct drm_connector *conn,
 void dsi_connector_put_modes(struct drm_connector *connector,
 	void *display)
 {
-	struct drm_display_mode *drm_mode;
-	struct dsi_display_mode dsi_mode;
 	struct dsi_display *dsi_display;
+	int count, i;
 
 	if (!connector || !display)
 		return;
 
-	list_for_each_entry(drm_mode, &connector->modes, head) {
-		convert_to_dsi_mode(drm_mode, &dsi_mode);
-		dsi_display_put_mode(display, &dsi_mode);
+	dsi_display = display;
+	count = dsi_display->panel->num_display_modes;
+	for (i = 0; i < count; i++) {
+		struct dsi_display_mode *dsi_mode = &dsi_display->modes[i];
+
+		dsi_display_put_mode(dsi_display, dsi_mode);
 	}
 
 	/* free the display structure modes also */
-	dsi_display = display;
 	kfree(dsi_display->modes);
 	dsi_display->modes = NULL;
 }
@@ -976,8 +1213,8 @@ int dsi_connector_get_modes(struct drm_connector *connector, void *data,
 			/* get the preferred mode from dsi display mode */
 			if (modes[i].is_preferred)
 				m->type |= DRM_MODE_TYPE_PREFERRED;
-		} else if (i == 0) {
-			/* set the first mode in list as preferred */
+		} else if (modes[i].mode_idx == 0) {
+			/* set the first mode in device tree list as preferred */
 			m->type |= DRM_MODE_TYPE_PREFERRED;
 		}
 		drm_mode_probed_add(connector, m);
@@ -1011,10 +1248,12 @@ end:
 }
 
 enum drm_mode_status dsi_conn_mode_valid(struct drm_connector *connector,
-		struct drm_display_mode *mode,
+		const struct drm_display_mode *mode,
 		void *display, const struct msm_resource_caps_info *avail_res)
 {
 	struct dsi_display_mode dsi_mode;
+	struct dsi_display_mode *full_dsi_mode = NULL;
+	struct sde_connector_state *conn_state;
 	int rc;
 
 	if (!connector || !mode) {
@@ -1024,7 +1263,17 @@ enum drm_mode_status dsi_conn_mode_valid(struct drm_connector *connector,
 
 	convert_to_dsi_mode(mode, &dsi_mode);
 
-	rc = dsi_display_validate_mode(display, &dsi_mode,
+	conn_state = to_sde_connector_state(connector->state);
+	if (conn_state)
+		msm_parse_mode_priv_info(&conn_state->msm_mode, &dsi_mode);
+
+	rc = dsi_display_find_mode(display, &dsi_mode, NULL, &full_dsi_mode);
+	if (rc) {
+		DSI_ERR("could not find mode %s\n", mode->name);
+		return MODE_ERROR;
+	}
+
+	rc = dsi_display_validate_mode(display, full_dsi_mode,
 			DSI_VALIDATE_FLAG_ALLOW_ADJUST);
 	if (rc) {
 		DSI_ERR("mode not supported, rc=%d\n", rc);
@@ -1075,11 +1324,13 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 	struct msm_display_conn_params *params)
 {
 	struct drm_encoder *encoder;
+	struct drm_bridge *bridge;
 	struct dsi_bridge *c_bridge;
 	struct dsi_display_mode adj_mode;
 	struct dsi_display *display;
 	struct dsi_display_ctrl *m_ctrl, *ctrl;
 	int i, rc = 0, ctrl_version;
+	u32 pf_time_in_us = 0;
 	bool enable;
 	struct dsi_dyn_clk_caps *dyn_clk_caps;
 
@@ -1094,15 +1345,22 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 		return 0;
 	}
 
-	c_bridge = to_dsi_bridge(encoder->bridge);
+	bridge = drm_bridge_chain_get_first_bridge(encoder);
+	if (!bridge) {
+		DSI_DEBUG("bridge is not available\n");
+		return 0;
+	}
+	c_bridge = to_dsi_bridge(bridge);
 	adj_mode = c_bridge->dsi_mode;
 	display = c_bridge->display;
 	dyn_clk_caps = &(display->panel->dyn_clk_caps);
 
+	pf_time_in_us = sde_encoder_get_programmed_fetch_time(encoder);
+
 	if (adj_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR) {
 		m_ctrl = &display->ctrl[display->clk_master_idx];
 		ctrl_version = m_ctrl->ctrl->version;
-		rc = dsi_ctrl_timing_db_update(m_ctrl->ctrl, false);
+		rc = dsi_ctrl_timing_db_update(m_ctrl->ctrl, false, pf_time_in_us);
 		if (rc) {
 			DSI_ERR("[%s] failed to dfps update  rc=%d\n",
 				display->name, rc);
@@ -1125,8 +1383,9 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 						ctrl->ctrl);
 				if (rc)
 					DSI_ERR("wait4dfps refresh failed\n");
-				dsi_display_dfps_update_parent(display);
+
 				dsi_phy_dynamic_refresh_clear(ctrl->phy);
+				dsi_clk_disable_unprepare(&display->clock_info.pll_clks);
 			}
 		}
 
@@ -1136,7 +1395,7 @@ int dsi_conn_post_kickoff(struct drm_connector *connector,
 			if (!ctrl->ctrl || (ctrl == m_ctrl))
 				continue;
 
-			rc = dsi_ctrl_timing_db_update(ctrl->ctrl, false);
+			rc = dsi_ctrl_timing_db_update(ctrl->ctrl, false, pf_time_in_us);
 			if (rc) {
 				DSI_ERR("[%s] failed to dfps update rc=%d\n",
 					display->name,  rc);
@@ -1174,15 +1433,17 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
 
 	bridge->display = display;
 	bridge->base.funcs = &dsi_bridge_ops;
+	/* drm_bridge_attach() takes references on 6.18; this initial one is ours */
+	kref_init(&bridge->base.refcount);
 	bridge->base.encoder = encoder;
 
-	rc = drm_bridge_attach(encoder, &bridge->base, NULL);
+	rc = drm_bridge_attach(encoder, &bridge->base, NULL,
+				DRM_BRIDGE_ATTACH_NO_CONNECTOR);
 	if (rc) {
 		DSI_ERR("failed to attach bridge, rc=%d\n", rc);
 		goto error_free_bridge;
 	}
 
-	encoder->bridge = &bridge->base;
 	return bridge;
 error_free_bridge:
 	kfree(bridge);
@@ -1192,9 +1453,6 @@ error:
 
 void dsi_drm_bridge_cleanup(struct dsi_bridge *bridge)
 {
-	if (bridge && bridge->base.encoder)
-		bridge->base.encoder->bridge = NULL;
-
 	kfree(bridge);
 }
 
@@ -1215,6 +1473,7 @@ void dsi_conn_set_allowed_mode_switch(struct drm_connector *connector,
 		void *display)
 {
 	u32 mode_idx = 0, cmp_mode_idx = 0;
+	u32 common_mode_caps = 0;
 	struct drm_display_mode *drm_mode, *cmp_drm_mode;
 	struct dsi_display_mode dsi_mode, *panel_dsi_mode, *cmp_panel_dsi_mode;
 	struct list_head *mode_list = &connector->modes;
@@ -1237,7 +1496,7 @@ void dsi_conn_set_allowed_mode_switch(struct drm_connector *connector,
 
 		convert_to_dsi_mode(drm_mode, &dsi_mode);
 
-		rc = dsi_display_find_mode(display, &dsi_mode, &panel_dsi_mode);
+		rc = dsi_display_find_mode(display, &dsi_mode, NULL, &panel_dsi_mode);
 		if (rc)
 			return;
 
@@ -1254,12 +1513,14 @@ void dsi_conn_set_allowed_mode_switch(struct drm_connector *connector,
 			convert_to_dsi_mode(cmp_drm_mode, &dsi_mode);
 
 			rc = dsi_display_find_mode(display, &dsi_mode,
-					&cmp_panel_dsi_mode);
+					NULL, &cmp_panel_dsi_mode);
 			if (rc)
 				return;
 
 			cmp_dsi_mode_info = cmp_panel_dsi_mode->priv_info;
 			allow_switch = false;
+			common_mode_caps = (panel_dsi_mode->panel_mode_caps &
+					cmp_panel_dsi_mode->panel_mode_caps);
 
 			/*
 			 * FPS switch among video modes, is only supported
@@ -1267,14 +1528,12 @@ void dsi_conn_set_allowed_mode_switch(struct drm_connector *connector,
 			 * Reject any mode switches between video mode timing
 			 * nodes if support for those features is not present.
 			 */
-			if (panel_dsi_mode->panel_mode ==
-					cmp_panel_dsi_mode->panel_mode) {
-				if (panel_dsi_mode->panel_mode ==
-						DSI_OP_CMD_MODE)
-					allow_switch = true;
-				else if (panel->dfps_caps.dfps_support ||
-					panel->dyn_clk_caps.dyn_clk_support)
-					allow_switch = true;
+			if (common_mode_caps & DSI_OP_CMD_MODE) {
+				allow_switch = true;
+			} else if ((common_mode_caps & DSI_OP_VIDEO_MODE) &&
+				(panel->dfps_caps.dfps_support ||
+				panel->dyn_clk_caps.dyn_clk_support)) {
+				allow_switch = true;
 			} else {
 				if (is_valid_poms_switch(panel_dsi_mode,
 						cmp_panel_dsi_mode))
@@ -1295,4 +1554,26 @@ void dsi_conn_set_allowed_mode_switch(struct drm_connector *connector,
 		}
 		mode_idx++;
 	}
+}
+
+int dsi_conn_set_dyn_bit_clk(struct drm_connector *connector, uint64_t value)
+{
+	struct sde_connector *c_conn = NULL;
+	struct dsi_display *display;
+
+	if (!connector) {
+		DSI_ERR("invalid connector\n");
+		return -EINVAL;
+	}
+
+	c_conn = to_sde_connector(connector);
+	display = (struct dsi_display *) c_conn->display;
+
+	display->dyn_bit_clk = value;
+	display->dyn_bit_clk_pending = true;
+
+	SDE_EVT32(display->dyn_bit_clk);
+	DSI_DEBUG("update dynamic bit clock rate to %llu\n", display->dyn_bit_clk);
+
+	return 0;
 }

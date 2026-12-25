@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2011-2013, 2015, 2017-2020 The Linux Foundation. All rights
+ * Copyright (c) 2011-2013, 2015, 2017-2021 The Linux Foundation. All rights
  * reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -23,6 +24,7 @@
 #include <crypto/internal/rng.h>
 #include <linux/interconnect.h>
 #include <linux/sched/signal.h>
+#include <linux/version.h>
 
 #define DRIVER_NAME "msm_rng"
 
@@ -41,8 +43,8 @@
 #define MAX_HW_FIFO_DEPTH 16                     /* FIFO is 16 words deep */
 #define MAX_HW_FIFO_SIZE (MAX_HW_FIFO_DEPTH * 4) /* FIFO is 32 bits wide  */
 
-#define RETRY_MAX_CNT		500	/* max retry times to read register */
-#define RETRY_DELAY_INTERVAL	6	/* retry delay interval in us */
+#define RETRY_MAX_CNT		5	/* max retry times to read register */
+#define RETRY_DELAY_INTERVAL	440	/* retry delay interval in us */
 
 struct msm_rng_device {
 	struct platform_device *pdev;
@@ -324,7 +326,11 @@ static int msm_rng_probe(struct platform_device *pdev)
 		goto err_reg_chrdev;
 	}
 
-	msm_rng_class = class_create(THIS_MODULE, "msm-rng");
+#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
+	msm_rng_class = class_create("msm-rng");
+#else
+	msm_rng_class = class_create("msm-rng");
+#endif
 	if (IS_ERR(msm_rng_class)) {
 		pr_err("class_create failed\n");
 		error = PTR_ERR(msm_rng_class);
@@ -357,15 +363,18 @@ err_icc_get:
 err_clk_get:
 	iounmap(msm_rng_dev->base);
 err_iomap:
-	kzfree(msm_rng_dev);
+	kfree_sensitive(msm_rng_dev);
 err_exit:
 	return error;
 }
 
-static int msm_rng_remove(struct platform_device *pdev)
+static void msm_rng_remove(struct platform_device *pdev)
 {
 	struct msm_rng_device *msm_rng_dev = platform_get_drvdata(pdev);
 
+	cdev_del(&msm_rng_cdev);
+	device_destroy(msm_rng_class, MKDEV(QRNG_IOC_MAGIC, 0));
+	class_destroy(msm_rng_class);
 	unregister_chrdev(QRNG_IOC_MAGIC, DRIVER_NAME);
 	hwrng_unregister(&msm_rng);
 	if (msm_rng_dev->prng_clk)
@@ -375,9 +384,8 @@ static int msm_rng_remove(struct platform_device *pdev)
 	if (msm_rng_dev->icc_path)
 		icc_put(msm_rng_dev->icc_path);
 
-	kzfree(msm_rng_dev);
+	kfree_sensitive(msm_rng_dev);
 	msm_rng_dev_cached = NULL;
-	return 0;
 }
 
 static int qrng_get_random(struct crypto_rng *tfm, const u8 *src,

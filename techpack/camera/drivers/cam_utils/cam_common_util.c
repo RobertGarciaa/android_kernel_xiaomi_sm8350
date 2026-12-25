@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2019, 2021 The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022-2025, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/string.h>
@@ -88,7 +88,7 @@ int cam_common_mem_kdup(void **dst,
 	if (!in_task())
 		flag = GFP_ATOMIC;
 
-	*dst = kzalloc(size, flag);
+	*dst = kvzalloc(size, flag);
 	if (!*dst) {
 		CAM_ERR(CAM_UTIL, "Failed to allocate memory with size: %u", size);
 		return -ENOMEM;
@@ -103,6 +103,6 @@ EXPORT_SYMBOL(cam_common_mem_kdup);
 
 void cam_common_mem_free(void *memory)
 {
-	kfree(memory);
+	kvfree(memory);
 }
 EXPORT_SYMBOL(cam_common_mem_free);

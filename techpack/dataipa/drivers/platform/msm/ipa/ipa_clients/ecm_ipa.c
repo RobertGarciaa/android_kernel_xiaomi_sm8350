@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2013-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ *
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/debugfs.h>
@@ -13,18 +15,22 @@
 #include <linux/skbuff.h>
 #include <linux/sched.h>
 #include <linux/atomic.h>
+#include <linux/version.h>
 #include "ecm_ipa.h"
-#include "ipa_common_i.h"
-#include "ipa_pm.h"
+#include "../ipa_common_i.h"
+#include "../ipa_pm.h"
+#include "../ipa_v3/ipa_i.h"
 
 #define DRIVER_NAME "ecm_ipa"
 #define ECM_IPA_IPV4_HDR_NAME "ecm_eth_ipv4"
 #define ECM_IPA_IPV6_HDR_NAME "ecm_eth_ipv6"
+#define EMPTY_HDR_NAME "empty"
 #define INACTIVITY_MSEC_DELAY 100
 #define DEFAULT_OUTSTANDING_HIGH 64
 #define DEFAULT_OUTSTANDING_LOW 32
 #define DEBUGFS_TEMP_BUF_SIZE 4
 #define TX_TIMEOUT (5 * HZ)
+#define ULSO_MAX_SIZE 64000
 
 #define IPA_ECM_IPC_LOG_PAGES 50
 
@@ -81,6 +87,28 @@ static void *ipa_ecm_logbuf;
 
 #define ECM_IPA_LOG_ENTRY() ECM_IPA_DEBUG("begin\n")
 #define ECM_IPA_LOG_EXIT() ECM_IPA_DEBUG("end\n")
+
+#define IPV4_IS_TCP(iph) ((iph)->protocol == IPPROTO_TCP)
+#define IPV4_IS_UDP(iph) ((iph)->protocol == IPPROTO_UDP)
+#define IPV6_IS_TCP(iph) (((struct ipv6hdr *)iph)->nexthdr == IPPROTO_TCP)
+#define IPV6_IS_UDP(iph) (((struct ipv6hdr *)iph)->nexthdr == IPPROTO_UDP)
+#define IPV4_DELTA 40
+#define IPV6_DELTA 60
+
+static struct qmap_hdr qmap_template_hdr = {
+	.pad = 0,
+	.next_hdr = 1,/* Followed by a qmap header extension */
+	.cd = 0,/* data */
+	.mux_id = 0,
+	.packet_len_with_pad = 0,
+	.ext_next_hdr = 0,
+	.hdr_type = 0x3,/* ulso header type */
+	.additional_hdr_size = 0,/* added to hdr_len ep cfg */
+	.reserved = 0,
+	.zero_checksum = 0,/* calculate checksum */
+	.ip_id_cfg = 0,/* increment ip id for segments */
+	.segment_size = 0,/* max segment size for segmentation */
+};
 
 /**
  * enum ecm_ipa_state - specify the current driver internal state
@@ -144,12 +172,14 @@ enum ecm_ipa_operation {
  * @state: current state of ecm_ipa driver
  * @device_ready_notify: callback supplied by USB core driver
  * This callback shall be called by the Netdev once the Netdev internal
- * state is changed to RNDIS_IPA_CONNECTED_AND_UP
+ * state is changed to ECM_IPA_CONNECTED_AND_UP
  * @ipa_to_usb_client: consumer client
  * @usb_to_ipa_client: producer client
  * @pm_hdl: handle for IPA PM
  * @is_vlan_mode: does the driver need to work in VLAN mode?
  * @netif_rx_function: holds the correct network stack API, needed for NAPI
+ * @is_ulso_mode: indicator for ulso support
+ * @empty_hdr_hdl: header handle of empty header
  */
 struct ecm_ipa_dev {
 	struct net_device *net;
@@ -168,6 +198,8 @@ struct ecm_ipa_dev {
 	u32 pm_hdl;
 	bool is_vlan_mode;
 	int (*netif_rx_function)(struct sk_buff *skb);
+	bool is_ulso_mode;
+	u32 empty_hdr_hdl;
 };
 
 static int ecm_ipa_open(struct net_device *net);
@@ -175,7 +207,14 @@ static void ecm_ipa_packet_receive_notify
 	(void *priv, enum ipa_dp_evt_type evt, unsigned long data);
 static void ecm_ipa_tx_complete_notify
 	(void *priv, enum ipa_dp_evt_type evt, unsigned long data);
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0))
+static void ecm_ipa_tx_timeout(struct net_device *net,
+	unsigned int txqueue);
+#else /* Legacy API. */
 static void ecm_ipa_tx_timeout(struct net_device *net);
+#endif
+
 static int ecm_ipa_stop(struct net_device *net);
 static void ecm_ipa_enable_data_path(struct ecm_ipa_dev *ecm_ipa_ctx);
 static int ecm_ipa_rules_cfg
@@ -183,6 +222,7 @@ static int ecm_ipa_rules_cfg
 		const void *src_mac);
 static void ecm_ipa_rules_destroy(struct ecm_ipa_dev *ecm_ipa_ctx);
 static int ecm_ipa_register_properties(struct ecm_ipa_dev *ecm_ipa_ctx);
+static int ecm_ipa_hdrs_hpc_cfg(struct ecm_ipa_dev *ecm_ipa_ctx);;
 static void ecm_ipa_deregister_properties(void);
 static struct net_device_stats *ecm_ipa_get_stats(struct net_device *net);
 static int ecm_ipa_register_pm_client(struct ecm_ipa_dev *ecm_ipa_ctx);
@@ -197,7 +237,7 @@ static void ecm_ipa_debugfs_destroy(struct ecm_ipa_dev *ecm_ipa_ctx);
 static int ecm_ipa_ep_registers_cfg(u32 usb_to_ipa_hdl, u32 ipa_to_usb_hdl,
 	bool is_vlan_mode);
 static int ecm_ipa_set_device_ethernet_addr
-	(u8 *dev_ethaddr, u8 device_ethaddr[]);
+	(struct net_device *net, u8 device_ethaddr[]);
 static enum ecm_ipa_state ecm_ipa_next_state
 	(enum ecm_ipa_state current_state, enum ecm_ipa_operation operation);
 static const char *ecm_ipa_state_string(enum ecm_ipa_state state);
@@ -292,7 +332,11 @@ int ecm_ipa_init(struct ecm_ipa_params *params)
 		ecm_ipa_ctx->netif_rx_function = netif_receive_skb;
 		ECM_IPA_DEBUG("LAN RX NAPI enabled = True");
 	} else {
-		ecm_ipa_ctx->netif_rx_function = netif_rx_ni;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0))
+		ecm_ipa_ctx->netif_rx_function = netif_rx;
+#else
+                ecm_ipa_ctx->netif_rx_function = netif_rx;
+#endif
 		ECM_IPA_DEBUG("LAN RX NAPI enabled = False");
 	}
 	ECM_IPA_DEBUG("internal data structures were initialized\n");
@@ -304,7 +348,7 @@ int ecm_ipa_init(struct ecm_ipa_params *params)
 	ecm_ipa_debugfs_init(ecm_ipa_ctx);
 
 	result = ecm_ipa_set_device_ethernet_addr
-		(net->dev_addr, params->device_ethaddr);
+		(net, params->device_ethaddr);
 	if (result) {
 		ECM_IPA_ERROR("set device MAC failed\n");
 		goto fail_set_device_ethernet;
@@ -317,6 +361,9 @@ int ecm_ipa_init(struct ecm_ipa_params *params)
 	}
 	ECM_IPA_DEBUG("is vlan mode %d\n", ecm_ipa_ctx->is_vlan_mode);
 
+	ecm_ipa_ctx->is_ulso_mode = ipa3_is_ulso_supported();
+	ECM_IPA_DEBUG("is_ulso_mode=%d\n", ecm_ipa_ctx->is_ulso_mode);
+
 	result = ecm_ipa_rules_cfg
 		(ecm_ipa_ctx, params->host_ethaddr, params->device_ethaddr);
 	if (result) {
@@ -324,6 +371,23 @@ int ecm_ipa_init(struct ecm_ipa_params *params)
 		goto fail_rules_cfg;
 	}
 	ECM_IPA_DEBUG("Ethernet header insertion set\n");
+
+	if (ecm_ipa_ctx->is_ulso_mode){
+		result = ecm_ipa_hdrs_hpc_cfg(ecm_ipa_ctx);
+		if (result) {
+			ECM_IPA_ERROR("fail on ipa hdrs hpc set\n");
+			goto fail_hdrs_hpc_add;
+		}
+		ECM_IPA_DEBUG("IPA header-insertion configured for ECM\n");
+
+		ecm_ipa_ctx->net->hw_features = NETIF_F_RXCSUM;
+		ecm_ipa_ctx->net->hw_features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+		ecm_ipa_ctx->net->hw_features |= NETIF_F_SG;
+		ecm_ipa_ctx->net->hw_features |= NETIF_F_GRO_HW;
+		ecm_ipa_ctx->net->hw_features |= NETIF_F_GSO_UDP_L4;
+		ecm_ipa_ctx->net->hw_features |= NETIF_F_ALL_TSO;
+		ecm_ipa_ctx->net->gso_max_size = ULSO_MAX_SIZE;
+	}
 
 	netif_carrier_off(net);
 	ECM_IPA_DEBUG("netif_carrier_off() was called\n");
@@ -337,6 +401,10 @@ int ecm_ipa_init(struct ecm_ipa_params *params)
 		goto fail_register_netdev;
 	}
 	ECM_IPA_DEBUG("register_netdev succeeded\n");
+
+	if (ecm_ipa_ctx->is_vlan_mode)
+		qmap_template_hdr.additional_hdr_size =
+			VLAN_ETH_HLEN - ETH_HLEN;
 
 	params->ecm_ipa_rx_dp_notify = ecm_ipa_packet_receive_notify;
 	params->ecm_ipa_tx_dp_notify = ecm_ipa_tx_complete_notify;
@@ -352,6 +420,9 @@ int ecm_ipa_init(struct ecm_ipa_params *params)
 	return 0;
 
 fail_register_netdev:
+if (ecm_ipa_ctx->is_ulso_mode)
+    ipa_hdrs_hpc_destroy(ecm_ipa_ctx->empty_hdr_hdl);
+fail_hdrs_hpc_add:
 	ecm_ipa_rules_destroy(ecm_ipa_ctx);
 fail_rules_cfg:
 fail_get_vlan_mode:
@@ -478,7 +549,7 @@ int ecm_ipa_connect(u32 usb_to_ipa_hdl, u32 ipa_to_usb_hdl, void *priv)
 	memset(&msg_meta, 0, sizeof(struct ipa_msg_meta));
 	msg_meta.msg_type = ECM_CONNECT;
 	msg_meta.msg_len = sizeof(struct ipa_ecm_msg);
-	strlcpy(ecm_msg->name, ecm_ipa_ctx->net->name,
+	strscpy(ecm_msg->name, ecm_ipa_ctx->net->name,
 		IPA_RESOURCE_NAME_MAX);
 	ecm_msg->ifindex = ecm_ipa_ctx->net->ifindex;
 
@@ -611,10 +682,29 @@ static netdev_tx_t ecm_ipa_start_xmit
 
 	if (ecm_ipa_ctx->is_vlan_mode)
 		if (unlikely(skb->protocol != htons(ETH_P_8021Q)))
-			ECM_IPA_DEBUG(
-				"ether_type != ETH_P_8021Q && vlan, prot = 0x%X\n"
-				, skb->protocol);
+			ECM_IPA_DEBUG("ether_type != ETH_P_8021Q && vlan, prot = 0x%X\n",
+				skb->protocol);
 
+	if (ecm_ipa_ctx->is_ulso_mode &&
+		(net->features & (NETIF_F_ALL_TSO | NETIF_F_GSO_UDP_L4))){
+		struct iphdr *iph = NULL;
+
+		if (ntohs(skb->protocol) == ETH_P_IP) {
+			iph = ip_hdr(skb);
+			if (IPV4_IS_TCP(iph) || IPV4_IS_UDP(iph)) {
+				skb = qmap_encapsulate_skb(skb, &qmap_template_hdr);
+				skb_shinfo(skb)->gso_size =
+					net->mtu - IPV4_DELTA;
+			}
+		} else if (ntohs(skb->protocol) == ETH_P_IPV6) {
+			iph = ip_hdr(skb);
+			if (IPV6_IS_TCP(iph) || IPV6_IS_UDP(iph)) {
+				skb = qmap_encapsulate_skb(skb, &qmap_template_hdr);
+				skb_shinfo(skb)->gso_size =
+					net->mtu - IPV6_DELTA;
+			}
+		}
+	}
 	ret = ipa_tx_dp(ecm_ipa_ctx->ipa_to_usb_client, skb, NULL);
 	if (ret) {
 		ECM_IPA_ERROR("ipa transmit failed (%d)\n", ret);
@@ -762,7 +852,7 @@ int ecm_ipa_disconnect(void *priv)
 	memset(&msg_meta, 0, sizeof(struct ipa_msg_meta));
 	msg_meta.msg_type = ECM_DISCONNECT;
 	msg_meta.msg_len = sizeof(struct ipa_ecm_msg);
-	strlcpy(ecm_msg->name, ecm_ipa_ctx->net->name,
+	strscpy(ecm_msg->name, ecm_ipa_ctx->net->name,
 		IPA_RESOURCE_NAME_MAX);
 	ecm_msg->ifindex = ecm_ipa_ctx->net->ifindex;
 
@@ -827,12 +917,13 @@ void ecm_ipa_cleanup(void *priv)
 	ecm_ipa_ctx->state = next_state;
 	ECM_IPA_STATE_DEBUG(ecm_ipa_ctx);
 
+	if (ecm_ipa_ctx->is_ulso_mode)
+        ipa_hdrs_hpc_destroy(ecm_ipa_ctx->empty_hdr_hdl);
+
 	ecm_ipa_rules_destroy(ecm_ipa_ctx);
 	ecm_ipa_debugfs_destroy(ecm_ipa_ctx);
 
-	ECM_IPA_DEBUG("ECM_IPA unregister_netdev started\n");
 	unregister_netdev(ecm_ipa_ctx->net);
-	ECM_IPA_DEBUG("ECM_IPA unregister_netdev completed\n");
 	free_netdev(ecm_ipa_ctx->net);
 
 	ECM_IPA_INFO("ECM_IPA was destroyed successfully\n");
@@ -850,6 +941,9 @@ static void ecm_ipa_enable_data_path(struct ecm_ipa_dev *ecm_ipa_ctx)
 		ECM_IPA_DEBUG("device_ready_notify() not supplied\n");
 	}
 
+	qmap_template_hdr.segment_size = htons(ecm_ipa_ctx->net->mtu -
+		sizeof(qmap_template_hdr));
+
 	netif_start_queue(ecm_ipa_ctx->net);
 	ECM_IPA_DEBUG("queue started\n");
 }
@@ -865,7 +959,7 @@ static void ecm_ipa_prepare_header_insertion(
 	ECM_IPA_LOG_ENTRY();
 
 	add_hdr->is_partial = 0;
-	strlcpy(add_hdr->name, hdr_name, IPA_RESOURCE_NAME_MAX);
+	strscpy(add_hdr->name, hdr_name, IPA_RESOURCE_NAME_MAX);
 	add_hdr->is_eth2_ofst_valid = true;
 	add_hdr->eth2_ofst = 0;
 
@@ -889,6 +983,55 @@ static void ecm_ipa_prepare_header_insertion(
 	ECM_IPA_LOG_EXIT();
 }
 
+static int ecm_ipa_hdrs_hpc_cfg(struct ecm_ipa_dev *ecm_ipa_ctx)
+{
+	struct ipa_ioc_add_hdr *hdrs;
+	struct ipa_hdr_add *empty_hdr;
+	struct ipa_pkt_init_ex_hdr_ofst_set lookup;
+	int result = 0;
+
+	ECM_IPA_LOG_ENTRY();
+
+	hdrs = kzalloc(sizeof(*hdrs) + sizeof(*empty_hdr), GFP_KERNEL);
+	if (!hdrs) {
+		result = -ENOMEM;
+		goto fail_mem;
+	}
+	empty_hdr = &hdrs->hdr[0];
+	strscpy(empty_hdr->name, EMPTY_HDR_NAME, sizeof(empty_hdr->name));
+	empty_hdr->hdr_len = 0;
+	empty_hdr->hdr_hdl = -1;
+	empty_hdr->is_partial = false;
+	empty_hdr->status = -1;
+	hdrs->num_hdrs = 1;
+	hdrs->commit = 1;
+
+	result = ipa3_add_hdr_hpc(hdrs);
+	if (result) {
+		ECM_IPA_ERROR("Fail on Header-Insertion(%d)\n", result);
+		goto fail_add_hdr;
+	}
+	if (empty_hdr->status) {
+		ECM_IPA_ERROR("Fail on Header-Insertion ecm(%d)\n",
+			empty_hdr->status);
+		result = empty_hdr->status;
+		goto fail_add_hdr;
+	}
+
+	ecm_ipa_ctx->empty_hdr_hdl = empty_hdr->hdr_hdl;
+	lookup.ep = IPA_CLIENT_USB_CONS;
+	strscpy(lookup.name, EMPTY_HDR_NAME, sizeof(lookup.name));
+	if (ipa_set_pkt_init_ex_hdr_ofst(&lookup, true))
+		goto fail_add_hdr;
+
+	ECM_IPA_LOG_EXIT();
+
+fail_add_hdr:
+	kfree(hdrs);
+fail_mem:
+	return result;
+}
+
 /**
  * ecm_ipa_rules_cfg() - set header insertion and register Tx/Rx properties
  *				Headers will be committed to HW
@@ -898,8 +1041,7 @@ static void ecm_ipa_prepare_header_insertion(
  *
  * Returns negative errno, or zero on success
  */
-static int ecm_ipa_rules_cfg
-	(struct ecm_ipa_dev *ecm_ipa_ctx,
+static int ecm_ipa_rules_cfg(struct ecm_ipa_dev *ecm_ipa_ctx,
 	const void *dst_mac, const void *src_mac)
 {
 	struct ipa_ioc_add_hdr *hdrs;
@@ -908,47 +1050,43 @@ static int ecm_ipa_rules_cfg
 	int result = 0;
 
 	ECM_IPA_LOG_ENTRY();
-	hdrs = kzalloc
-		(sizeof(*hdrs) + sizeof(*ipv4_hdr) + sizeof(*ipv6_hdr),
-			GFP_KERNEL);
+	hdrs = kzalloc(sizeof(*hdrs) + sizeof(*ipv4_hdr) + sizeof(*ipv6_hdr),
+		GFP_KERNEL);
 	if (!hdrs) {
 		result = -ENOMEM;
 		goto out;
 	}
 
 	ipv4_hdr = &hdrs->hdr[0];
-	ecm_ipa_prepare_header_insertion(
-		ETH_P_IP, ECM_IPA_IPV4_HDR_NAME,
+	ecm_ipa_prepare_header_insertion(ETH_P_IP, ECM_IPA_IPV4_HDR_NAME,
 		ipv4_hdr, dst_mac, src_mac, ecm_ipa_ctx->is_vlan_mode);
 
 	ipv6_hdr = &hdrs->hdr[1];
-	ecm_ipa_prepare_header_insertion(
-		ETH_P_IPV6, ECM_IPA_IPV6_HDR_NAME,
+	ecm_ipa_prepare_header_insertion(ETH_P_IPV6, ECM_IPA_IPV6_HDR_NAME,
 		ipv6_hdr, dst_mac, src_mac, ecm_ipa_ctx->is_vlan_mode);
 
 	hdrs->commit = 1;
 	hdrs->num_hdrs = 2;
-	result = ipa3_add_hdr(hdrs);
+	result = ipa_add_hdr(hdrs);
 	if (result) {
 		ECM_IPA_ERROR("Fail on Header-Insertion(%d)\n", result);
 		goto out_free_mem;
 	}
 	if (ipv4_hdr->status) {
-		ECM_IPA_ERROR
-			("Fail on Header-Insertion ipv4(%d)\n",
+		ECM_IPA_ERROR("Fail on Header-Insertion ipv4(%d)\n",
 			ipv4_hdr->status);
 		result = ipv4_hdr->status;
 		goto out_free_mem;
 	}
 	if (ipv6_hdr->status) {
-		ECM_IPA_ERROR
-			("Fail on Header-Insertion ipv6(%d)\n",
+		ECM_IPA_ERROR("Fail on Header-Insertion ipv6(%d)\n",
 			ipv6_hdr->status);
 		result = ipv6_hdr->status;
 		goto out_free_mem;
 	}
 	ecm_ipa_ctx->eth_ipv4_hdr_hdl = ipv4_hdr->hdr_hdl;
 	ecm_ipa_ctx->eth_ipv6_hdr_hdl = ipv6_hdr->hdr_hdl;
+
 	ECM_IPA_LOG_EXIT();
 out_free_mem:
 	kfree(hdrs);
@@ -970,19 +1108,21 @@ static void ecm_ipa_rules_destroy(struct ecm_ipa_dev *ecm_ipa_ctx)
 	struct ipa_hdr_del *ipv6;
 	int result;
 
-	del_hdr = kzalloc(sizeof(*del_hdr) + sizeof(*ipv4) +
-			sizeof(*ipv6), GFP_KERNEL);
+	del_hdr = kzalloc(sizeof(*del_hdr) + sizeof(*ipv4) + sizeof(*ipv6),
+			GFP_KERNEL);
 	if (!del_hdr)
 		return;
+
 	del_hdr->commit = 1;
 	del_hdr->num_hdls = 2;
 	ipv4 = &del_hdr->hdl[0];
 	ipv4->hdl = ecm_ipa_ctx->eth_ipv4_hdr_hdl;
 	ipv6 = &del_hdr->hdl[1];
 	ipv6->hdl = ecm_ipa_ctx->eth_ipv6_hdr_hdl;
-	result = ipa3_del_hdr(del_hdr);
+
+	result = ipa_del_hdr(del_hdr);
 	if (result || ipv4->status || ipv6->status)
-		ECM_IPA_ERROR("ipa3_del_hdr failed\n");
+		ECM_IPA_ERROR("ipa_del_hdr failed\n");
 	kfree(del_hdr);
 }
 
@@ -1017,7 +1157,7 @@ static int ecm_ipa_register_properties(struct ecm_ipa_dev *ecm_ipa_ctx)
 	ipv4_property = &tx_properties.prop[0];
 	ipv4_property->ip = IPA_IP_v4;
 	ipv4_property->dst_pipe = ecm_ipa_ctx->ipa_to_usb_client;
-	strlcpy
+	strscpy
 		(ipv4_property->hdr_name, ECM_IPA_IPV4_HDR_NAME,
 		IPA_RESOURCE_NAME_MAX);
 	ipv4_property->hdr_l2_type = hdr_l2_type;
@@ -1025,7 +1165,7 @@ static int ecm_ipa_register_properties(struct ecm_ipa_dev *ecm_ipa_ctx)
 	ipv6_property->ip = IPA_IP_v6;
 	ipv6_property->dst_pipe = ecm_ipa_ctx->ipa_to_usb_client;
 	ipv6_property->hdr_l2_type = hdr_l2_type;
-	strlcpy
+	strscpy
 		(ipv6_property->hdr_name, ECM_IPA_IPV6_HDR_NAME,
 		IPA_RESOURCE_NAME_MAX);
 	tx_properties.num_props = 2;
@@ -1043,7 +1183,7 @@ static int ecm_ipa_register_properties(struct ecm_ipa_dev *ecm_ipa_ctx)
 	rx_ipv6_property->hdr_l2_type = hdr_l2_type;
 	rx_properties.num_props = 2;
 
-	result = ipa3_register_intf("ecm0", &tx_properties, &rx_properties);
+	result = ipa_register_intf("ecm0", &tx_properties, &rx_properties);
 	if (result)
 		ECM_IPA_ERROR("fail on Tx/Rx properties registration\n");
 
@@ -1057,7 +1197,7 @@ static void ecm_ipa_deregister_properties(void)
 	int result;
 
 	ECM_IPA_LOG_ENTRY();
-	result = ipa3_deregister_intf("ecm0");
+	result = ipa_deregister_intf("ecm0");
 	if (result)
 		ECM_IPA_DEBUG("Fail on Tx prop deregister\n");
 	ECM_IPA_LOG_EXIT();
@@ -1128,7 +1268,6 @@ static void ecm_ipa_deregister_pm_client(struct ecm_ipa_dev *ecm_ipa_ctx)
 	ecm_ipa_ctx->pm_hdl = ~0;
 }
 
-
 /**
  * ecm_ipa_tx_complete_notify() - Rx notify
  *
@@ -1197,7 +1336,12 @@ out:
 	dev_kfree_skb_any(skb);
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0))
+static void ecm_ipa_tx_timeout(struct net_device *net,
+	unsigned int txqueue)
+#else /* Legacy API */
 static void ecm_ipa_tx_timeout(struct net_device *net)
+#endif
 {
 	struct ecm_ipa_dev *ecm_ipa_ctx = netdev_priv(net);
 
@@ -1249,20 +1393,12 @@ static void ecm_ipa_debugfs_init(struct ecm_ipa_dev *ecm_ipa_ctx)
 		ECM_IPA_ERROR("could not create debugfs directory entry\n");
 		goto fail_directory;
 	}
-	file = debugfs_create_u8
+	debugfs_create_u8
 		("outstanding_high", flags_read_write,
 		ecm_ipa_ctx->directory, &ecm_ipa_ctx->outstanding_high);
-	if (!file) {
-		ECM_IPA_ERROR("could not create outstanding_high file\n");
-		goto fail_file;
-	}
-	file = debugfs_create_u8
+	debugfs_create_u8
 		("outstanding_low", flags_read_write,
 		ecm_ipa_ctx->directory, &ecm_ipa_ctx->outstanding_low);
-	if (!file) {
-		ECM_IPA_ERROR("could not create outstanding_low file\n");
-		goto fail_file;
-	}
 	file = debugfs_create_file
 		("outstanding", flags_read_only,
 		ecm_ipa_ctx->directory,
@@ -1340,6 +1476,14 @@ static int ecm_ipa_ep_registers_cfg(u32 usb_to_ipa_hdl, u32 ipa_to_usb_hdl,
 
 	/* enable hdr_metadata_reg_valid */
 	usb_to_ipa_ep_cfg.hdr.hdr_metadata_reg_valid = true;
+	/*xlat config in vlan mode */
+	if (is_vlan_mode) {
+		usb_to_ipa_ep_cfg.hdr.hdr_ofst_metadata_valid = 1;
+		usb_to_ipa_ep_cfg.hdr.hdr_ofst_metadata = ETH_HLEN;
+		usb_to_ipa_ep_cfg.hdr.hdr_metadata_reg_valid = false;
+		qmap_template_hdr.additional_hdr_size =
+			VLAN_ETH_HLEN - ETH_HLEN;
+	}
 
 	result = ipa3_cfg_ep(usb_to_ipa_hdl, &usb_to_ipa_ep_cfg);
 	if (result) {
@@ -1350,6 +1494,7 @@ static int ecm_ipa_ep_registers_cfg(u32 usb_to_ipa_hdl, u32 ipa_to_usb_hdl,
 	ipa_to_usb_ep_cfg.aggr.aggr_en = IPA_BYPASS_AGGR;
 	ipa_to_usb_ep_cfg.hdr.hdr_len = ETH_HLEN + hdr_add;
 	ipa_to_usb_ep_cfg.nat.nat_en = IPA_BYPASS_NAT;
+	ipa_to_usb_ep_cfg.ulso.is_ulso_pipe = ipa3_is_ulso_supported();
 	result = ipa3_cfg_ep(ipa_to_usb_hdl, &ipa_to_usb_ep_cfg);
 	if (result) {
 		ECM_IPA_ERROR("failed to configure IPA to USB end-point\n");
@@ -1368,12 +1513,18 @@ out:
  * Returns 0 for success, negative otherwise
  */
 static int ecm_ipa_set_device_ethernet_addr
-	(u8 *dev_ethaddr, u8 device_ethaddr[])
+	(struct net_device *net, u8 device_ethaddr[])
 {
 	if (!is_valid_ether_addr(device_ethaddr))
 		return -EINVAL;
-	memcpy(dev_ethaddr, device_ethaddr, ETH_ALEN);
-	ECM_IPA_DEBUG("device ethernet address: %pM\n", dev_ethaddr);
+
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 0))
+	net->addr_len = ETH_ALEN;
+	dev_addr_set(net, device_ethaddr);
+#else
+	memcpy((u8 *)net->dev_addr, device_ethaddr, ETH_ALEN);
+	ECM_IPA_DEBUG("device ethernet address: %pM\n", (u8 *)net->dev_addr);
+#endif
 	return 0;
 }
 
@@ -1471,7 +1622,7 @@ static int __init ecm_ipa_init_module(void)
 	ECM_IPA_LOG_ENTRY();
 	pr_info("ecm driver init\n");
 	ipa_ecm_logbuf = ipc_log_context_create(IPA_ECM_IPC_LOG_PAGES,
-			"ipa_ecm", 0);
+			"ipa_ecm", MINIDUMP_MASK);
 	if (ipa_ecm_logbuf == NULL)
 		ECM_IPA_DEBUG("failed to create IPC log, continue...\n");
 	ECM_IPA_LOG_EXIT();

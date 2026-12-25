@@ -81,7 +81,7 @@ int msm_vidc_querycap(void *instance, struct v4l2_capability *cap)
 	if (!inst || !cap)
 		return -EINVAL;
 
-	strlcpy(cap->driver, MSM_VIDC_DRV_NAME, sizeof(cap->driver));
+	strscpy(cap->driver, MSM_VIDC_DRV_NAME, sizeof(cap->driver));
 	cap->bus_info[0] = 0;
 	cap->version = MSM_VIDC_VERSION;
 	cap->device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE |
@@ -92,9 +92,9 @@ int msm_vidc_querycap(void *instance, struct v4l2_capability *cap)
 	memset(cap->reserved, 0, sizeof(cap->reserved));
 
 	if (inst->session_type == MSM_VIDC_DECODER)
-		strlcpy(cap->card, MSM_VDEC_DVC_NAME, sizeof(cap->card));
+		strscpy(cap->card, MSM_VDEC_DVC_NAME, sizeof(cap->card));
 	else if (inst->session_type == MSM_VIDC_ENCODER)
-		strlcpy(cap->card, MSM_VENC_DVC_NAME, sizeof(cap->card));
+		strscpy(cap->card, MSM_VENC_DVC_NAME, sizeof(cap->card));
 	else
 		return -EINVAL;
 
@@ -627,8 +627,8 @@ int msm_vidc_enum_framesizes(void *instance, struct v4l2_frmsizeenum *fsize)
 }
 EXPORT_SYMBOL(msm_vidc_enum_framesizes);
 
-static void *vidc_get_userptr(struct device *dev, unsigned long vaddr,
-			unsigned long size, enum dma_data_direction dma_dir)
+static void *vidc_get_userptr(struct vb2_buffer *vb, struct device *dev,
+			unsigned long vaddr, unsigned long size)
 {
 	return (void *)0xdeadbeef;
 }
@@ -1285,11 +1285,14 @@ static inline int vb2_bufq_init(struct msm_vidc_inst *inst,
 		enum v4l2_buf_type type, enum session_type sess)
 {
 	struct vb2_queue *q = NULL;
+	struct mutex *lock = NULL;
 
 	if (type == OUTPUT_MPLANE) {
 		q = &inst->bufq[OUTPUT_PORT].vb2_bufq;
+		lock = &inst->bufq[OUTPUT_PORT].lock;
 	} else if (type == INPUT_MPLANE) {
 		q = &inst->bufq[INPUT_PORT].vb2_bufq;
+		lock = &inst->bufq[INPUT_PORT].lock;
 	} else {
 		s_vpr_e(inst->sid, "buf_type = %d not recognised\n", type);
 		return -EINVAL;
@@ -1304,6 +1307,7 @@ static inline int vb2_bufq_init(struct msm_vidc_inst *inst,
 	q->drv_priv = inst;
 	q->allow_zero_bytesused = !V4L2_TYPE_IS_OUTPUT(type);
 	q->copy_timestamp = 1;
+	q->lock = lock;
 	return vb2_queue_init(q);
 }
 
@@ -1313,7 +1317,6 @@ static int setup_event_queue(void *inst,
 	struct msm_vidc_inst *vidc_inst = (struct msm_vidc_inst *)inst;
 
 	v4l2_fh_init(&vidc_inst->event_handler, pvdev);
-	v4l2_fh_add(&vidc_inst->event_handler);
 
 	return 0;
 }
@@ -1518,9 +1521,11 @@ void *msm_vidc_open(int core_id, int session_type)
 		goto err_invalid_sid;
 	}
 
+#ifdef CONFIG_DEBUG_KERNEL
 	pr_info(VIDC_DBG_TAG "Opening video instance: %pK, %d\n",
 		"high", inst->sid, get_codec_name(inst->sid),
 		inst, session_type);
+#endif
 	mutex_init(&inst->sync_lock);
 	mutex_init(&inst->bufq[OUTPUT_PORT].lock);
 	mutex_init(&inst->bufq[INPUT_PORT].lock);
@@ -1759,7 +1764,6 @@ int msm_vidc_destroy(struct msm_vidc_inst *inst)
 
 	msm_comm_ctrl_deinit(inst);
 
-	v4l2_fh_del(&inst->event_handler);
 	v4l2_fh_exit(&inst->event_handler);
 
 	DEINIT_MSM_VIDC_LIST(&inst->scratchbufs);
@@ -1783,9 +1787,11 @@ int msm_vidc_destroy(struct msm_vidc_inst *inst)
 
 	msm_vidc_debugfs_deinit_inst(inst);
 
+#ifdef CONFIG_DEBUG_KERNEL
 	pr_info(VIDC_DBG_TAG "Closed video instance: %pK\n",
 			"high", inst->sid, get_codec_name(inst->sid),
 			inst);
+#endif
 	put_sid(inst->sid);
 	kfree(inst);
 	return 0;

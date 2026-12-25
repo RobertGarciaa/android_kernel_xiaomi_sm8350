@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/clk-provider.h>
@@ -11,7 +12,6 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/regulator/consumer.h>
-#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "adreno.h"
 #include "adreno_a6xx.h"
@@ -115,8 +115,7 @@ static irqreturn_t a6xx_oob_irq_handler(int irq, void *data)
 
 		dev_err_ratelimited(&rgmu->pdev->dev,
 				"RGMU oob irq error\n");
-		adreno_set_gpu_fault(adreno_dev, ADRENO_GMU_FAULT);
-		adreno_dispatcher_schedule(device);
+		adreno_dispatcher_fault(adreno_dev, ADRENO_GMU_FAULT);
 	}
 	if (status & ~RGMU_OOB_IRQ_MASK)
 		dev_err_ratelimited(&rgmu->pdev->dev,
@@ -154,7 +153,7 @@ static int a6xx_rgmu_oob_set(struct kgsl_device *device,
 
 	gmu_core_regwrite(device, A6XX_GMU_HOST2GMU_INTR_SET, set);
 
-	ret = timed_poll_check(device,
+	ret = gmu_core_timed_poll_check(device,
 			A6XX_GMU_GMU2HOST_INTR_INFO,
 			check,
 			GPU_START_TIMEOUT,
@@ -169,7 +168,7 @@ static int a6xx_rgmu_oob_set(struct kgsl_device *device,
 		dev_err(&rgmu->pdev->dev,
 				"Timed out while setting OOB req:%s status:0x%x\n",
 				oob_to_str(req), status);
-		gmu_fault_snapshot(device);
+		gmu_core_fault_snapshot(device);
 		return ret;
 	}
 
@@ -209,7 +208,7 @@ static void a6xx_rgmu_bcl_config(struct kgsl_device *device, bool on)
 				A6XX_GMU_AO_RGMU_GLM_HW_CRC_DISABLE, 1);
 
 		/* Wait for HW CRC disable ACK */
-		if (timed_poll_check(device,
+		if (gmu_core_timed_poll_check(device,
 				A6XX_GMU_AO_RGMU_GLM_SLEEP_STATUS,
 				BIT(1), GLM_SLEEP_TIMEOUT, BIT(1)))
 			dev_err_ratelimited(&rgmu->pdev->dev,
@@ -281,7 +280,7 @@ static int a6xx_rgmu_ifpc_store(struct kgsl_device *device,
 		requested_idle_level);
 }
 
-static unsigned int a6xx_rgmu_ifpc_show(struct kgsl_device *device)
+static unsigned int a6xx_rgmu_ifpc_isenabled(struct kgsl_device *device)
 {
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(ADRENO_DEVICE(device));
 
@@ -296,17 +295,12 @@ static void a6xx_rgmu_prepare_stop(struct kgsl_device *device)
 }
 
 #define GX_GDSC_POWER_OFF	BIT(6)
-/*
- * a6xx_rgmu_gx_is_on() - Check if GX is on using pwr status register
- * @adreno_dev - Pointer to adreno_device
- * This check should only be performed if the keepalive bit is set or it
- * can be guaranteed that the power state of the GPU will remain unchanged
- */
-static bool a6xx_rgmu_gx_is_on(struct kgsl_device *device)
+bool a6xx_rgmu_gx_is_on(struct adreno_device *adreno_dev)
 {
 	unsigned int val;
 
-	gmu_core_regread(device, A6XX_GMU_SPTPRAC_PWR_CLK_STATUS, &val);
+	gmu_core_regread(KGSL_DEVICE(adreno_dev),
+			A6XX_GMU_SPTPRAC_PWR_CLK_STATUS, &val);
 	return !(val & GX_GDSC_POWER_OFF);
 }
 
@@ -323,6 +317,7 @@ static int a6xx_rgmu_wait_for_lowest_idle(struct adreno_device *adreno_dev)
 
 	ts1 = a6xx_read_alwayson(adreno_dev);
 
+	/* FIXME: readl_poll_timeout? */
 	t = jiffies + msecs_to_jiffies(RGMU_IDLE_TIMEOUT);
 	do {
 		gmu_core_regread(device,
@@ -375,7 +370,7 @@ static int a6xx_rgmu_wait_for_lowest_idle(struct adreno_device *adreno_dev)
 			reg[7], reg[8], reg[9]);
 
 	WARN_ON(1);
-	gmu_fault_snapshot(device);
+	gmu_core_fault_snapshot(device);
 	return -ETIMEDOUT;
 }
 
@@ -386,7 +381,11 @@ static int a6xx_rgmu_wait_for_lowest_idle(struct adreno_device *adreno_dev)
  * the number of XO clock cycles for short hysteresis. This happens
  * after main hysteresis. Here we set it to 0xA cycles, or 0.5 us.
  */
-#define RGMU_PWR_COL_HYST 0x000A1680
+#define A6X_RGMU_LONG_IFPC_HYST	FIELD_PREP(GENMASK(15, 0), 0x1680)
+#define A6X_RGMU_SHORT_IFPC_HYST	FIELD_PREP(GENMASK(31, 16), 0xA)
+
+/* Minimum IFPC timer (200usec) allowed to override default value */
+#define A6X_RGMU_LONG_IFPC_HYST_FLOOR	FIELD_PREP(GENMASK(15, 0), 0x0F00)
 
 /* HOSTTOGMU and TIMER0/1 interrupt mask: 0x20060 */
 #define RGMU_INTR_EN_MASK  (BIT(5) | BIT(6) | BIT(17))
@@ -418,7 +417,7 @@ static int a6xx_rgmu_fw_start(struct adreno_device *adreno_dev,
 	/* IFPC Feature Enable */
 	if (rgmu->idle_level == GPU_HW_IFPC) {
 		gmu_core_regwrite(device, A6XX_GMU_PWR_COL_INTER_FRAME_HYST,
-				RGMU_PWR_COL_HYST);
+				A6X_RGMU_SHORT_IFPC_HYST | adreno_dev->ifpc_hyst);
 		gmu_core_regwrite(device, A6XX_GMU_PWR_COL_INTER_FRAME_CTRL,
 				BIT(0));
 	}
@@ -454,12 +453,12 @@ static int a6xx_rgmu_fw_start(struct adreno_device *adreno_dev,
 	/* Bring rgmu out of reset */
 	gmu_core_regwrite(device, A6XX_RGMU_CX_PCC_CTRL, 1);
 
-	if (timed_poll_check(device, A6XX_RGMU_CX_PCC_INIT_RESULT,
+	if (gmu_core_timed_poll_check(device, A6XX_RGMU_CX_PCC_INIT_RESULT,
 			BIT(0), RGMU_START_TIMEOUT, BIT(0))) {
 		gmu_core_regread(device, A6XX_RGMU_CX_PCC_DEBUG, &status);
 		dev_err(&rgmu->pdev->dev,
 				"rgmu boot Failed. status:%08x\n", status);
-		gmu_fault_snapshot(device);
+		gmu_core_fault_snapshot(device);
 		return -ETIMEDOUT;
 	}
 
@@ -482,14 +481,15 @@ static void a6xx_rgmu_notify_slumber(struct adreno_device *adreno_dev)
 
 static void a6xx_rgmu_disable_clks(struct adreno_device *adreno_dev)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int  ret;
 
 	/* Check GX GDSC is status */
-	if (a6xx_rgmu_gx_is_on(device)) {
+	if (a6xx_rgmu_gx_is_on(adreno_dev)) {
 
-		if (IS_ERR_OR_NULL(rgmu->gx_gdsc))
+		if (IS_ERR_OR_NULL(pwr->gx_gdsc))
 			return;
 
 		/*
@@ -497,53 +497,28 @@ static void a6xx_rgmu_disable_clks(struct adreno_device *adreno_dev)
 		 * reference count in clk driver so next disable call will
 		 * turn off the GDSC.
 		 */
-		ret = regulator_enable(rgmu->gx_gdsc);
+		ret = regulator_enable(pwr->gx_gdsc);
 		if (ret)
 			dev_err(&rgmu->pdev->dev,
 					"Fail to enable gx gdsc:%d\n", ret);
 
-		ret = regulator_disable(rgmu->gx_gdsc);
+		ret = regulator_disable(pwr->gx_gdsc);
 		if (ret)
 			dev_err(&rgmu->pdev->dev,
 					"Fail to disable gx gdsc:%d\n", ret);
 
-		if (a6xx_rgmu_gx_is_on(device))
+		if (a6xx_rgmu_gx_is_on(adreno_dev))
 			dev_err(&rgmu->pdev->dev, "gx is stuck on\n");
 	}
 
 	clk_bulk_disable_unprepare(rgmu->num_clks, rgmu->clks);
 }
 
-static int a6xx_rgmu_disable_gdsc(struct adreno_device *adreno_dev)
-{
-	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-
-	/* Wait up to 5 seconds for the regulator to go off */
-	if (kgsl_regulator_disable_wait(rgmu->cx_gdsc, 5000))
-		return 0;
-
-	dev_err(&rgmu->pdev->dev, "RGMU CX gdsc off timeout\n");
-
-	device->state = KGSL_STATE_NONE;
-
-	return -ETIMEDOUT;
-}
-
-
-static void a6xx_rgmu_halt_execution(struct kgsl_device *device);
-
 void a6xx_rgmu_snapshot(struct adreno_device *adreno_dev,
 	struct kgsl_snapshot *snapshot)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
-
-	/*
-	 * Halt RGMU execution so that GX will not
-	 * be collapsed while dumping snapshot.
-	 */
-	a6xx_rgmu_halt_execution(device);
 
 	adreno_snapshot_registers(device, snapshot, a6xx_rgmu_registers,
 			ARRAY_SIZE(a6xx_rgmu_registers) / 2);
@@ -560,10 +535,13 @@ void a6xx_rgmu_snapshot(struct adreno_device *adreno_dev,
 
 static void a6xx_rgmu_suspend(struct adreno_device *adreno_dev)
 {
-	a6xx_rgmu_irq_disable(adreno_dev);
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
+	a6xx_rgmu_irq_disable(adreno_dev);
 	a6xx_rgmu_disable_clks(adreno_dev);
-	a6xx_rgmu_disable_gdsc(adreno_dev);
+	kgsl_pwrctrl_disable_cx_gdsc(device);
+
+	kgsl_pwrctrl_set_state(KGSL_DEVICE(adreno_dev), KGSL_STATE_NONE);
 }
 
 static int a6xx_rgmu_enable_clks(struct adreno_device *adreno_dev)
@@ -595,22 +573,6 @@ static int a6xx_rgmu_enable_clks(struct adreno_device *adreno_dev)
 	device->state = KGSL_STATE_AWARE;
 
 	return 0;
-}
-
-static int a6xx_rgmu_enable_gdsc(struct adreno_device *adreno_dev)
-{
-	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
-	int ret;
-
-	if (IS_ERR_OR_NULL(rgmu->cx_gdsc))
-		return 0;
-
-	ret = regulator_enable(rgmu->cx_gdsc);
-	if (ret)
-		dev_err(&rgmu->pdev->dev,
-			"Fail to enable CX gdsc:%d\n", ret);
-
-	return ret;
 }
 
 /*
@@ -646,7 +608,7 @@ static int a6xx_rgmu_load_firmware(struct adreno_device *adreno_dev)
 }
 
 /* Halt RGMU execution */
-static void a6xx_rgmu_halt_execution(struct kgsl_device *device)
+static void a6xx_rgmu_halt_execution(struct kgsl_device *device, bool force)
 {
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(ADRENO_DEVICE(device));
 	unsigned int index, status, fence;
@@ -702,7 +664,7 @@ static void a6xx_rgmu_power_off(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int ret;
 
-	kgsl_pwrctrl_axi(device, KGSL_PWRFLAGS_OFF);
+	kgsl_pwrctrl_axi(device, false);
 
 	if (device->gmu_fault)
 		return a6xx_rgmu_suspend(adreno_dev);
@@ -719,9 +681,11 @@ static void a6xx_rgmu_power_off(struct adreno_device *adreno_dev)
 
 	a6xx_rgmu_irq_disable(adreno_dev);
 	a6xx_rgmu_disable_clks(adreno_dev);
-	a6xx_rgmu_disable_gdsc(adreno_dev);
+	kgsl_pwrctrl_disable_cx_gdsc(device);
 
 	kgsl_pwrctrl_clear_l3_vote(device);
+
+	kgsl_pwrctrl_set_state(device, KGSL_STATE_NONE);
 }
 
 static int a6xx_rgmu_clock_set(struct adreno_device *adreno_dev,
@@ -749,12 +713,7 @@ static int a6xx_gpu_boot(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int ret;
 
-	/* Clear any GPU faults that might have been left over */
-	adreno_clear_gpu_fault(adreno_dev);
-
 	adreno_set_active_ctxs_null(adreno_dev);
-
-	adreno_ringbuffer_set_global(adreno_dev, 0);
 
 	ret = kgsl_mmu_start(device);
 	if (ret)
@@ -764,7 +723,8 @@ static int a6xx_gpu_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err_oob_clear;
 
-	adreno_clear_dcvs_counters(adreno_dev);
+	/* Clear the busy_data stats - we're starting over from scratch */
+	memset(&adreno_dev->busy_data, 0, sizeof(adreno_dev->busy_data));
 
 	/* Restore performance counter registers with saved values */
 	adreno_perfcounter_restore(adreno_dev);
@@ -786,6 +746,14 @@ static int a6xx_gpu_boot(struct adreno_device *adreno_dev)
 		a6xx_disable_gpu_irq(adreno_dev);
 		goto err_oob_clear;
 	}
+
+	/*
+	 * At this point it is safe to assume that we recovered. Setting
+	 * this field allows us to take a new snapshot for the next failure
+	 * if we are prioritizing the first unrecoverable snapshot.
+	 */
+	if (device->snapshot)
+		device->snapshot->recovered = true;
 
 	/* Start the dispatcher */
 	adreno_dispatcher_start(device);
@@ -810,19 +778,22 @@ static int a6xx_rgmu_boot(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int ret;
 
-	trace_kgsl_pwr_request_state(device, KGSL_STATE_AWARE);
+	kgsl_pwrctrl_request_state(device, KGSL_STATE_AWARE);
 
-	ret = a6xx_rgmu_enable_gdsc(adreno_dev);
+	ret = kgsl_pwrctrl_enable_cx_gdsc(device);
 	if (ret)
 		return ret;
 
 	ret = a6xx_rgmu_enable_clks(adreno_dev);
 	if (ret) {
-		a6xx_rgmu_disable_gdsc(adreno_dev);
+		kgsl_pwrctrl_disable_cx_gdsc(device);
 		return ret;
 	}
 
 	a6xx_rgmu_irq_enable(adreno_dev);
+
+	/* Clear any GPU faults that might have been left over */
+	adreno_clear_gpu_fault(adreno_dev);
 
 	ret = a6xx_rgmu_fw_start(adreno_dev, GMU_COLD_BOOT);
 	if (ret)
@@ -833,13 +804,13 @@ static int a6xx_rgmu_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err;
 
-	ret = kgsl_pwrctrl_axi(device, KGSL_PWRFLAGS_ON);
+	ret = kgsl_pwrctrl_axi(device, true);
 	if (ret)
 		goto err;
 
 	device->gmu_fault = false;
 
-	trace_kgsl_pwr_set_state(device, KGSL_STATE_AWARE);
+	kgsl_pwrctrl_set_state(device, KGSL_STATE_AWARE);
 
 	return 0;
 
@@ -856,15 +827,33 @@ static void rgmu_idle_check(struct work_struct *work)
 	struct kgsl_device *device = container_of(work,
 					struct kgsl_device, idle_check_ws);
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	int ret;
 
 	mutex_lock(&device->mutex);
 
 	if (test_bit(GMU_DISABLE_SLUMBER, &device->gmu_core.flags))
 		goto done;
 
-	if (!atomic_read(&device->active_cnt)) {
-		a6xx_power_off(adreno_dev);
-	} else {
+	if (atomic_read(&device->active_cnt) || time_is_after_jiffies(device->idle_jiffies)) {
+		kgsl_pwrscale_update(device);
+		kgsl_start_idle_timer(device);
+		goto done;
+	}
+
+	spin_lock(&device->submit_lock);
+
+	if (device->submit_now) {
+		spin_unlock(&device->submit_lock);
+		kgsl_pwrscale_update(device);
+		kgsl_start_idle_timer(device);
+		goto done;
+	}
+
+	device->skip_inline_submit = true;
+	spin_unlock(&device->submit_lock);
+
+	ret = a6xx_power_off(adreno_dev);
+	if (ret == -EBUSY) {
 		kgsl_pwrscale_update(device);
 		kgsl_start_idle_timer(device);
 	}
@@ -890,7 +879,7 @@ static int a6xx_boot(struct adreno_device *adreno_dev)
 	if (test_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags))
 		return 0;
 
-	trace_kgsl_pwr_request_state(device, KGSL_STATE_ACTIVE);
+	kgsl_pwrctrl_request_state(device, KGSL_STATE_ACTIVE);
 
 	ret = a6xx_rgmu_boot(adreno_dev);
 	if (ret)
@@ -907,9 +896,8 @@ static int a6xx_boot(struct adreno_device *adreno_dev)
 	set_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags);
 
 	device->pwrctrl.last_stat_updated = ktime_get();
-	device->state = KGSL_STATE_ACTIVE;
 
-	trace_kgsl_pwr_set_state(device, KGSL_STATE_ACTIVE);
+	kgsl_pwrctrl_set_state(device, KGSL_STATE_ACTIVE);
 
 	return 0;
 }
@@ -931,7 +919,7 @@ static void a6xx_rgmu_touch_wakeup(struct adreno_device *adreno_dev)
 	if (test_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags))
 		goto done;
 
-	trace_kgsl_pwr_request_state(device, KGSL_STATE_ACTIVE);
+	kgsl_pwrctrl_request_state(device, KGSL_STATE_ACTIVE);
 
 	ret = a6xx_rgmu_boot(adreno_dev);
 	if (ret)
@@ -946,9 +934,8 @@ static void a6xx_rgmu_touch_wakeup(struct adreno_device *adreno_dev)
 	set_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags);
 
 	device->pwrctrl.last_stat_updated = ktime_get();
-	device->state = KGSL_STATE_ACTIVE;
 
-	trace_kgsl_pwr_set_state(device, KGSL_STATE_ACTIVE);
+	kgsl_pwrctrl_set_state(device, KGSL_STATE_ACTIVE);
 
 done:
 	/*
@@ -971,11 +958,7 @@ static int a6xx_first_boot(struct adreno_device *adreno_dev)
 	if (test_bit(RGMU_PRIV_FIRST_BOOT_DONE, &rgmu->flags))
 		return a6xx_boot(adreno_dev);
 
-	ret = adreno_dispatcher_init(adreno_dev);
-	if (ret)
-		return ret;
-
-	ret = adreno_ringbuffer_init(adreno_dev);
+	ret = a6xx_ringbuffer_init(adreno_dev);
 	if (ret)
 		return ret;
 
@@ -991,7 +974,7 @@ static int a6xx_first_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	trace_kgsl_pwr_request_state(device, KGSL_STATE_ACTIVE);
+	kgsl_pwrctrl_request_state(device, KGSL_STATE_ACTIVE);
 
 	ret = a6xx_rgmu_boot(adreno_dev);
 	if (ret)
@@ -1003,21 +986,28 @@ static int a6xx_first_boot(struct adreno_device *adreno_dev)
 
 	adreno_get_bus_counters(adreno_dev);
 
-	adreno_dev->profile_buffer = kgsl_allocate_global(device, PAGE_SIZE, 0,
-				0, 0, "alwayson");
-
-	adreno_dev->profile_index = 0;
-
-	if (!IS_ERR(adreno_dev->profile_buffer))
-		set_bit(ADRENO_DEVICE_DRAWOBJ_PROFILE, &adreno_dev->priv);
+	adreno_create_profile_buffer(adreno_dev);
 
 	set_bit(RGMU_PRIV_FIRST_BOOT_DONE, &rgmu->flags);
 	set_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags);
 
-	device->pwrctrl.last_stat_updated = ktime_get();
-	device->state = KGSL_STATE_ACTIVE;
+	/*
+	 * There is a possible deadlock scenario during kgsl firmware reading
+	 * (request_firmware) and devfreq update calls. During first boot, kgsl
+	 * device mutex is held and then request_firmware is called for reading
+	 * firmware. request_firmware internally takes dev_pm_qos_mtx lock.
+	 * Whereas in case of devfreq update calls triggered by thermal/bcl or
+	 * devfreq sysfs, it first takes the same dev_pm_qos_mtx lock and then
+	 * tries to take kgsl device mutex as part of get_dev_status/target
+	 * calls. This results in deadlock when both thread are unable to acquire
+	 * the mutex held by other thread. Enable devfreq updates now as we are
+	 * done reading all firmware files.
+	 */
+	device->pwrscale.devfreq_enabled = true;
 
-	trace_kgsl_pwr_set_state(device, KGSL_STATE_ACTIVE);
+	device->pwrctrl.last_stat_updated = ktime_get();
+
+	kgsl_pwrctrl_set_state(device, KGSL_STATE_ACTIVE);
 
 	return 0;
 }
@@ -1048,17 +1038,27 @@ static int a6xx_power_off(struct adreno_device *adreno_dev)
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
 	int ret;
 
+	adreno_suspend_context(device);
+
+	/*
+	 * adreno_suspend_context() unlocks the device mutex, which
+	 * could allow a concurrent thread to attempt SLUMBER sequence.
+	 * Hence, check the flags before proceeding with SLUMBER.
+	 */
 	if (!test_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags))
 		return 0;
 
-	trace_kgsl_pwr_request_state(device, KGSL_STATE_SLUMBER);
-
-	adreno_suspend_context(device);
+	kgsl_pwrctrl_request_state(device, KGSL_STATE_SLUMBER);
 
 	ret = a6xx_rgmu_oob_set(device, oob_gpu);
 	if (ret) {
 		a6xx_rgmu_oob_clear(device, oob_gpu);
 		goto no_gx_power;
+	}
+
+	if (a6xx_irq_pending(adreno_dev)) {
+		a6xx_gmu_oob_clear(device, oob_gpu);
+		return -EBUSY;
 	}
 
 	kgsl_pwrscale_update_stats(device);
@@ -1082,7 +1082,7 @@ no_gx_power:
 	adreno_wait_for_halt_ack(device, A6XX_GBIF_HALT_ACK,
 		A6XX_GBIF_CLIENT_HALT_MASK);
 
-	kgsl_pwrctrl_irq(device, KGSL_PWRFLAGS_OFF);
+	kgsl_pwrctrl_irq(device, false);
 
 	a6xx_rgmu_power_off(adreno_dev);
 
@@ -1092,32 +1092,31 @@ no_gx_power:
 
 	adreno_ringbuffer_stop(adreno_dev);
 
-	if (!IS_ERR_OR_NULL(adreno_dev->gpu_llc_slice))
-		llcc_slice_deactivate(adreno_dev->gpu_llc_slice);
-
-	if (!IS_ERR_OR_NULL(adreno_dev->gpuhtw_llc_slice))
-		llcc_slice_deactivate(adreno_dev->gpuhtw_llc_slice);
+	adreno_llcc_slice_deactivate(adreno_dev);
 
 	clear_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags);
 
-	del_timer_sync(&device->idle_timer);
+	timer_delete_sync(&device->idle_timer);
 
 	kgsl_pwrscale_sleep(device);
 
-	trace_kgsl_pwr_set_state(device, KGSL_STATE_SLUMBER);
+	kgsl_pwrctrl_set_state(device, KGSL_STATE_SLUMBER);
 
 	return ret;
 }
 
-int a6xx_rgmu_restart(struct kgsl_device *device)
+int a6xx_rgmu_reset(struct adreno_device *adreno_dev)
 {
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
 
 	a6xx_disable_gpu_irq(adreno_dev);
 
 	/* Hard reset the rgmu and gpu */
 	a6xx_rgmu_suspend(adreno_dev);
+
+	a6xx_reset_preempt_records(adreno_dev);
+
+	adreno_llcc_slice_deactivate(adreno_dev);
 
 	clear_bit(RGMU_PRIV_GPU_STARTED, &rgmu->flags);
 
@@ -1158,7 +1157,7 @@ static int a6xx_rgmu_pm_suspend(struct adreno_device *adreno_dev)
 	if (test_bit(RGMU_PRIV_PM_SUSPEND, &rgmu->flags))
 		return 0;
 
-	trace_kgsl_pwr_request_state(device, KGSL_STATE_SUSPEND);
+	kgsl_pwrctrl_request_state(device, KGSL_STATE_SUSPEND);
 
 	/* Halt any new submissions */
 	reinit_completion(&device->halt_gate);
@@ -1179,9 +1178,9 @@ static int a6xx_rgmu_pm_suspend(struct adreno_device *adreno_dev)
 
 	set_bit(RGMU_PRIV_PM_SUSPEND, &rgmu->flags);
 
-	adreno_dispatcher_halt(device);
+	adreno_get_gpu_halt(adreno_dev);
 
-	trace_kgsl_pwr_set_state(device, KGSL_STATE_SUSPEND);
+	kgsl_pwrctrl_set_state(device, KGSL_STATE_SUSPEND);
 
 	return 0;
 err:
@@ -1194,11 +1193,11 @@ static void a6xx_rgmu_pm_resume(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
 
-	if (WARN(!test_bit(RGMU_PRIV_PM_SUSPEND, &rgmu->flags),
+	if (WARN(!test_bit(GMU_PRIV_PM_SUSPEND, &rgmu->flags),
 		"resume invoked without a suspend\n"))
 		return;
 
-	adreno_dispatcher_unhalt(device);
+	adreno_put_gpu_halt(adreno_dev);
 
 	clear_bit(RGMU_PRIV_PM_SUSPEND, &rgmu->flags);
 
@@ -1208,9 +1207,9 @@ static void a6xx_rgmu_pm_resume(struct adreno_device *adreno_dev)
 static const struct gmu_dev_ops a6xx_rgmudev = {
 	.oob_set = a6xx_rgmu_oob_set,
 	.oob_clear = a6xx_rgmu_oob_clear,
-	.gx_is_on = a6xx_rgmu_gx_is_on,
 	.ifpc_store = a6xx_rgmu_ifpc_store,
-	.ifpc_show = a6xx_rgmu_ifpc_show,
+	.ifpc_isenabled = a6xx_rgmu_ifpc_isenabled,
+	.send_nmi = a6xx_rgmu_halt_execution,
 };
 
 static int a6xx_rgmu_irq_probe(struct kgsl_device *device)
@@ -1232,30 +1231,6 @@ static int a6xx_rgmu_irq_probe(struct kgsl_device *device)
 
 	rgmu->rgmu_interrupt_num = ret;
 	return 0;
-}
-
-static int a6xx_rgmu_regulators_probe(struct a6xx_rgmu_device *rgmu)
-{
-	int ret = 0;
-
-	rgmu->cx_gdsc = devm_regulator_get(&rgmu->pdev->dev, "vddcx");
-	if (IS_ERR(rgmu->cx_gdsc)) {
-		ret = PTR_ERR(rgmu->cx_gdsc);
-		if (ret != -EPROBE_DEFER)
-			dev_err(&rgmu->pdev->dev,
-				"Couldn't get CX gdsc error:%d\n", ret);
-		return ret;
-	}
-
-	rgmu->gx_gdsc = devm_regulator_get(&rgmu->pdev->dev, "vdd");
-	if (IS_ERR(rgmu->gx_gdsc)) {
-		ret = PTR_ERR(rgmu->gx_gdsc);
-		if (ret != -EPROBE_DEFER)
-			dev_err(&rgmu->pdev->dev,
-				"Couldn't get GX gdsc error:%d\n", ret);
-	}
-
-	return ret;
 }
 
 static int a6xx_rgmu_clocks_probe(struct a6xx_rgmu_device *rgmu,
@@ -1323,7 +1298,13 @@ int a6xx_rgmu_device_probe(struct platform_device *pdev,
 
 	adreno_dev = &a6xx_dev->adreno_dev;
 
+	adreno_dev->irq_mask = A6XX_INT_MASK;
+
 	ret = a6xx_probe_common(pdev, adreno_dev, chipid, gpucore);
+	if (ret)
+		return ret;
+
+	ret = adreno_dispatcher_init(adreno_dev);
 	if (ret)
 		return ret;
 
@@ -1333,9 +1314,16 @@ int a6xx_rgmu_device_probe(struct platform_device *pdev,
 
 	timer_setup(&device->idle_timer, rgmu_idle_timer, 0);
 
-	adreno_dev->irq_mask = A6XX_INT_MASK;
-
 	return 0;
+}
+
+int a6xx_rgmu_add_to_minidump(struct adreno_device *adreno_dev)
+{
+	struct a6xx_device *a6xx_dev = container_of(adreno_dev,
+					struct a6xx_device, adreno_dev);
+
+	return kgsl_add_va_to_minidump(adreno_dev->dev.dev, KGSL_A6XX_DEVICE,
+				(void *)(a6xx_dev), sizeof(struct a6xx_device));
 }
 
 /* Do not access any RGMU registers in RGMU probe function */
@@ -1344,13 +1332,12 @@ static int a6xx_rgmu_probe(struct kgsl_device *device,
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
-	struct resource *res;
 	int ret;
 
 	rgmu->pdev = pdev;
 
 	/* Set up RGMU regulators */
-	ret = a6xx_rgmu_regulators_probe(rgmu);
+	ret = kgsl_pwrctrl_probe_regulators(device, pdev);
 	if (ret)
 		return ret;
 
@@ -1359,26 +1346,11 @@ static int a6xx_rgmu_probe(struct kgsl_device *device,
 	if (ret)
 		return ret;
 
-	/* Map and reserve RGMU CSRs registers */
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "kgsl_rgmu");
-	if (!res) {
-		dev_err(&pdev->dev, "The RGMU register region isn't defined\n");
-		return -ENODEV;
-	}
-
-	device->gmu_core.gmu2gpu_offset = (res->start - device->reg_phys) >> 2;
-	device->gmu_core.reg_len = resource_size(res);
-	/*
-	 * We can't use devm_ioremap_resource here because we purposely double
-	 * map the gpu_cc registers for debugging purposes
-	 */
-	device->gmu_core.reg_virt = devm_ioremap(&pdev->dev,
-			res->start,
-			resource_size(res));
-
-	if (IS_ERR(device->gmu_core.reg_virt)) {
+	ret = kgsl_regmap_add_region(&device->regmap, pdev,
+		"kgsl_rgmu", NULL, NULL);
+	if (ret) {
 		dev_err(&pdev->dev, "Unable to map the RGMU registers\n");
-		return PTR_ERR(device->gmu_core.reg_virt);
+		return ret;
 	}
 
 	/* Initialize OOB and RGMU interrupts */
@@ -1386,16 +1358,14 @@ static int a6xx_rgmu_probe(struct kgsl_device *device,
 	if (ret)
 		return ret;
 
-	/* Don't enable RGMU interrupts until RGMU started */
-	/* We cannot use rgmu_irq_disable because it writes registers */
-	disable_irq(rgmu->rgmu_interrupt_num);
-	disable_irq(rgmu->oob_interrupt_num);
-
 	/* Set up RGMU idle states */
-	if (ADRENO_FEATURE(ADRENO_DEVICE(device), ADRENO_IFPC))
+	if (ADRENO_FEATURE(ADRENO_DEVICE(device), ADRENO_IFPC)) {
 		rgmu->idle_level = GPU_HW_IFPC;
-	else
+		adreno_dev->ifpc_hyst = A6X_RGMU_LONG_IFPC_HYST;
+		adreno_dev->ifpc_hyst_floor = A6X_RGMU_LONG_IFPC_HYST_FLOOR;
+	} else {
 		rgmu->idle_level = GPU_HW_ACTIVE;
+	}
 
 	set_bit(GMU_ENABLED, &device->gmu_core.flags);
 	device->gmu_core.dev_ops = &a6xx_rgmudev;
@@ -1434,10 +1404,9 @@ static int a6xx_rgmu_probe_dev(struct platform_device *pdev)
 	return component_add(&pdev->dev, &a6xx_rgmu_component_ops);
 }
 
-static int a6xx_rgmu_remove_dev(struct platform_device *pdev)
+static void a6xx_rgmu_remove_dev(struct platform_device *pdev)
 {
 	component_del(&pdev->dev, &a6xx_rgmu_component_ops);
-	return 0;
 }
 
 static const struct of_device_id a6xx_rgmu_match_table[] = {

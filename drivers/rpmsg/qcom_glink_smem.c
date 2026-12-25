@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2016, 2019 Linaro Ltd
- * Copyright (c) 2018-2019, The Linux Foundation, All rights reserved.
+ * Copyright (c) 2016, Linaro Ltd
  */
 
 #include <linux/io.h>
@@ -46,12 +45,6 @@ struct glink_smem_pipe {
 };
 
 #define to_smem_pipe(p) container_of(p, struct glink_smem_pipe, native)
-
-static void glink_smem_rx_reset(struct qcom_glink_pipe *np)
-{
-	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	*pipe->tail = 0;
-}
 
 static size_t glink_smem_rx_avail(struct qcom_glink_pipe *np)
 {
@@ -104,6 +97,13 @@ static void glink_smem_rx_peak(struct qcom_glink_pipe *np,
 	if (tail >= pipe->native.length)
 		tail -= pipe->native.length;
 
+	/*
+	 * Order the availability (head) read in glink_smem_rx_avail()
+	 * against the FIFO payload read below, so APPS never consumes
+	 * stale data the remote has not yet published.
+	 */
+	rmb();
+
 	len = min_t(size_t, count, pipe->native.length - tail);
 	if (len)
 		memcpy_fromio(data, pipe->fifo + tail, len);
@@ -125,12 +125,6 @@ static void glink_smem_rx_advance(struct qcom_glink_pipe *np,
 		tail %= pipe->native.length;
 
 	*pipe->tail = cpu_to_le32(tail);
-}
-
-static void glink_smem_tx_reset(struct qcom_glink_pipe *np)
-{
-	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	*pipe->head = 0;
 }
 
 static size_t glink_smem_tx_avail(struct qcom_glink_pipe *np)
@@ -292,13 +286,11 @@ struct qcom_glink *qcom_glink_smem_register(struct device *parent,
 		goto err_put_dev;
 	}
 
-	rx_pipe->native.reset = glink_smem_rx_reset;
 	rx_pipe->native.avail = glink_smem_rx_avail;
 	rx_pipe->native.peak = glink_smem_rx_peak;
 	rx_pipe->native.advance = glink_smem_rx_advance;
 	rx_pipe->remote_pid = remote_pid;
 
-	tx_pipe->native.reset = glink_smem_tx_reset;
 	tx_pipe->native.avail = glink_smem_tx_avail;
 	tx_pipe->native.write = glink_smem_tx_write;
 	tx_pipe->remote_pid = remote_pid;
@@ -307,7 +299,7 @@ struct qcom_glink *qcom_glink_smem_register(struct device *parent,
 	*tx_pipe->head = 0;
 
 	glink = qcom_glink_native_probe(dev,
-					GLINK_FEATURE_INTENT_REUSE,
+					GLINK_FEATURE_INTENT_REUSE | GLINK_FEATURE_ZERO_COPY,
 					&rx_pipe->native, &tx_pipe->native,
 					false);
 	if (IS_ERR(glink)) {
@@ -324,8 +316,17 @@ err_put_dev:
 }
 EXPORT_SYMBOL_GPL(qcom_glink_smem_register);
 
+int qcom_glink_smem_start(struct qcom_glink *glink)
+{
+	return qcom_glink_native_start(glink);
+}
+EXPORT_SYMBOL(qcom_glink_smem_start);
+
 void qcom_glink_smem_unregister(struct qcom_glink *glink)
 {
+	if (!glink)
+		return;
+
 	qcom_glink_native_remove(glink);
 	qcom_glink_native_unregister(glink);
 }

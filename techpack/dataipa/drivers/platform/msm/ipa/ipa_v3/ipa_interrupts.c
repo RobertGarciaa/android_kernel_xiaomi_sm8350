@@ -86,13 +86,15 @@ static void ipa3_deferred_interrupt_work(struct work_struct *work)
 	kfree(work_data);
 }
 
-static bool ipa3_is_valid_ep(u32 ep_suspend_data)
+static bool ipa3_is_valid_ep(u32 ep_suspend_data, u8 ep_reg_idx)
 {
 	u32 bmsk = 1;
 	u32 i = 0;
+	u32 reg_add = ep_reg_idx << 5;
 
 	for (i = 0; i < ipa3_ctx->ipa_num_pipes; i++) {
-		if ((ep_suspend_data & bmsk) && (ipa3_ctx->ep[i].valid))
+		if ((ep_suspend_data & bmsk) &&
+			(ipa3_ctx->ep[i + reg_add].valid))
 			return true;
 		bmsk = bmsk << 1;
 	}
@@ -103,10 +105,11 @@ static int ipa3_handle_interrupt(int irq_num, bool isr_context)
 {
 	struct ipa3_interrupt_info interrupt_info;
 	struct ipa3_interrupt_work_wrap *work_data;
-	u32 suspend_data;
+	u32 suspend_data[IPA_EP_ARR_SIZE];
 	void *interrupt_data = NULL;
 	struct ipa_tx_suspend_irq_data *suspend_interrupt_data = NULL;
-	int res;
+	int res, i;
+	bool valid;
 
 	interrupt_info = ipa_interrupt_to_cb[irq_num];
 	if (interrupt_info.handler == NULL) {
@@ -119,16 +122,37 @@ static int ipa3_handle_interrupt(int irq_num, bool isr_context)
 	case IPA_TX_SUSPEND_IRQ:
 		IPADBG_LOW("processing TX_SUSPEND interrupt\n");
 		ipa3_tx_suspend_interrupt_wa();
-		suspend_data = ipahal_read_reg_n(IPA_SUSPEND_IRQ_INFO_EE_n,
-			ipa_ee);
-		IPADBG_LOW("get interrupt %d\n", suspend_data);
+		valid = 0;
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0) {
+			for (i = 0; i < IPA_EP_ARR_SIZE; i++) {
+				suspend_data[i] = ipahal_read_reg_nk(
+					IPA_SUSPEND_IRQ_INFO_EE_n_REG_k,
+					ipa_ee, i);
+				if (ipa3_is_valid_ep(suspend_data[i], i))
+					valid = true;
+				IPADBG_LOW("get interrupt %d\n",
+					suspend_data[i]);
 
-		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v3_1) {
-			/* Clearing L2 interrupts status */
-			ipahal_write_reg_n(IPA_SUSPEND_IRQ_CLR_EE_n,
-				ipa_ee, suspend_data);
+				/* Clearing L2 interrupts status */
+				ipahal_write_reg_nk(
+					IPA_SUSPEND_IRQ_CLR_EE_n_REG_k,
+					ipa_ee, i, suspend_data[i]);
+			}
+		} else {
+			suspend_data[0] = ipahal_read_reg_n(
+				IPA_SUSPEND_IRQ_INFO_EE_n,
+				ipa_ee);
+			if (ipa3_is_valid_ep(suspend_data[0], 0))
+				valid = true;
+			IPADBG_LOW("get interrupt %d\n", suspend_data[0]);
+
+			if (ipa3_ctx->ipa_hw_type >= IPA_HW_v3_1) {
+				/* Clearing L2 interrupts status */
+				ipahal_write_reg_n(IPA_SUSPEND_IRQ_CLR_EE_n,
+					ipa_ee, suspend_data[0]);
+			}
 		}
-		if (!ipa3_is_valid_ep(suspend_data))
+		if (!valid)
 			return 0;
 
 		suspend_interrupt_data =
@@ -137,8 +161,24 @@ static int ipa3_handle_interrupt(int irq_num, bool isr_context)
 			IPAERR("failed allocating suspend_interrupt_data\n");
 			return -ENOMEM;
 		}
-		suspend_interrupt_data->endpoints = suspend_data;
+
+		for (i = 0; i < IPA_EP_ARR_SIZE; i++)
+			suspend_interrupt_data->endpoints[i] = suspend_data[i];
 		interrupt_data = suspend_interrupt_data;
+		break;
+	case IPA_UC_IRQ_0:
+		if (ipa3_ctx->apply_rg10_wa) {
+			/*
+			 * Early detect of uC crash. If RG10 workaround is
+			 * enable uC crash will not be detected as before
+			 * processing uC event the interrupt is cleared using
+			 * uC register write which times out as it crashed
+			 * already.
+			 */
+			if (ipa3_ctx->uc_ctx.uc_sram_mmio->eventOp ==
+				IPA_HW_2_CPU_EVENT_ERROR)
+					ipa3_ctx->uc_ctx.uc_failed = true;
+		}
 		break;
 	default:
 		break;
@@ -202,7 +242,10 @@ static void ipa3_enable_tx_suspend_wa(struct work_struct *work)
 	en |= suspend_bmask;
 	IPADBG("enable TX_SUSPEND_IRQ, IPA_IRQ_EN_EE reg, write val = %u\n"
 		, en);
-	ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, en);
+	if (ipa3_ctx->apply_rg10_wa)
+		ipa3_uc_rg10_write_reg(IPA_IRQ_EN_EE_n, ipa_ee, en);
+	else
+		ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, en);
 	ipa3_process_interrupts(false);
 	IPA_ACTIVE_CLIENTS_DEC_SIMPLE();
 
@@ -230,7 +273,10 @@ static void ipa3_tx_suspend_interrupt_wa(void)
 	val &= ~suspend_bmask;
 	IPADBG("Disabling TX_SUSPEND_IRQ, write val: %u to IPA_IRQ_EN_EE reg\n",
 		val);
-	ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, val);
+	if (ipa3_ctx->apply_rg10_wa)
+		ipa3_uc_rg10_write_reg(IPA_IRQ_EN_EE_n, ipa_ee, val);
+	else
+		ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, val);
 
 	IPADBG_LOW(" processing suspend interrupt work-around, delayed work\n");
 
@@ -284,9 +330,14 @@ static void ipa3_process_interrupts(bool isr_context)
 				 * Clear uC interrupt before processing to avoid
 				 * clearing unhandled interrupts
 				 */
-				if (uc_irq)
-					ipahal_write_reg_n(IPA_IRQ_CLR_EE_n,
-							ipa_ee, bmsk);
+				if (uc_irq) {
+					if (ipa3_ctx->apply_rg10_wa)
+						ipa3_uc_rg10_write_reg(IPA_IRQ_CLR_EE_n,
+								ipa_ee, bmsk);
+					else
+						ipahal_write_reg_n(IPA_IRQ_CLR_EE_n,
+								ipa_ee, bmsk);
+				}
 
 				/*
 				 * handle the interrupt with spin_lock
@@ -303,12 +354,23 @@ static void ipa3_process_interrupts(bool isr_context)
 				 * Clear non uC interrupt after processing
 				 * to avoid clearing interrupt data
 				 */
-				if (!uc_irq)
-					ipahal_write_reg_n(IPA_IRQ_CLR_EE_n,
-							ipa_ee, bmsk);
+				if (!uc_irq) {
+					if (ipa3_ctx->apply_rg10_wa)
+						ipa3_uc_rg10_write_reg(IPA_IRQ_CLR_EE_n,
+								ipa_ee, bmsk);
+					else
+						ipahal_write_reg_n(IPA_IRQ_CLR_EE_n,
+								ipa_ee, bmsk);
+				}
 			}
 			bmsk = bmsk << 1;
 		}
+		/*
+		 * In case uC failed interrupt cannot be cleared.
+		 * Device will crash as part of handling uC event handler.
+		 */
+		if (ipa3_ctx->apply_rg10_wa && ipa3_ctx->uc_ctx.uc_failed)
+			break;
 
 		reg = ipahal_read_reg_n(IPA_IRQ_STTS_EE_n, ipa_ee);
 		/* since the suspend interrupt HW bug we must
@@ -360,7 +422,7 @@ irq_handler_t ipa3_get_isr(void)
 }
 
 /**
- * ipa3_add_interrupt_handler() - Adds handler to an interrupt type
+ * ipa_add_interrupt_handler() - Adds handler to an interrupt type
  * @interrupt:		Interrupt type
  * @handler:		The handler to be added
  * @deferred_flag:	whether the handler processing should be deferred in
@@ -370,12 +432,13 @@ irq_handler_t ipa3_get_isr(void)
  * Adds handler to an interrupt type and enable the specific bit
  * in IRQ_EN register, associated interrupt in IRQ_STTS register will be enabled
  */
-int ipa3_add_interrupt_handler(enum ipa_irq_type interrupt,
+int ipa_add_interrupt_handler(enum ipa_irq_type interrupt,
 		ipa_irq_handler_t handler,
 		bool deferred_flag,
 		void *private_data)
 {
-	u32 val;
+	u32 val, i;
+	u32 pipe_bmsk[IPA_EP_ARR_SIZE] = {0, 0};
 	u32 bmsk;
 	int irq_num;
 	int client_idx, ep_idx;
@@ -404,30 +467,60 @@ int ipa3_add_interrupt_handler(enum ipa_irq_type interrupt,
 	IPADBG("read IPA_IRQ_EN_EE_n register. reg = %d\n", val);
 	bmsk = 1 << irq_num;
 	val |= bmsk;
-	ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, val);
+	if (ipa3_ctx->apply_rg10_wa)
+		ipa3_uc_rg10_write_reg(IPA_IRQ_EN_EE_n, ipa_ee, val);
+	else
+		ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, val);
 	IPADBG("wrote IPA_IRQ_EN_EE_n register. reg = %d\n", val);
 
 	/* register SUSPEND_IRQ_EN_EE_n_ADDR for L2 interrupt*/
 	if ((interrupt == IPA_TX_SUSPEND_IRQ) &&
 		(ipa3_ctx->ipa_hw_type >= IPA_HW_v3_1)) {
-		val = ~0;
-		for (client_idx = 0; client_idx < IPA_CLIENT_MAX; client_idx++)
-			if (IPA_CLIENT_IS_Q6_CONS(client_idx) ||
-				IPA_CLIENT_IS_Q6_PROD(client_idx)) {
-				ep_idx = ipa3_get_ep_mapping(client_idx);
-				IPADBG("modem ep_idx(%d) client_idx = %d\n",
-					ep_idx, client_idx);
-			if (ep_idx == -1)
-				IPADBG("Invalid IPA client\n");
-			else
-				val &= ~(1 << ep_idx);
-		}
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0) {
+			for (client_idx = 0;
+				client_idx < IPA_CLIENT_MAX;
+				client_idx++) {
+				ep_idx = ipa_get_ep_mapping(client_idx);
+				if ((ep_idx != IPA_EP_NOT_ALLOCATED) &&
+					!(IPA_CLIENT_IS_Q6_CONS(client_idx) ||
+					IPA_CLIENT_IS_Q6_PROD(client_idx))) {
+				pipe_bmsk[ipahal_get_ep_reg_idx(ep_idx)] |=
+					ipahal_get_ep_bit(ep_idx);
+				}
+			}
+			for (i = 0; i < IPA_EP_ARR_SIZE; i++) {
+				ipahal_write_reg_nk(
+					IPA_SUSPEND_IRQ_EN_EE_n_REG_k,
+					ipa_ee, i, pipe_bmsk[i]);
+				IPADBG(
+					"wrote IPA_SUSPEND_IRQ_EN_EE_n_REG_k m = %u pipe_bmsk[i] = %d\n"
+					, i, pipe_bmsk[i]);
+			}
+		} else {
+			val = ~0;
+			for (client_idx = 0;
+				client_idx < IPA_CLIENT_MAX;
+				client_idx++) {
+				if (IPA_CLIENT_IS_Q6_CONS(client_idx) ||
+					IPA_CLIENT_IS_Q6_PROD(client_idx)) {
+					ep_idx = ipa_get_ep_mapping(client_idx);
+					IPADBG(
+						"modem ep_idx(%d) client_idx = %d\n"
+						, ep_idx, client_idx);
+					if (ep_idx == -1)
+						IPADBG("Invalid IPA client\n");
+					else
+						val &= ~(1 << ep_idx);
+				}
+			}
 
-		ipahal_write_reg_n(IPA_SUSPEND_IRQ_EN_EE_n, ipa_ee, val);
-		IPADBG("wrote IPA_SUSPEND_IRQ_EN_EE_n reg = %d\n", val);
+			ipahal_write_reg_n(IPA_SUSPEND_IRQ_EN_EE_n, ipa_ee, val);
+			IPADBG("wrote IPA_SUSPEND_IRQ_EN_EE_n reg = %d\n", val);
+		}
 	}
 	return 0;
 }
+EXPORT_SYMBOL(ipa_add_interrupt_handler);
 
 /**
  * ipa3_remove_interrupt_handler() - Removes handler to an interrupt type
@@ -437,7 +530,7 @@ int ipa3_add_interrupt_handler(enum ipa_irq_type interrupt,
  */
 int ipa3_remove_interrupt_handler(enum ipa_irq_type interrupt)
 {
-	u32 val;
+	u32 val, i;
 	u32 bmsk;
 	int irq_num;
 
@@ -465,14 +558,28 @@ int ipa3_remove_interrupt_handler(enum ipa_irq_type interrupt)
 	/* clean SUSPEND_IRQ_EN_EE_n_ADDR for L2 interrupt */
 	if ((interrupt == IPA_TX_SUSPEND_IRQ) &&
 		(ipa3_ctx->ipa_hw_type >= IPA_HW_v3_1)) {
-		ipahal_write_reg_n(IPA_SUSPEND_IRQ_EN_EE_n, ipa_ee, 0);
-		IPADBG("wrote IPA_SUSPEND_IRQ_EN_EE_n reg = %d\n", 0);
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0) {
+			for (i = 0; i < IPA_EP_ARR_SIZE; i++) {
+				ipahal_write_reg_nk(
+					IPA_SUSPEND_IRQ_EN_EE_n_REG_k,
+					ipa_ee, i, 0);
+				IPADBG(
+					"wrote IPA_SUSPEND_IRQ_EN_EE_n_REG_k k %u val = %d\n"
+					, i, 0);
+			}
+		} else {
+			ipahal_write_reg_n(IPA_SUSPEND_IRQ_EN_EE_n, ipa_ee, 0);
+			IPADBG("wrote IPA_SUSPEND_IRQ_EN_EE_n reg = %d\n", 0);
+		}
 	}
 
 	val = ipahal_read_reg_n(IPA_IRQ_EN_EE_n, ipa_ee);
 	bmsk = 1 << irq_num;
 	val &= ~bmsk;
-	ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, val);
+	if (ipa3_ctx->apply_rg10_wa)
+		ipa3_uc_rg10_write_reg(IPA_IRQ_EN_EE_n, ipa_ee, val);
+	else
+		ipahal_write_reg_n(IPA_IRQ_EN_EE_n, ipa_ee, val);
 
 	return 0;
 }
@@ -577,11 +684,26 @@ void ipa3_suspend_active_aggr_wa(u32 clnt_hdl)
 	struct ipa3_interrupt_work_wrap *work_data;
 	struct ipa_tx_suspend_irq_data *suspend_interrupt_data;
 	int irq_num;
-	int aggr_active_bitmap = ipahal_read_reg(IPA_STATE_AGGR_ACTIVE);
+	int aggr_active_bitmap;
 
-	if (aggr_active_bitmap & (1 << clnt_hdl)) {
+	if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0) {
+		aggr_active_bitmap =
+			ipahal_read_ep_reg(IPA_STATE_AGGR_ACTIVE_n,
+				clnt_hdl);
+	} else {
+		aggr_active_bitmap =
+			ipahal_read_reg(IPA_STATE_AGGR_ACTIVE);
+	}
+
+	if (ipahal_test_ep_bit(aggr_active_bitmap, clnt_hdl)) {
 		/* force close aggregation */
-		ipahal_write_reg(IPA_AGGR_FORCE_CLOSE, (1 << clnt_hdl));
+		if (ipa3_ctx->ipa_hw_type >= IPA_HW_v5_0)
+			ipahal_write_ep_reg(IPA_AGGR_FORCE_CLOSE_n,
+				clnt_hdl,
+				ipahal_get_ep_bit(clnt_hdl));
+		else
+			ipahal_write_reg(IPA_AGGR_FORCE_CLOSE,
+				ipahal_get_ep_bit(clnt_hdl));
 
 		/* simulate suspend IRQ */
 		irq_num = ipa3_irq_mapping[IPA_TX_SUSPEND_IRQ];
@@ -597,7 +719,10 @@ void ipa3_suspend_active_aggr_wa(u32 clnt_hdl)
 			IPAERR("failed allocating suspend_interrupt_data\n");
 			return;
 		}
-		suspend_interrupt_data->endpoints = 1 << clnt_hdl;
+		suspend_interrupt_data->endpoints[
+			ipahal_get_ep_reg_idx(clnt_hdl)
+		] =
+			ipahal_get_ep_bit(clnt_hdl);
 
 		work_data = kzalloc(sizeof(struct ipa3_interrupt_work_wrap),
 				GFP_ATOMIC);

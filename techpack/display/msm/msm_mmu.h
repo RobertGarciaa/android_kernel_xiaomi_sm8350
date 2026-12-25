@@ -19,6 +19,9 @@
 #define __MSM_MMU_H__
 
 #include <linux/iommu.h>
+#include <linux/qcom-iommu-util.h>
+#include <linux/dma-mapping.h>
+#include <linux/dma-map-ops.h>
 
 struct msm_mmu;
 
@@ -47,8 +50,12 @@ struct msm_mmu_funcs {
 			int dir, u32 flags);
 	void (*destroy)(struct msm_mmu *mmu);
 	bool (*is_domain_secure)(struct msm_mmu *mmu);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+	int (*enable_smmu_translations)(struct msm_mmu *mmu);
+#else
 	int (*set_attribute)(struct msm_mmu *mmu,
 			enum iommu_attr attr, void *data);
+#endif
 	int (*one_to_one_map)(struct msm_mmu *mmu, uint32_t iova,
 			uint32_t dest_address, uint32_t size, int prot);
 	int (*one_to_one_unmap)(struct msm_mmu *mmu, uint32_t dest_address,
@@ -70,16 +77,8 @@ static inline void msm_mmu_init(struct msm_mmu *mmu, struct device *dev,
 	mmu->funcs = funcs;
 }
 
-struct msm_mmu *msm_iommu_new(struct device *dev, struct iommu_domain *domain);
 struct msm_mmu *msm_smmu_new(struct device *dev,
 	enum msm_mmu_domain_type domain);
-
-static inline void msm_mmu_set_fault_handler(struct msm_mmu *mmu, void *arg,
-		int (*handler)(void *arg, unsigned long iova, int flags))
-{
-	mmu->arg = arg;
-	mmu->handler = handler;
-}
 
 /* SDE smmu driver initialize and cleanup functions */
 int __init msm_smmu_driver_init(void);

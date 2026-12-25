@@ -4,7 +4,7 @@
  *
  * Copyright (C) 2016 Linaro Ltd
  * Copyright (C) 2015 Sony Mobile Communications Inc
- * Copyright (c) 2012-2013, 2020 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2012-2013, 2021 The Linux Foundation. All rights reserved.
  */
 
 #include <linux/device.h>
@@ -12,10 +12,10 @@
 #include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/overflow.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/dma-mapping.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
 static bool mdt_header_valid(const struct firmware *fw)
@@ -125,8 +125,11 @@ EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
 
 /**
  * qcom_mdt_read_metadata() - read header and metadata from mdt or mbn
+ * @dev:	device handle to associate resources with
  * @fw:		firmware of mdt header or mbn
+ * @firmware:	name of the firmware, for construction of segment file names
  * @data_len:	length of the read metadata blob
+ * @metadata_phys:	phys address for the assigned metadata buffer
  *
  * The mechanism that performs the authentication of the loading firmware
  * expects an ELF header directly followed by the segment of hashes, with no
@@ -141,11 +144,12 @@ EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
  * Return: pointer to data, or ERR_PTR()
  */
 void *qcom_mdt_read_metadata(struct device *dev, const struct firmware *fw, const char *firmware,
-			     size_t *data_len)
+			     size_t *data_len, bool dma_phys_below_32b, dma_addr_t *metadata_phys)
 {
 	const struct elf32_phdr *phdrs;
 	const struct elf32_hdr *ehdr;
 	const struct firmware *seg_fw;
+	struct device *scm_dev = NULL;
 	size_t hash_index;
 	size_t hash_size;
 	size_t ehdr_size;
@@ -186,7 +190,26 @@ void *qcom_mdt_read_metadata(struct device *dev, const struct firmware *fw, cons
 	if (ehdr_size >  SIZE_MAX - hash_size)
 		return ERR_PTR(-ENOMEM);
 
-	data = kmalloc(ehdr_size + hash_size, GFP_KERNEL);
+	/*
+	 * During the scm call memory protection will be enabled for the metadata
+	 * blob, so make sure it's physically contiguous, 4K aligned and
+	 * non-cachable to avoid XPU violations.
+	 */
+	if (metadata_phys) {
+		if (!dma_phys_below_32b) {
+			scm_dev = qcom_get_scm_device();
+			if (!scm_dev)
+				return ERR_PTR(-EPROBE_DEFER);
+			data = dma_alloc_coherent(scm_dev, ehdr_size + hash_size,
+					metadata_phys, GFP_KERNEL);
+		} else {
+			data = dma_alloc_coherent(dev, ehdr_size + hash_size,
+						  metadata_phys, GFP_KERNEL);
+		}
+	} else {
+		data = kmalloc(ehdr_size + hash_size, GFP_KERNEL);
+	}
+
 	if (!data)
 		return ERR_PTR(-ENOMEM);
 
@@ -196,18 +219,17 @@ void *qcom_mdt_read_metadata(struct device *dev, const struct firmware *fw, cons
 	if (qcom_mdt_bins_are_split(fw)) {
 		fw_name = kstrdup(firmware, GFP_KERNEL);
 		if (!fw_name) {
-			kfree(data);
-			return ERR_PTR(-ENOMEM);
+			ret = -ENOMEM;
+			goto free_metadata;
+
 		}
 		snprintf(fw_name + strlen(fw_name) - 3, 4, "b%02d", hash_index);
 
 		ret = request_firmware_into_buf(&seg_fw, fw_name, dev, data + ehdr_size, hash_size);
 		kfree(fw_name);
 
-		if (ret) {
-			kfree(data);
-			return ERR_PTR(ret);
-		}
+		if (ret)
+			goto free_metadata;
 
 		release_firmware(seg_fw);
 	} else {
@@ -217,13 +239,23 @@ void *qcom_mdt_read_metadata(struct device *dev, const struct firmware *fw, cons
 	*data_len = ehdr_size + hash_size;
 
 	return data;
+free_metadata:
+	if (metadata_phys) {
+		if (!dma_phys_below_32b)
+			dma_free_coherent(scm_dev, ehdr_size + hash_size, data, *metadata_phys);
+		else
+			dma_free_coherent(dev, ehdr_size + hash_size, data, *metadata_phys);
+	} else
+		kfree(data);
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_read_metadata);
 
-static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
-			   const char *firmware, int pas_id, void *mem_region,
-			   phys_addr_t mem_phys, size_t mem_size,
-			   phys_addr_t *reloc_base, bool pas_init)
+
+static int __qcom_mdt_load(struct device *dev, const struct firmware *fw, const char *firmware,
+			   int pas_id, void *mem_region, phys_addr_t mem_phys, size_t mem_size,
+			   phys_addr_t *reloc_base, bool pas_init, bool dma_phys_below_32b,
+			   struct qcom_mdt_metadata *mdata)
 {
 	const struct elf32_phdr *phdrs;
 	const struct elf32_phdr *phdr;
@@ -232,10 +264,12 @@ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 	phys_addr_t mem_reloc;
 	phys_addr_t min_addr = PHYS_ADDR_MAX;
 	phys_addr_t max_addr = 0;
-	size_t metadata_len;
+	dma_addr_t metadata_phys = 0;
+	struct device *scm_dev = NULL;
+	size_t metadata_len = 0;
 	size_t fw_name_len;
 	ssize_t offset;
-	void *metadata;
+	void *metadata = NULL;
 	char *fw_name;
 	bool relocate = false;
 	bool is_split;
@@ -262,18 +296,25 @@ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 		return -ENOMEM;
 
 	if (pas_init) {
-		metadata = qcom_mdt_read_metadata(dev, fw, firmware, &metadata_len);
+		metadata = qcom_mdt_read_metadata(dev, fw, firmware, &metadata_len,
+						  dma_phys_below_32b, &metadata_phys);
 		if (IS_ERR(metadata)) {
 			ret = PTR_ERR(metadata);
+			dev_err(dev, "error %d reading firmware %s metadata\n",
+				ret, fw_name);
 			goto out;
 		}
 
-		ret = qcom_scm_pas_init_image(pas_id, metadata, metadata_len);
+		if (mdata) {
+			mdata->buf = metadata;
+			mdata->buf_phys = metadata_phys;
+			mdata->size = metadata_len;
+		}
 
-		kfree(metadata);
+		ret = qcom_scm_pas_init_image(pas_id, metadata_phys);
 		if (ret) {
 			dev_err(dev, "invalid firmware metadata\n");
-			goto out;
+			goto deinit;
 		}
 	}
 
@@ -299,7 +340,7 @@ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 						     max_addr - min_addr);
 			if (ret) {
 				dev_err(dev, "unable to setup relocation\n");
-				goto out;
+				goto deinit;
 			}
 		}
 
@@ -372,10 +413,24 @@ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 
 	if (reloc_base)
 		*reloc_base = mem_reloc;
+deinit:
+	if (ret)
+		qcom_scm_pas_shutdown(pas_id);
+
+	if (!mdata && pas_init) {
+		if (dma_phys_below_32b) {
+			dma_free_coherent(dev, metadata_len, metadata, metadata_phys);
+		} else {
+			scm_dev = qcom_get_scm_device();
+			if (!scm_dev)
+				goto out;
+
+			dma_free_coherent(scm_dev,  metadata_len, metadata, metadata_phys);
+		}
+	}
 
 out:
 	kfree(fw_name);
-
 	return ret;
 }
 
@@ -398,7 +453,7 @@ int qcom_mdt_load(struct device *dev, const struct firmware *fw,
 		  phys_addr_t *reloc_base)
 {
 	return __qcom_mdt_load(dev, fw, firmware, pas_id, mem_region, mem_phys,
-			       mem_size, reloc_base, true);
+			       mem_size, reloc_base, true, false, NULL);
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_load);
 
@@ -421,9 +476,68 @@ int qcom_mdt_load_no_init(struct device *dev, const struct firmware *fw,
 			  size_t mem_size, phys_addr_t *reloc_base)
 {
 	return __qcom_mdt_load(dev, fw, firmware, pas_id, mem_region, mem_phys,
-			       mem_size, reloc_base, false);
+			       mem_size, reloc_base, false, false, NULL);
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_load_no_init);
+
+/**
+ * qcom_mdt_load_no_free() - load the firmware which header is loaded as fw
+ * @dev:	device handle to associate resources with
+ * @fw:		firmware object for the mdt file
+ * @firmware:	name of the firmware, for construction of segment file names
+ * @pas_id:	PAS identifier
+ * @mem_region:	allocated memory region to load firmware into
+ * @mem_phys:	physical address of allocated memory region
+ * @mem_size:	size of the allocated memory region
+ * @reloc_base:	adjusted physical address after relocation
+ *
+ * This function is essentially the same as qcom_mdt_load. The only difference
+ * between the two is that the metadata is not freed at the end of this call.
+ * The client must call qcom_mdt_free_metadata for cleanup.
+ *
+ * Returns 0 on success, negative errno otherwise.
+ */
+int qcom_mdt_load_no_free(struct device *dev, const struct firmware *fw, const char *firmware,
+		  int pas_id, void *mem_region, phys_addr_t mem_phys, size_t mem_size,
+		  phys_addr_t *reloc_base, bool dma_phys_below_32b,
+		  struct qcom_mdt_metadata *metadata)
+{
+	return __qcom_mdt_load(dev, fw, firmware, pas_id, mem_region, mem_phys,
+			       mem_size, reloc_base, true, dma_phys_below_32b, metadata);
+}
+EXPORT_SYMBOL(qcom_mdt_load_no_free);
+
+/**
+ * qcom_mdt_free_metadata() - free the firmware metadata
+ * @dev:	device handle to associate resources with
+ * @pas_id:	PAS identifier
+ * @mdata:	reference to metadata region to be freed
+ * @err:	whether this call was made after an error occurred
+ *
+ * Free the metadata that was allocated by mdt loader.
+ *
+ */
+void qcom_mdt_free_metadata(struct device *dev, int pas_id, struct qcom_mdt_metadata *mdata,
+			    bool dma_phys_below_32b, int err)
+{
+	struct device *scm_dev;
+
+	if (err && qcom_scm_pas_shutdown_retry(pas_id))
+		panic("Panicking, failed to shutdown peripheral %d\n", pas_id);
+	if (mdata) {
+		if (!dma_phys_below_32b) {
+			scm_dev = qcom_get_scm_device();
+			if (!scm_dev) {
+				pr_err("%s: scm_dev has not been created!\n", __func__);
+				return;
+			}
+			dma_free_coherent(scm_dev, mdata->size, mdata->buf, mdata->buf_phys);
+		} else {
+			dma_free_coherent(dev, mdata->size, mdata->buf, mdata->buf_phys);
+		}
+	}
+}
+EXPORT_SYMBOL(qcom_mdt_free_metadata);
 
 MODULE_DESCRIPTION("Firmware parser for Qualcomm MDT format");
 MODULE_LICENSE("GPL v2");

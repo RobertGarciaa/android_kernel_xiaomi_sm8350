@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/*
- * Copyright (c) 2017-2019, 2021, The Linux Foundation. All rights reserved.
- */
+/* Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved. */
 
 #include <linux/of.h>
 #include <linux/list.h>
@@ -9,15 +7,23 @@
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/platform_device.h>
-#include <soc/qcom/subsystem_notif.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/rpmsg/qcom_glink.h>
 #include <linux/rpmsg.h>
 #include <linux/ipc_logging.h>
+#include <trace/events/rproc_qcom.h>
 
 #define GLINK_PROBE_LOG_PAGE_CNT 4
 static void *glink_ilc;
 
-#define GLINK_INFO(x, ...) ipc_log_string(glink_ilc, x, ##__VA_ARGS__)
+/* DEBUG (k61 bring-up): mirrored to printk with k61.glinklog */
+extern bool k61_glinklog;
+#define GLINK_INFO(x, ...)					\
+do {								\
+	ipc_log_string(glink_ilc, x, ##__VA_ARGS__);		\
+	if (k61_glinklog)					\
+		pr_info("glink_probe: " x, ##__VA_ARGS__);	\
+} while (0)
 
 #define GLINK_ERR(dev, x, ...)					       \
 do {								       \
@@ -49,29 +55,49 @@ static int glink_probe_ssr_cb(struct notifier_block *this,
 	struct edge_info *einfo = container_of(this, struct edge_info, nb);
 
 	GLINK_INFO("received %ld for %s\n", code, einfo->ssr_label);
-
 	switch (code) {
-	case SUBSYS_AFTER_POWERUP:
+	case QCOM_SSR_AFTER_POWERUP:
+		trace_rproc_qcom_event(dev_name(einfo->dev),
+				"QCOM_SSR_AFTER_POWERUP", "glink_probe_ssr-enter");
 		einfo->register_fn(einfo);
 		break;
-	case SUBSYS_AFTER_SHUTDOWN:
+	case QCOM_SSR_AFTER_SHUTDOWN:
+		trace_rproc_qcom_event(dev_name(einfo->dev),
+				"QCOM_SSR_AFTER_SHUTDOWN", "glink_probe_ssr-enter");
 		einfo->unregister_fn(einfo);
 		break;
 	default:
 		break;
 	}
 
+	trace_rproc_qcom_event(dev_name(einfo->dev), "glink_probe_ssr", "exit");
 	return NOTIFY_DONE;
 }
 
 static int glink_probe_smem_reg(struct edge_info *einfo)
 {
 	struct device *dev = einfo->dev;
+	int ret;
 
 	einfo->glink = qcom_glink_smem_register(dev, einfo->node);
 	if (IS_ERR_OR_NULL(einfo->glink)) {
 		GLINK_ERR(dev, "register failed for %s\n", einfo->ssr_label);
 		einfo->glink = NULL;
+		return 0;
+	}
+
+	/*
+	 * Registering only sets up the edge; the IRQ and the version
+	 * handshake come with qcom_glink_smem_start(), which the remoteproc
+	 * glink subdev calls after the boot. Edges from this qcom,glink node
+	 * are registered after the boot already, so start them right away.
+	 */
+	ret = qcom_glink_smem_start(einfo->glink);
+	if (ret) {
+		GLINK_ERR(dev, "start failed for %s: %d\n", einfo->ssr_label, ret);
+		qcom_glink_smem_unregister(einfo->glink);
+		einfo->glink = NULL;
+		return 0;
 	}
 	GLINK_INFO("register successful for %s\n", einfo->ssr_label);
 
@@ -127,7 +153,7 @@ static void probe_subsystem(struct device *dev, struct device_node *np)
 	if (ret < 0) {
 		GLINK_ERR(dev, "no qcom,glink-label for %s\n",
 			  einfo->ssr_label);
-		goto free_einfo;
+		return;
 	}
 
 	einfo->dev = dev;
@@ -136,7 +162,7 @@ static void probe_subsystem(struct device *dev, struct device_node *np)
 	ret = of_property_read_string(np, "transport", &transport);
 	if (ret < 0) {
 		GLINK_ERR(dev, "%s missing transport\n", einfo->ssr_label);
-		goto free_einfo;
+		return;
 	}
 
 	if (!strcmp(transport, "smem")) {
@@ -149,21 +175,17 @@ static void probe_subsystem(struct device *dev, struct device_node *np)
 
 	einfo->nb.notifier_call = glink_probe_ssr_cb;
 
-	handle = subsys_notif_register_notifier(einfo->ssr_label, &einfo->nb);
+	handle = qcom_register_ssr_notifier(einfo->ssr_label, &einfo->nb);
 	if (IS_ERR_OR_NULL(handle)) {
 		GLINK_ERR(dev, "could not register for SSR notifier for %s\n",
 			  einfo->ssr_label);
-		goto free_einfo;
+		return;
 	}
+
 	einfo->notifier_handle = handle;
 
 	list_add_tail(&einfo->list, &edge_infos);
 	GLINK_INFO("probe successful for %s\n", einfo->ssr_label);
-
-	return;
-
-free_einfo:
-	devm_kfree(dev, einfo);
 }
 
 static int glink_probe(struct platform_device *pdev)
@@ -177,7 +199,7 @@ static int glink_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int glink_remove(struct platform_device *pdev)
+static void glink_remove(struct platform_device *pdev)
 {
 	struct device_node *pn = pdev->dev.of_node;
 	struct device_node *cn;
@@ -185,12 +207,11 @@ static int glink_remove(struct platform_device *pdev)
 
 	for_each_available_child_of_node(pn, cn) {
 		list_for_each_entry_safe(einfo, tmp, &edge_infos, list) {
-			subsys_notif_unregister_notifier(einfo->notifier_handle,
+			qcom_unregister_ssr_notifier(einfo->notifier_handle,
 							 &einfo->nb);
 			list_del(&einfo->list);
 		}
 	}
-	return 0;
 }
 
 static const struct of_device_id glink_match_table[] = {
@@ -236,4 +257,4 @@ static void __exit glink_probe_exit(void)
 module_exit(glink_probe_exit);
 
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. GLINK probe helper driver");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

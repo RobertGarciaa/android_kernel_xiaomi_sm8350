@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2021-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/clk.h>
 #include <linux/pm_runtime.h>
-#include <drm/drmP.h>
 #include "dp_power.h"
 #include "dp_catalog.h"
 #include "dp_debug.h"
 #include "dp_pll.h"
 
 #define DP_CLIENT_NAME_SIZE	20
+#define XO_CLK_KHZ	19200
 
 struct dp_power_private {
 	struct dp_parser *parser;
@@ -21,6 +21,7 @@ struct dp_power_private {
 	struct clk *pixel_clk_rcg;
 	struct clk *pixel_parent;
 	struct clk *pixel1_clk_rcg;
+	struct clk *xo_clk;
 	struct clk *link_clk_rcg;
 	struct clk *link_parent;
 
@@ -30,6 +31,9 @@ struct dp_power_private {
 	bool link_clks_on;
 	bool strm0_clks_on;
 	bool strm1_clks_on;
+	bool strm0_clks_parked;
+	bool strm1_clks_parked;
+	bool link_clks_parked;
 };
 
 static int dp_power_regulator_init(struct dp_power_private *power)
@@ -80,6 +84,23 @@ static void dp_power_regulator_deinit(struct dp_power_private *power)
 	}
 }
 
+static void dp_power_phy_gdsc(struct dp_power *dp_power, bool on)
+{
+	int rc = 0;
+
+	if (IS_ERR_OR_NULL(dp_power->dp_phy_gdsc))
+		return;
+
+	if (on)
+		rc = regulator_enable(dp_power->dp_phy_gdsc);
+	else
+		rc = regulator_disable(dp_power->dp_phy_gdsc);
+
+	if (rc)
+		DP_ERR("Fail to %s dp_phy_gdsc regulator ret =%d\n",
+				on ? "enable" : "disable", rc);
+}
+
 static int dp_power_regulator_ctrl(struct dp_power_private *power, bool enable)
 {
 	int rc = 0, i = 0, j = 0;
@@ -93,6 +114,8 @@ static int dp_power_regulator_ctrl(struct dp_power_private *power, bool enable)
 		 * on the link configuration.
 		 */
 		if (i == DP_PLL_PM) {
+			/* DP GDSC vote is needed for new chipsets, define gdsc phandle if needed */
+			dp_power_phy_gdsc(&power->dp_power, enable);
 			DP_DEBUG("skipping: '%s' vregs for %s\n",
 					enable ? "enable" : "disable",
 					dp_parser_pm_name(i));
@@ -131,23 +154,6 @@ static int dp_power_pinctrl_set(struct dp_power_private *power, bool active)
 	if (IS_ERR_OR_NULL(parser->pinctrl.pin))
 		return 0;
 
-	if (parser->no_aux_switch && parser->lphw_hpd) {
-		pin_state = active ? parser->pinctrl.state_hpd_ctrl
-				: parser->pinctrl.state_hpd_tlmm;
-		if (!IS_ERR_OR_NULL(pin_state)) {
-			rc = pinctrl_select_state(parser->pinctrl.pin,
-				pin_state);
-			if (rc) {
-				DP_ERR("cannot direct hpd line to %s\n",
-					active ? "ctrl" : "tlmm");
-				return rc;
-			}
-		}
-	}
-
-	if (parser->no_aux_switch)
-		return 0;
-
 	pin_state = active ? parser->pinctrl.state_active
 				: parser->pinctrl.state_suspend;
 	if (!IS_ERR_OR_NULL(pin_state)) {
@@ -175,6 +181,8 @@ static void dp_power_clk_put(struct dp_power_private *power)
 
 		if (!pm->num_clk)
 			continue;
+
+		msm_dss_mmrm_deregister(&power->pdev->dev, pm);
 
 		msm_dss_put_clk(pm->clk_config, pm->num_clk);
 	}
@@ -206,7 +214,7 @@ static int dp_power_clk_init(struct dp_power_private *power, bool enable)
 
 		power->pixel_clk_rcg = clk_get(dev, "pixel_clk_rcg");
 		if (IS_ERR(power->pixel_clk_rcg)) {
-			DP_ERR("Unable to get DP pixel clk RCG: %d\n",
+			DP_ERR("Unable to get DP pixel clk RCG: %ld\n",
 					PTR_ERR(power->pixel_clk_rcg));
 			rc = PTR_ERR(power->pixel_clk_rcg);
 			power->pixel_clk_rcg = NULL;
@@ -220,6 +228,14 @@ static int dp_power_clk_init(struct dp_power_private *power, bool enable)
 			rc = PTR_ERR(power->pixel_parent);
 			power->pixel_parent = NULL;
 			goto err_pixel_parent;
+		}
+
+		power->xo_clk = clk_get(dev, "rpmh_cxo_clk");
+		if (IS_ERR(power->xo_clk)) {
+			DP_ERR("Unable to get XO clk: %d\n", PTR_ERR(power->xo_clk));
+			rc = PTR_ERR(power->xo_clk);
+			power->xo_clk = NULL;
+			goto err_xo_clk;
 		}
 
 		if (power->parser->has_mst) {
@@ -237,16 +253,19 @@ static int dp_power_clk_init(struct dp_power_private *power, bool enable)
 		if (IS_ERR(power->link_clk_rcg)) {
 			DP_ERR("Unable to get DP link clk RCG: %ld\n",
 					PTR_ERR(power->link_clk_rcg));
-			rc = 0;
+			rc = PTR_ERR(power->link_clk_rcg);
 			power->link_clk_rcg = NULL;
+			goto err_link_clk_rcg;
 		}
 
+		/* If link_parent node is available, convert clk rates to HZ for byte2 ops */
+		power->pll->clk_factor = 1000;
 		power->link_parent = clk_get(dev, "link_parent");
 		if (IS_ERR(power->link_parent)) {
-			DP_ERR("Unable to get DP link parent: %ld\n",
+			DP_WARN("Unable to get DP link parent: %ld\n",
 					PTR_ERR(power->link_parent));
-			rc = 0;
 			power->link_parent = NULL;
+			power->pll->clk_factor = 1;
 		}
 	} else {
 		if (power->pixel1_clk_rcg)
@@ -268,8 +287,12 @@ static int dp_power_clk_init(struct dp_power_private *power, bool enable)
 	}
 
 	return rc;
-
+err_link_clk_rcg:
+	if (power->pixel1_clk_rcg)
+		clk_put(power->pixel1_clk_rcg);
 err_pixel1_clk_rcg:
+	clk_put(power->xo_clk);
+err_xo_clk:
 	clk_put(power->pixel_parent);
 err_pixel_parent:
 	clk_put(power->pixel_clk_rcg);
@@ -278,6 +301,62 @@ err_pixel_clk_rcg:
 exit:
 	return rc;
 }
+
+static int dp_power_park_module(struct dp_power_private *power, enum dp_pm_type module)
+{
+	struct dss_module_power *mp;
+	struct clk *clk = NULL;
+	int rc = 0;
+	bool *parked;
+
+	mp = &power->parser->mp[module];
+
+	if (module == DP_STREAM0_PM) {
+		clk = power->pixel_clk_rcg;
+		parked = &power->strm0_clks_parked;
+	} else if (module == DP_STREAM1_PM) {
+		clk = power->pixel1_clk_rcg;
+		parked = &power->strm1_clks_parked;
+	} else if (module == DP_LINK_PM) {
+		clk = power->link_clk_rcg;
+		parked = &power->link_clks_parked;
+	} else {
+		goto exit;
+	}
+
+	if (!clk) {
+		DP_WARN("clk type %d not supported\n", module);
+		rc = -EINVAL;
+		goto exit;
+	}
+
+	if (!power->xo_clk) {
+		rc = -EINVAL;
+		goto exit;
+	}
+
+	if (*parked)
+		goto exit;
+
+	rc = clk_set_parent(clk, power->xo_clk);
+	if (rc) {
+		DP_ERR("unable to set xo parent on clk %d\n", module);
+		goto exit;
+	}
+
+	mp->clk_config->rate = XO_CLK_KHZ * 1000;
+	rc = msm_dss_clk_set_rate(mp->clk_config, mp->num_clk);
+	if (rc) {
+		DP_ERR("failed to set clk rate.\n");
+		goto exit;
+	}
+
+	*parked = true;
+
+exit:
+	return rc;
+}
+
 
 static int dp_power_clk_set_rate(struct dp_power_private *power,
 		enum dp_pm_type module, bool enable)
@@ -311,9 +390,34 @@ static int dp_power_clk_set_rate(struct dp_power_private *power,
 			DP_ERR("failed to disable clks\n");
 				goto exit;
 		}
+
+		dp_power_park_module(power, module);
 	}
 exit:
 	return rc;
+}
+
+static bool dp_power_clk_status(struct dp_power *dp_power, enum dp_pm_type pm_type)
+{
+	struct dp_power_private *power;
+
+	if (!dp_power) {
+		DP_ERR("invalid power data\n");
+		return false;
+	}
+
+	power = container_of(dp_power, struct dp_power_private, dp_power);
+
+	if (pm_type == DP_LINK_PM)
+		return power->link_clks_on;
+	else if (pm_type == DP_CORE_PM)
+		return power->core_clks_on;
+	else if (pm_type == DP_STREAM0_PM)
+		return power->strm0_clks_on;
+	else if (pm_type == DP_STREAM1_PM)
+		return power->strm1_clks_on;
+	else
+		return false;
 }
 
 static int dp_power_clk_enable(struct dp_power *dp_power,
@@ -340,18 +444,8 @@ static int dp_power_clk_enable(struct dp_power *dp_power,
 	}
 
 	if (enable) {
-		if (pm_type == DP_CORE_PM && power->core_clks_on) {
-			DP_DEBUG("core clks already enabled\n");
-			return 0;
-		}
-
-		if ((pm_type == DP_STREAM0_PM) && (power->strm0_clks_on)) {
-			DP_DEBUG("strm0 clks already enabled\n");
-			return 0;
-		}
-
-		if ((pm_type == DP_STREAM1_PM) && (power->strm1_clks_on)) {
-			DP_DEBUG("strm1 clks already enabled\n");
+		if (dp_power_clk_status(dp_power, pm_type)) {
+			DP_DEBUG("%s clks already enabled\n", dp_parser_pm_name(pm_type));
 			return 0;
 		}
 
@@ -368,16 +462,17 @@ static int dp_power_clk_enable(struct dp_power *dp_power,
 			}
 		}
 
-		if (pm_type == DP_LINK_PM && power->link_clks_on) {
-			DP_DEBUG("links clks already enabled\n");
-			return 0;
+		if (pm_type == DP_LINK_PM && power->link_parent) {
+			rc = clk_set_parent(power->link_clk_rcg, power->link_parent);
+			if (rc) {
+				DP_ERR("failed to set link parent\n");
+				goto error;
+			}
 		}
-	}
 
-	if (pm_type == DP_LINK_PM && enable && power->link_parent) {
-		rc = clk_set_parent(power->link_clk_rcg, power->link_parent);
-		if (rc) {
-			DP_ERR("failed to set link parent\n");
+		if (((pm_type == DP_STREAM0_PM) || (pm_type == DP_STREAM1_PM))
+				&& (!power->link_clks_on)) {
+			DP_ERR("Need to enable link clk before stream clks\n");
 			goto error;
 		}
 	}
@@ -398,6 +493,13 @@ static int dp_power_clk_enable(struct dp_power *dp_power,
 		power->strm1_clks_on = enable;
 	else if (pm_type == DP_LINK_PM)
 		power->link_clks_on = enable;
+
+	if (pm_type == DP_STREAM0_PM)
+		power->strm0_clks_parked = false;
+	if (pm_type == DP_STREAM1_PM)
+		power->strm1_clks_parked = false;
+	if (pm_type == DP_LINK_PM)
+		power->link_clks_parked = false;
 
 	/*
 	 * This log is printed only when user connects or disconnects
@@ -421,7 +523,6 @@ static int dp_power_request_gpios(struct dp_power_private *power)
 	struct dss_module_power *mp;
 	static const char * const gpio_names[] = {
 		"aux_enable", "aux_sel", "usbplug_cc",
-		"edp_vcc_enable", "edp_backlight_pwr", "edp_pwm_en", "edp_backlight_en",
 	};
 
 	if (!power) {
@@ -444,7 +545,6 @@ static int dp_power_request_gpios(struct dp_power_private *power)
 			}
 		}
 	}
-
 	return 0;
 error:
 	for (i = 0; i < ARRAY_SIZE(gpio_names); i++) {
@@ -467,7 +567,7 @@ static void dp_power_set_gpio(struct dp_power_private *power, bool flip)
 	struct dss_module_power *mp = &power->parser->mp[DP_CORE_PM];
 	struct dss_gpio *config = mp->gpio_config;
 
-	for (i = 0; i <= DP_GPIO_CMN_MAX; i++) {
+	for (i = 0; i < mp->num_gpio; i++) {
 		if (dp_power_find_gpio(config->gpio_name, "aux-sel"))
 			config->value = flip;
 
@@ -494,9 +594,6 @@ static int dp_power_config_gpios(struct dp_power_private *power, bool flip,
 	struct dss_module_power *mp;
 	struct dss_gpio *config;
 
-	if (power->parser->no_aux_switch)
-		return 0;
-
 	mp = &power->parser->mp[DP_CORE_PM];
 	config = mp->gpio_config;
 
@@ -518,6 +615,28 @@ static int dp_power_config_gpios(struct dp_power_private *power, bool flip,
 	}
 
 	return 0;
+}
+
+static int dp_power_mmrm_init(struct dp_power *dp_power, struct sde_power_handle *phandle, void *dp,
+	int (*dp_display_mmrm_callback)(struct mmrm_client_notifier_data *notifier_data))
+{
+	int rc = 0;
+	enum dp_pm_type module;
+	struct dp_power_private *power = container_of(dp_power, struct dp_power_private, dp_power);
+	struct device *dev = &power->pdev->dev;
+
+	for (module = DP_CORE_PM; module < DP_MAX_PM; module++) {
+		struct dss_module_power *pm = &power->parser->mp[module];
+		if (!pm->num_clk)
+			continue;
+
+		rc = msm_dss_mmrm_register(dev, pm, dp_display_mmrm_callback,
+					dp, &phandle->mmrm_enable);
+		if (rc)
+			DP_ERR("mmrm register failed rc=%d\n", rc);
+	}
+
+	return rc;
 }
 
 static int dp_power_client_init(struct dp_power *dp_power,
@@ -568,6 +687,40 @@ static void dp_power_client_deinit(struct dp_power *dp_power)
 
 	dp_power_clk_init(power, false);
 	dp_power_regulator_deinit(power);
+}
+
+static int dp_power_park_clocks(struct dp_power *dp_power)
+{
+	int rc = 0;
+	struct dp_power_private *power;
+
+	if (!dp_power) {
+		DP_ERR("invalid power data\n");
+		return -EINVAL;
+	}
+
+	power = container_of(dp_power, struct dp_power_private, dp_power);
+
+	rc = dp_power_park_module(power, DP_STREAM0_PM);
+	if (rc) {
+		DP_ERR("failed to park stream 0. err=%d\n", rc);
+		goto error;
+	}
+
+	rc = dp_power_park_module(power, DP_STREAM1_PM);
+	if (rc) {
+		DP_ERR("failed to park stream 1. err=%d\n", rc);
+		goto error;
+	}
+
+	rc = dp_power_park_module(power, DP_LINK_PM);
+	if (rc) {
+		DP_ERR("failed to park link clock. err=%d\n", rc);
+		goto error;
+	}
+
+error:
+	return rc;
 }
 
 static int dp_power_set_pixel_clk_parent(struct dp_power *dp_power, u32 strm_id)
@@ -672,9 +825,9 @@ static int dp_power_init(struct dp_power *dp_power, bool flip)
 		goto err_gpio;
 	}
 
-	rc = pm_runtime_get_sync(dp_power->drm_dev->dev);
+	rc = pm_runtime_resume_and_get(dp_power->drm_dev->dev);
 	if (rc < 0) {
-		DP_ERR("Power resource enable failed\n");
+		DP_ERR("failed to enable power resource %d\n", rc);
 		goto err_sde_power;
 	}
 
@@ -724,48 +877,12 @@ exit:
 	return rc;
 }
 
-static int dp_power_edp_panel_set_gpio(struct dp_power *dp_power,
-		enum dp_pin_states pin_state, bool enable)
-{
-	int rc = 0;
-	struct dp_power_private *power;
-	struct dss_module_power *mp;
-	struct dss_gpio *config;
-
-	if (!dp_power) {
-		DP_ERR("invalid power data\n");
-		return -EINVAL;
-	}
-
-	power = container_of(dp_power, struct dp_power_private, dp_power);
-
-	mp = &power->parser->mp[DP_CORE_PM];
-	config = mp->gpio_config;
-
-	if (config == NULL)
-		return -EINVAL;
-
-	if ((pin_state >= DP_GPIO_EDP_MIN) && (pin_state < DP_GPIO_EDP_MAX)) {
-		if (gpio_is_valid(config[pin_state].gpio)) {
-			rc = gpio_direction_output(config[pin_state].gpio, enable);
-			if (rc)
-				DP_ERR("unable to set gpio rc=%d\n", rc);
-		} else {
-			DP_ERR("gpio invalid for %d pin\n", pin_state);
-		}
-	} else {
-		pr_err(" Invalid GPIO call\n");
-		return -EINVAL;
-	}
-
-	return rc;
-}
-
 struct dp_power *dp_power_get(struct dp_parser *parser, struct dp_pll *pll)
 {
 	int rc = 0;
 	struct dp_power_private *power;
 	struct dp_power *dp_power;
+	struct device *dev;
 
 	if (!parser || !pll) {
 		DP_ERR("invalid input\n");
@@ -784,15 +901,24 @@ struct dp_power *dp_power_get(struct dp_parser *parser, struct dp_pll *pll)
 	power->pdev = parser->pdev;
 
 	dp_power = &power->dp_power;
+	dev = &power->pdev->dev;
 
 	dp_power->init = dp_power_init;
 	dp_power->deinit = dp_power_deinit;
 	dp_power->clk_enable = dp_power_clk_enable;
+	dp_power->clk_status = dp_power_clk_status;
 	dp_power->set_pixel_clk_parent = dp_power_set_pixel_clk_parent;
+	dp_power->park_clocks = dp_power_park_clocks;
 	dp_power->clk_get_rate = dp_power_clk_get_rate;
 	dp_power->power_client_init = dp_power_client_init;
 	dp_power->power_client_deinit = dp_power_client_deinit;
-	dp_power->edp_panel_set_gpio = dp_power_edp_panel_set_gpio;
+	dp_power->power_mmrm_init = dp_power_mmrm_init;
+
+	dp_power->dp_phy_gdsc = devm_regulator_get(dev, "dp_phy_gdsc");
+	if (IS_ERR(dp_power->dp_phy_gdsc)) {
+		dp_power->dp_phy_gdsc = NULL;
+		DP_DEBUG("Optional GDSC regulator is missing\n");
+	}
 
 	return dp_power;
 error:

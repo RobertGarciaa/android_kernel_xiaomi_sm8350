@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/bitops.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/iio/adc/qcom-vadc-common.h>
 #include <linux/iio/iio.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/log2.h>
 #include <linux/math64.h>
 #include <linux/module.h>
-#include <linux/of.h>
+#include <linux/mod_devicetable.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
-#include "qcom-vadc-common.h"
 
 #define ADC5_USR_REVISION1			0x0
 #define ADC5_USR_STATUS1			0x8
@@ -69,7 +70,7 @@
 #define ADC5_USR_IBAT_DATA1			0x53
 
 #define ADC_CHANNEL_OFFSET			0x8
-#define ADC_CHANNEL_MASK			0xff
+#define ADC_CHANNEL_MASK			GENMASK(7, 0)
 
 /*
  * Conversion time varies based on the decimation, clock rate, fast average
@@ -86,9 +87,13 @@
 #define ADC5_HW_SETTLE_DIFF_MINOR		3
 #define ADC5_HW_SETTLE_DIFF_MAJOR		5
 
+/* ADC_PBS for ADC device shared between multiple subsystems */
+#define ADC5_PBS_EN_CTL				0x46
+#define ADC5_ENABLE				BIT(7)
+
 /* For PMIC7 */
 #define ADC_APP_SID				0x40
-#define ADC_APP_SID_MASK			0xf
+#define ADC_APP_SID_MASK			GENMASK(3, 0)
 #define ADC7_CONV_TIMEOUT_MS			501
 
 /* For ADC_PBS on PMIC7 with SW calibration */
@@ -107,7 +112,6 @@
 #define ADC7_PBUS_WRITE_SYNC_SW_CLK_REQ		BIT(2)
 #define ADC7_PBUS_WRITE_SYNC_SW_CLK_REQ_MODE	BIT(1)
 #define ADC7_PBUS_WRITE_SYNC_BYPASS		BIT(0)
-
 
 enum adc5_cal_method {
 	ADC5_NO_CAL = 0,
@@ -172,28 +176,16 @@ struct adc5_chip {
 	unsigned int		nchannels;
 	struct adc5_channel_prop	*chan_props;
 	struct iio_chan_spec	*iio_chans;
+	/* Below three properties are for shared_adc_peripheral */
+	int			adc5_retry_acquire_adc_count;
+	int			adc5_retry_after_read_count;
+	u8			adc_config[5];
+
 	bool			poll_eoc;
 	struct completion	complete;
 	struct mutex		lock;
-	bool			is_pmic7;
 	const struct adc5_data	*data;
-};
-
-static const struct vadc_prescale_ratio adc5_prescale_ratios[] = {
-	{.num =  1, .den =  1},
-	{.num =  1, .den =  3},
-	{.num =  1, .den =  4},
-	{.num =  1, .den =  6},
-	{.num =  1, .den = 20},
-	{.num =  1, .den =  8},
-	{.num = 10, .den = 81},
-	{.num =  1, .den = 10},
-	{.num =  1, .den = 16},
-	/* Prescale ratios for current channels below */
-	{.num = 32, .den = 100},	/* IIN_FB, IIN_SMB */
-	{.num = 16, .den = 100},	/* ICHG_SMB */
-	{.num = 1000, .den = 305185},	/* ICHG_FB */
-	{.num = 1000, .den = 610370},	/* ICHG_FB_2X */
+	int			irq_eoc;
 };
 
 static int adc5_read(struct adc5_chip *adc, u16 offset, u8 *data, int len)
@@ -244,55 +236,6 @@ static int adc5_cmn_write(struct adc5_chip *adc, u16 offset, u8 *data, int len)
 	return ret;
 }
 
-static int adc5_prescaling_from_dt(u32 num, u32 den)
-{
-	unsigned int pre;
-
-	for (pre = 0; pre < ARRAY_SIZE(adc5_prescale_ratios); pre++)
-		if (adc5_prescale_ratios[pre].num == num &&
-		    adc5_prescale_ratios[pre].den == den)
-			break;
-
-	if (pre == ARRAY_SIZE(adc5_prescale_ratios))
-		return -EINVAL;
-
-	return pre;
-}
-
-static int adc5_hw_settle_time_from_dt(u32 value,
-					const unsigned int *hw_settle)
-{
-	unsigned int i;
-
-	for (i = 0; i < VADC_HW_SETTLE_SAMPLES_MAX; i++) {
-		if (value == hw_settle[i])
-			return i;
-	}
-
-	return -EINVAL;
-}
-
-static int adc5_avg_samples_from_dt(u32 value)
-{
-	if (!is_power_of_2(value) || value > ADC5_AVG_SAMPLES_MAX)
-		return -EINVAL;
-
-	return __ffs(value);
-}
-
-static int adc5_decimation_from_dt(u32 value,
-					const unsigned int *decimation)
-{
-	unsigned int i;
-
-	for (i = 0; i < ADC5_DECIMATION_SAMPLES_MAX; i++) {
-		if (value == decimation[i])
-			return i;
-	}
-
-	return -EINVAL;
-}
-
 static int adc5_read_voltage_data(struct adc5_chip *adc, u16 *data)
 {
 	int ret;
@@ -309,11 +252,11 @@ static int adc5_read_voltage_data(struct adc5_chip *adc, u16 *data)
 	*data = (rslt_msb << 8) | rslt_lsb;
 
 	if (*data == ADC5_USR_DATA_CHECK) {
-		pr_err("Invalid data:0x%x\n", *data);
+		dev_err(adc->dev, "Invalid data:0x%x\n", *data);
 		return -EINVAL;
 	}
 
-	pr_debug("voltage raw code:0x%x\n", *data);
+	dev_dbg(adc->dev, "voltage raw code:0x%x\n", *data);
 
 	return 0;
 }
@@ -361,6 +304,39 @@ static void adc5_update_dig_param(struct adc5_chip *adc,
 	*data |= (prop->decimation << ADC5_USR_DIG_PARAM_DEC_RATIO_SEL_SHIFT);
 }
 
+#define ADC5_WAIT_FOR_PERIPHERAL_MIN_US		3000
+#define ADC5_WAIT_FOR_PERIPHERAL_MAX_US		4000
+
+static int adc5_shared_try_enable(struct adc5_chip *adc)
+{
+	int ret = 0;
+	u8 rslt;
+
+	ret = adc5_read(adc, ADC5_PBS_EN_CTL, &rslt, 1);
+	if (ret) {
+		pr_err("Failed to read ADC5_PBS_EN_CTL register = %d\n", ret);
+		return ret;
+	}
+
+	if (rslt & ADC5_ENABLE) {
+		/*
+		 * If ADC peripheral is used by other subsystems,
+		 * wait for 3-4ms before retrying.
+		 */
+		usleep_range(ADC5_WAIT_FOR_PERIPHERAL_MIN_US,
+				ADC5_WAIT_FOR_PERIPHERAL_MAX_US);
+		pr_debug("ADC peripheral is being used by other subsystem\n");
+		return -EBUSY;
+	}
+
+	rslt = ADC5_ENABLE;
+	ret = adc5_write(adc, ADC5_PBS_EN_CTL, &rslt, sizeof(rslt));
+	if (ret)
+		pr_err("Failed to write to ADC5_PBS_EN_CTL register = %d\n", ret);
+
+	return ret;
+}
+
 static int adc5_configure(struct adc5_chip *adc,
 			struct adc5_channel_prop *prop)
 {
@@ -369,7 +345,7 @@ static int adc5_configure(struct adc5_chip *adc,
 
 	/* Read registers 0x42 through 0x46 */
 	ret = adc5_read(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
-	if (ret < 0)
+	if (ret)
 		return ret;
 
 	/* Digital param selection */
@@ -395,6 +371,9 @@ static int adc5_configure(struct adc5_chip *adc,
 	if (!adc->poll_eoc)
 		reinit_completion(&adc->complete);
 
+	if (!strcmp(adc->data->name, "pm-adc5-shared"))
+		memcpy(adc->adc_config, buf, sizeof(adc->adc_config));
+
 	return adc5_write(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
 }
 
@@ -409,21 +388,21 @@ static int adc7_configure(struct adc5_chip *adc,
 		return ret;
 
 	ret = adc5_read(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
-	if (ret < 0)
+	if (ret)
 		return ret;
 
 	/* Digital param selection */
 	adc5_update_dig_param(adc, prop, &buf[0]);
 
 	/* Update fast average sample value */
-	buf[1] &= (u8) ~ADC5_USR_FAST_AVG_CTL_SAMPLES_MASK;
+	buf[1] &= ~ADC5_USR_FAST_AVG_CTL_SAMPLES_MASK;
 	buf[1] |= prop->avg_samples;
 
 	/* Select ADC channel */
 	buf[2] = prop->channel;
 
 	/* Select HW settle delay for channel */
-	buf[3] &= (u8) ~ADC5_USR_HW_SETTLE_DELAY_MASK;
+	buf[3] &= ~ADC5_USR_HW_SETTLE_DELAY_MASK;
 	buf[3] |= prop->hw_settle_time;
 
 	/* Select CONV request */
@@ -436,9 +415,7 @@ static int adc7_configure(struct adc5_chip *adc,
 	if (ret)
 		return ret;
 
-	ret = adc5_write(adc, ADC5_USR_CONV_REQ, &conv_req, 1);
-
-	return ret;
+	return adc5_write(adc, ADC5_USR_CONV_REQ, &conv_req, 1);
 }
 
 static int adc7_sw_calib_configure(struct adc5_chip *adc,
@@ -487,6 +464,99 @@ static int adc7_sw_calib_configure(struct adc5_chip *adc,
 	return adc5_write(adc, ADC5_USR_CONV_REQ, &val, 1);
 }
 
+#define MAX_RETRY_COUNT		3
+#define MAX_COUNTER		5
+
+static int adc5_shared_do_conversion(struct adc5_chip *adc,
+			struct adc5_channel_prop *prop,
+			struct iio_chan_spec const *chan,
+			u16 *data_volt, u16 *data_cur)
+{
+	int ret, i;
+	u8 buf[MAX_COUNTER], rslt;
+
+	mutex_lock(&adc->lock);
+
+	while (adc->adc5_retry_after_read_count < MAX_RETRY_COUNT) {
+		while (adc->adc5_retry_acquire_adc_count < MAX_RETRY_COUNT) {
+			dev_dbg(adc->dev, "Attempts to acquire ADC: %d\n",
+					adc->adc5_retry_acquire_adc_count);
+			ret = adc5_shared_try_enable(adc);
+			if (ret) {
+				if (ret != -EBUSY)
+					goto unlock;
+				else
+					adc->adc5_retry_acquire_adc_count++;
+			} else {
+				adc->adc5_retry_acquire_adc_count = 0;
+				break;
+			}
+		}
+
+		if (adc->adc5_retry_acquire_adc_count == MAX_RETRY_COUNT ||
+				adc->adc5_retry_after_read_count == MAX_RETRY_COUNT) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+
+		ret = adc5_configure(adc, prop);
+		if (ret) {
+			dev_err(adc->dev, "ADC configure failed with %d\n", ret);
+			goto unlock;
+		}
+
+		ret = wait_for_completion_timeout(&adc->complete,
+						ADC5_CONV_TIMEOUT);
+		if (!ret) {
+			dev_dbg(adc->dev, "Did not get completion timeout\n");
+			ret = adc5_poll_wait_eoc(adc, false);
+			if (ret) {
+				dev_err(adc->dev, "EOC bit not set\n");
+				goto unlock;
+			}
+		}
+
+		ret = adc5_read(adc, ADC5_USR_DIG_PARAM, buf, sizeof(buf));
+		if (ret)
+			goto unlock;
+
+		if (!(buf[4] & ADC5_ENABLE)) {
+			dev_err(adc->dev, "Concurrency with other subsystems, try again\n");
+			adc->adc5_retry_after_read_count++;
+			continue;
+		}
+
+		for (i = 0; i < MAX_COUNTER; i++) {
+			if (!(adc->adc_config[i] == buf[i])) {
+				dev_err(adc->dev, "adc-config registers mismatch, try again\n");
+				adc->adc5_retry_after_read_count++;
+				break;
+			}
+		}
+
+		if (i < MAX_COUNTER)
+			continue;
+
+		ret = adc5_read_voltage_data(adc, data_volt);
+		if (*data_volt != ADC5_USR_DATA_CHECK)
+			break;
+
+		adc->adc5_retry_after_read_count++;
+	}
+
+unlock:
+	adc->adc5_retry_after_read_count = 0;
+	adc->adc5_retry_acquire_adc_count = 0;
+	rslt = 0;
+	ret = adc5_write(adc, ADC5_PBS_EN_CTL, &rslt, sizeof(rslt));
+	if (ret < 0)
+		dev_err(adc->dev, "Failed to disable shared adc peripheral\n");
+
+	mutex_unlock(&adc->lock);
+
+	return ret;
+}
+
 static int adc5_do_conversion(struct adc5_chip *adc,
 			struct adc5_channel_prop *prop,
 			struct iio_chan_spec const *chan,
@@ -498,24 +568,24 @@ static int adc5_do_conversion(struct adc5_chip *adc,
 
 	ret = adc5_configure(adc, prop);
 	if (ret) {
-		pr_err("ADC configure failed with %d\n", ret);
+		dev_err(adc->dev, "ADC configure failed with %d\n", ret);
 		goto unlock;
 	}
 
 	if (adc->poll_eoc) {
 		ret = adc5_poll_wait_eoc(adc, true);
-		if (ret < 0) {
-			pr_err("EOC bit not set\n");
+		if (ret) {
+			dev_err(adc->dev, "EOC bit not set\n");
 			goto unlock;
 		}
 	} else {
 		ret = wait_for_completion_timeout(&adc->complete,
 							ADC5_CONV_TIMEOUT);
 		if (!ret) {
-			pr_debug("Did not get completion timeout.\n");
+			dev_dbg(adc->dev, "Did not get completion timeout.\n");
 			ret = adc5_poll_wait_eoc(adc, false);
-			if (ret < 0) {
-				pr_err("EOC bit not set\n");
+			if (ret) {
+				dev_err(adc->dev, "EOC bit not set\n");
 				goto unlock;
 			}
 		}
@@ -534,23 +604,23 @@ static int adc7_do_conversion(struct adc5_chip *adc,
 			u16 *data_volt, u16 *data_cur)
 {
 	int ret;
+	u8 status;
 	unsigned long rc;
 	unsigned int time_pending_ms;
-	u8 status = 0;
 
 	mutex_lock(&adc->lock);
 
 	ret = adc7_configure(adc, prop);
 	if (ret) {
-		pr_err("ADC configure failed with %d\n", ret);
+		dev_err(adc->dev, "ADC configure failed with %d\n", ret);
 		goto unlock;
 	}
 
-	/* No support for polling mode at present*/
+	/* No support for polling mode at present */
 	rc = wait_for_completion_timeout(&adc->complete,
 					msecs_to_jiffies(ADC7_CONV_TIMEOUT_MS));
 	if (!rc) {
-		pr_err("Reading ADC channel %s timed out\n",
+		dev_err(adc->dev, "Reading ADC channel %s timed out\n",
 			prop->datasheet_name);
 		ret = -ETIMEDOUT;
 		goto unlock;
@@ -567,22 +637,23 @@ static int adc7_do_conversion(struct adc5_chip *adc,
 	time_pending_ms = jiffies_to_msecs(rc);
 	if (time_pending_ms < ADC7_CONV_TIMEOUT_MS &&
 	    (ADC7_CONV_TIMEOUT_MS - time_pending_ms) > 15)
-		pr_warn("ADC channel %s EOC took %u ms\n", prop->datasheet_name,
+		dev_warn(adc->dev, "ADC channel %s EOC took %u ms\n",
+			prop->datasheet_name,
 			ADC7_CONV_TIMEOUT_MS - time_pending_ms);
 
 	ret = adc5_read(adc, ADC5_USR_STATUS1, &status, 1);
-	if (ret < 0)
+	if (ret)
 		goto unlock;
 
 	if (status & ADC5_USR_STATUS1_CONV_FAULT) {
-		pr_err("ADC channel %s unexpected conversion fault\n",
+		dev_err(adc->dev, "ADC channel %s unexpected conversion fault\n",
 			prop->datasheet_name);
 		ret = -EIO;
 		goto unlock;
 	}
 
 	if (!(status & ADC5_USR_STATUS1_EOC)) {
-		pr_err("ADC channel %s EOC bit not set, status=%#x\n",
+		dev_err(adc->dev, "ADC channel %s EOC bit not set, status=%#x\n",
 			prop->datasheet_name, status);
 		ret = -EIO;
 		goto unlock;
@@ -649,6 +720,11 @@ unlock:
 	return ret;
 }
 
+typedef int (*adc_do_conversion)(struct adc5_chip *adc,
+			struct adc5_channel_prop *prop,
+			struct iio_chan_spec const *chan,
+			u16 *data_volt, u16 *data_cur);
+
 static irqreturn_t adc5_isr(int irq, void *dev_id)
 {
 	struct adc5_chip *adc = dev_id;
@@ -673,8 +749,8 @@ static struct adc5_channel_prop *adc7_get_channel(struct adc5_chip *adc,
 	return NULL;
 }
 
-static int adc5_of_xlate(struct iio_dev *indio_dev,
-				const struct of_phandle_args *iiospec)
+static int adc5_fwnode_xlate(struct iio_dev *indio_dev,
+			     const struct fwnode_reference_args *iiospec)
 {
 	struct adc5_chip *adc = iio_priv(indio_dev);
 	int i;
@@ -686,15 +762,15 @@ static int adc5_of_xlate(struct iio_dev *indio_dev,
 	return -EINVAL;
 }
 
-static int adc7_of_xlate(struct iio_dev *indio_dev,
-				const struct of_phandle_args *iiospec)
+static int adc7_fwnode_xlate(struct iio_dev *indio_dev,
+			     const struct fwnode_reference_args *iiospec)
 {
 	struct adc5_chip *adc = iio_priv(indio_dev);
 	int i, v_channel;
 
 	for (i = 0; i < adc->nchannels; i++) {
-		v_channel = ((adc->chan_props[i].sid << ADC_CHANNEL_OFFSET) |
-			adc->chan_props[i].channel);
+		v_channel = (adc->chan_props[i].sid << ADC_CHANNEL_OFFSET) |
+			adc->chan_props[i].channel;
 		if (v_channel == iiospec->args[0])
 			return i;
 	}
@@ -702,9 +778,9 @@ static int adc7_of_xlate(struct iio_dev *indio_dev,
 	return -EINVAL;
 }
 
-static int adc7_read_raw(struct iio_dev *indio_dev,
+static int adc_read_raw_common(struct iio_dev *indio_dev,
 			 struct iio_chan_spec const *chan, int *val, int *val2,
-			 long mask)
+			 long mask, adc_do_conversion do_conv)
 {
 	struct adc5_chip *adc = iio_priv(indio_dev);
 	struct adc5_channel_prop *prop;
@@ -715,68 +791,46 @@ static int adc7_read_raw(struct iio_dev *indio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_PROCESSED:
-		ret = adc7_do_conversion(adc, prop, chan,
+		ret = do_conv(adc, prop, chan,
 					&adc_code_volt, &adc_code_cur);
 		if (ret)
 			return ret;
 
 		ret = qcom_adc5_hw_scale(prop->scale_fn_type,
-			&adc5_prescale_ratios[prop->prescale],
+			prop->prescale,
 			adc->data,
 			adc_code_volt, val);
-
 		if (ret)
 			return ret;
 
 		return IIO_VAL_INT;
-
-	case IIO_CHAN_INFO_RAW:
-		ret = adc7_do_conversion(adc, prop, chan,
-					&adc_code_volt, &adc_code_cur);
-		if (ret)
-			return ret;
-
-		*val = (int)adc_code_volt;
-		return IIO_VAL_INT;
-
 	default:
 		return -EINVAL;
 	}
-
-	return 0;
 }
 
 static int adc5_read_raw(struct iio_dev *indio_dev,
 			 struct iio_chan_spec const *chan, int *val, int *val2,
 			 long mask)
 {
-	struct adc5_chip *adc = iio_priv(indio_dev);
-	struct adc5_channel_prop *prop;
-	u16 adc_code_volt, adc_code_cur;
-	int ret;
+	return adc_read_raw_common(indio_dev, chan, val, val2,
+				mask, adc5_do_conversion);
+}
 
-	prop = &adc->chan_props[chan->address];
+static int adc7_read_raw(struct iio_dev *indio_dev,
+			 struct iio_chan_spec const *chan, int *val, int *val2,
+			 long mask)
+{
+	return adc_read_raw_common(indio_dev, chan, val, val2,
+				mask, adc7_do_conversion);
+}
 
-	switch (mask) {
-	case IIO_CHAN_INFO_PROCESSED:
-		ret = adc5_do_conversion(adc, prop, chan,
-					&adc_code_volt, &adc_code_cur);
-		if (ret)
-			return ret;
-
-		ret = qcom_adc5_hw_scale(prop->scale_fn_type,
-			&adc5_prescale_ratios[prop->prescale],
-			adc->data,
-			adc_code_volt, val);
-		if (ret)
-			return ret;
-
-		return IIO_VAL_INT;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
+static int adc5_shared_read_raw(struct iio_dev *indio_dev,
+			 struct iio_chan_spec const *chan, int *val, int *val2,
+			 long mask)
+{
+	return adc_read_raw_common(indio_dev, chan, val, val2,
+				mask, adc5_shared_do_conversion);
 }
 
 static int adc7_calib(struct adc5_chip *adc)
@@ -862,7 +916,7 @@ static int adc7_sw_calib_conv(struct adc5_chip *adc, struct adc5_channel_prop *p
 		return ret;
 
 	return qcom_adc5_hw_scale(prop->scale_fn_type,
-		&adc5_prescale_ratios[prop->prescale],
+		prop->prescale,
 		adc->data,
 		adc_code_volt, val);
 }
@@ -893,17 +947,22 @@ static int adc7_sw_calib_read_raw(struct iio_dev *indio_dev,
 
 static const struct iio_info adc5_info = {
 	.read_raw = adc5_read_raw,
-	.of_xlate = adc5_of_xlate,
+	.fwnode_xlate = adc5_fwnode_xlate,
+};
+
+static const struct iio_info adc5_shared_info = {
+	.read_raw = adc5_shared_read_raw,
+	.fwnode_xlate = adc5_fwnode_xlate,
 };
 
 static const struct iio_info adc7_info = {
 	.read_raw = adc7_read_raw,
-	.of_xlate = adc7_of_xlate,
+	.fwnode_xlate = adc7_fwnode_xlate,
 };
 
 static const struct iio_info adc7_sw_calib_info = {
 	.read_raw = adc7_sw_calib_read_raw,
-	.of_xlate = adc5_of_xlate,
+	.fwnode_xlate = adc5_fwnode_xlate,
 };
 
 struct adc5_channels {
@@ -947,6 +1006,8 @@ static const struct adc5_channels adc5_chans_pmic[ADC5_MAX_CHANNEL] = {
 	[ADC5_VPH_PWR]		= ADC5_CHAN_VOLT("vph_pwr", 1,
 					SCALE_HW_CALIB_DEFAULT)
 	[ADC5_VBAT_SNS]		= ADC5_CHAN_VOLT("vbat_sns", 1,
+					SCALE_HW_CALIB_DEFAULT)
+	[ADC5_VCOIN]		= ADC5_CHAN_VOLT("vcoin", 1,
 					SCALE_HW_CALIB_DEFAULT)
 	[ADC5_DIE_TEMP]		= ADC5_CHAN_TEMP("die_temp", 0,
 					SCALE_HW_CALIB_PMIC_THERM)
@@ -1004,31 +1065,33 @@ static const struct adc5_channels adc7_chans_pmic[ADC5_MAX_CHANNEL] = {
 					SCALE_HW_CALIB_DEFAULT)
 	[ADC7_VBAT_SNS]		= ADC5_CHAN_VOLT("vbat_sns", 3,
 					SCALE_HW_CALIB_DEFAULT)
-	[ADC7_AMUX_THM3]	= ADC5_CHAN_TEMP("smb_temp", 0,
+	[ADC7_USB_IN_V_16]	= ADC5_CHAN_VOLT("usb_in_v_div_16", 8,
+					SCALE_HW_CALIB_DEFAULT)
+	[ADC7_AMUX_THM3]	= ADC5_CHAN_TEMP("smb_temp", 9,
 					SCALE_HW_CALIB_PM7_SMB_TEMP)
 	[ADC7_CHG_TEMP]		= ADC5_CHAN_TEMP("chg_temp", 0,
 					SCALE_HW_CALIB_PM7_CHG_TEMP)
-	[ADC7_IIN_FB]		= ADC5_CHAN_CUR("iin_fb", 9,
+	[ADC7_IIN_FB]		= ADC5_CHAN_CUR("iin_fb", 10,
 					SCALE_HW_CALIB_CUR)
-	[ADC7_IIN_SMB]		= ADC5_CHAN_CUR("iin_smb", 9,
+	[ADC7_IIN_SMB]		= ADC5_CHAN_CUR("iin_smb", 12,
 					SCALE_HW_CALIB_CUR)
-	[ADC7_ICHG_SMB]		= ADC5_CHAN_CUR("ichg_smb", 10,
+	[ADC7_ICHG_SMB]		= ADC5_CHAN_CUR("ichg_smb", 13,
 					SCALE_HW_CALIB_CUR)
-	[ADC7_ICHG_FB]		= ADC5_CHAN_CUR("ichg_fb", 11,
+	[ADC7_ICHG_FB]		= ADC5_CHAN_CUR("ichg_fb", 14,
 					SCALE_HW_CALIB_CUR_RAW)
 	[ADC7_DIE_TEMP]		= ADC5_CHAN_TEMP("die_temp", 0,
 					SCALE_HW_CALIB_PMIC_THERM_PM7)
-	[ADC7_AMUX_THM1_100K_PU]	= ADC5_CHAN_TEMP("amux_thm1_pu2", 0,
+	[ADC7_AMUX_THM1_100K_PU] = ADC5_CHAN_TEMP("amux_thm1_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
-	[ADC7_AMUX_THM2_100K_PU]	= ADC5_CHAN_TEMP("amux_thm2_pu2", 0,
+	[ADC7_AMUX_THM2_100K_PU] = ADC5_CHAN_TEMP("amux_thm2_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
-	[ADC7_AMUX_THM3_100K_PU]	= ADC5_CHAN_TEMP("amux_thm3_pu2", 0,
+	[ADC7_AMUX_THM3_100K_PU] = ADC5_CHAN_TEMP("amux_thm3_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
-	[ADC7_AMUX_THM4_100K_PU]	= ADC5_CHAN_TEMP("amux_thm4_pu2", 0,
+	[ADC7_AMUX_THM4_100K_PU] = ADC5_CHAN_TEMP("amux_thm4_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
-	[ADC7_AMUX_THM5_100K_PU]	= ADC5_CHAN_TEMP("amux_thm5_pu2", 0,
+	[ADC7_AMUX_THM5_100K_PU] = ADC5_CHAN_TEMP("amux_thm5_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
-	[ADC7_AMUX_THM6_100K_PU]	= ADC5_CHAN_TEMP("amux_thm6_pu2", 0,
+	[ADC7_AMUX_THM6_100K_PU] = ADC5_CHAN_TEMP("amux_thm6_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
 	[ADC7_GPIO1_100K_PU]	= ADC5_CHAN_TEMP("gpio1_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
@@ -1038,14 +1101,14 @@ static const struct adc5_channels adc7_chans_pmic[ADC5_MAX_CHANNEL] = {
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
 	[ADC7_GPIO4_100K_PU]	= ADC5_CHAN_TEMP("gpio4_pu2", 0,
 					SCALE_HW_CALIB_THERM_100K_PU_PM7)
-	[ADC7_V_I_BAT_THERM]	= ADC5_CHAN_TEMP("bat_therm_calib_100k_pu",
-					0, SCALE_HW_CALIB_PM5_GEN3_BATT_THERM_100K)
 };
 
 static const struct adc5_channels adc5_chans_rev2[ADC5_MAX_CHANNEL] = {
 	[ADC5_REF_GND]		= ADC5_CHAN_VOLT("ref_gnd", 0,
 					SCALE_HW_CALIB_DEFAULT)
 	[ADC5_1P25VREF]		= ADC5_CHAN_VOLT("vref_1p25", 0,
+					SCALE_HW_CALIB_DEFAULT)
+	[ADC5_VREF_VADC]	= ADC5_CHAN_VOLT("vref_vadc", 0,
 					SCALE_HW_CALIB_DEFAULT)
 	[ADC5_VPH_PWR]		= ADC5_CHAN_VOLT("vph_pwr", 1,
 					SCALE_HW_CALIB_DEFAULT)
@@ -1071,33 +1134,93 @@ static const struct adc5_channels adc5_chans_rev2[ADC5_MAX_CHANNEL] = {
 					SCALE_HW_CALIB_THERM_100K_PULLUP)
 };
 
-static int adc5_get_dt_channel_data(struct adc5_chip *adc,
+/* Below channels are similar to ADC5_GEN3 */
+static const struct adc5_channels adc5_shared_chans_pmic[ADC5_MAX_CHANNEL] = {
+	[ADC5_GEN3_OFFSET_REF]		= ADC5_CHAN_VOLT("ref_gnd", 0,
+						SCALE_HW_CALIB_DEFAULT)
+	[ADC5_GEN3_1P25VREF]		= ADC5_CHAN_VOLT("vref_1p25", 0,
+						SCALE_HW_CALIB_DEFAULT)
+	[ADC5_GEN3_VPH_PWR]		= ADC5_CHAN_VOLT("vph_pwr", 1,
+						SCALE_HW_CALIB_DEFAULT)
+	[ADC5_GEN3_VBAT_SNS_QBG]	= ADC5_CHAN_VOLT("vbat_sns", 1,
+						SCALE_HW_CALIB_DEFAULT)
+	[ADC5_GEN3_AMUX3_THM]		= ADC5_CHAN_TEMP("smb_temp", 9,
+						SCALE_HW_CALIB_PM7_SMB_TEMP)
+	[ADC5_GEN3_CHG_TEMP]		= ADC5_CHAN_TEMP("chg_temp", 0,
+						SCALE_HW_CALIB_PM7_CHG_TEMP)
+	[ADC5_GEN3_USB_SNS_V_16]	= ADC5_CHAN_TEMP("usb_sns_v_div_16", 8,
+						SCALE_HW_CALIB_DEFAULT)
+	[ADC5_GEN3_VIN_DIV16_MUX]	= ADC5_CHAN_TEMP("vin_div_16", 8,
+						SCALE_HW_CALIB_DEFAULT)
+	[ADC5_GEN3_IIN_FB]		= ADC5_CHAN_CUR("iin_fb", 10,
+						SCALE_HW_CALIB_CUR)
+	[ADC5_GEN3_ICHG_SMB]		= ADC5_CHAN_CUR("ichg_smb", 13,
+						SCALE_HW_CALIB_CUR)
+	[ADC5_GEN3_IIN_SMB]		= ADC5_CHAN_CUR("iin_smb", 12,
+						SCALE_HW_CALIB_CUR)
+	[ADC5_GEN3_ICHG_FB]		= ADC5_CHAN_CUR("ichg_fb", 16,
+						SCALE_HW_CALIB_CUR_RAW)
+	[ADC5_GEN3_DIE_TEMP]		= ADC5_CHAN_TEMP("die_temp", 0,
+						SCALE_HW_CALIB_PMIC_THERM_PM7)
+	[ADC5_GEN3_TEMP_ALARM_LITE]	= ADC5_CHAN_TEMP("die_temp_lite", 0,
+						SCALE_HW_CALIB_PMIC_THERM_PM7)
+	[ADC5_GEN3_AMUX1_THM_100K_PU]	= ADC5_CHAN_TEMP("amux_thm1_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX2_THM_100K_PU]	= ADC5_CHAN_TEMP("amux_thm2_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX3_THM_100K_PU]	= ADC5_CHAN_TEMP("amux_thm3_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX4_THM_100K_PU]	= ADC5_CHAN_TEMP("amux_thm4_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX5_THM_100K_PU]	= ADC5_CHAN_TEMP("amux_thm5_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX6_THM_100K_PU]	= ADC5_CHAN_TEMP("amux_thm6_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX1_GPIO_100K_PU]	= ADC5_CHAN_TEMP("amux1_gpio_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX2_GPIO_100K_PU]	= ADC5_CHAN_TEMP("amux2_gpio_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX3_GPIO_100K_PU]	= ADC5_CHAN_TEMP("amux3_gpio_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+	[ADC5_GEN3_AMUX4_GPIO_100K_PU]	= ADC5_CHAN_TEMP("amux4_gpio_pu2", 0,
+						SCALE_HW_CALIB_THERM_100K_PU_PM7)
+};
+
+static int adc5_get_fw_channel_data(struct adc5_chip *adc,
 				    struct adc5_channel_prop *prop,
-				    struct device_node *node,
+				    struct fwnode_handle *fwnode,
 				    const struct adc5_data *data)
 {
-	const char *name = node->name, *channel_name;
+	const char *channel_name;
+	char *name;
 	u32 chan, value, varr[2];
 	u32 sid = 0;
 	int ret;
 	struct device *dev = adc->dev;
 
-	ret = of_property_read_u32(node, "reg", &chan);
+	name = devm_kasprintf(dev, GFP_KERNEL, "%pfwP", fwnode);
+	if (!name)
+		return -ENOMEM;
+
+	/* Cut the address part */
+	name[strchrnul(name, '@') - name] = '\0';
+
+	ret = fwnode_property_read_u32(fwnode, "reg", &chan);
 	if (ret) {
 		dev_err(dev, "invalid channel number %s\n", name);
 		return ret;
 	}
 
-	/*
-	 * Value read from "reg" is virtual channel number
-	 * virtual channel number = (sid << 8 | channel number).
-	 */
-	if (adc->is_pmic7) {
-		sid = (chan >> ADC_CHANNEL_OFFSET);
-		chan = (chan & ADC_CHANNEL_MASK);
+	/* Value read from "reg" is virtual channel number */
+
+	/* virtual channel number = sid << 8 | channel number */
+
+	if (adc->data->info == &adc7_info) {
+		sid = chan >> ADC_CHANNEL_OFFSET;
+		chan = chan & ADC_CHANNEL_MASK;
 	}
 
-	if (chan > ADC5_MAX_CHANNEL ||
+	if (chan > ADC5_PARALLEL_ISENSE_VBAT_IDATA ||
 	    !data->adc_chans[chan].datasheet_name) {
 		dev_err(dev, "%s invalid channel number %d\n", name, chan);
 		return -EINVAL;
@@ -1107,17 +1230,15 @@ static int adc5_get_dt_channel_data(struct adc5_chip *adc,
 	prop->channel = chan;
 	prop->sid = sid;
 
-	channel_name = of_get_property(node,
-				"label", NULL) ? : node->name;
-	if (!channel_name) {
-		pr_err("Invalid channel name\n");
-		return -EINVAL;
-	}
+	ret = fwnode_property_read_string(fwnode, "label", &channel_name);
+	if (ret)
+		channel_name = name;
+
 	prop->datasheet_name = channel_name;
 
-	ret = of_property_read_u32(node, "qcom,decimation", &value);
+	ret = fwnode_property_read_u32(fwnode, "qcom,decimation", &value);
 	if (!ret) {
-		ret = adc5_decimation_from_dt(value, data->decimation);
+		ret = qcom_adc5_decimation_from_dt(value, data->decimation);
 		if (ret < 0) {
 			dev_err(dev, "%02x invalid decimation %d\n",
 				chan, value);
@@ -1128,9 +1249,9 @@ static int adc5_get_dt_channel_data(struct adc5_chip *adc,
 		prop->decimation = ADC5_DECIMATION_DEFAULT;
 	}
 
-	ret = of_property_read_u32_array(node, "qcom,pre-scaling", varr, 2);
+	ret = fwnode_property_read_u32_array(fwnode, "qcom,pre-scaling", varr, 2);
 	if (!ret) {
-		ret = adc5_prescaling_from_dt(varr[0], varr[1]);
+		ret = qcom_adc5_prescaling_from_dt(varr[0], varr[1]);
 		if (ret < 0) {
 			dev_err(dev, "%02x invalid pre-scaling <%d %d>\n",
 				chan, varr[0], varr[1]);
@@ -1142,28 +1263,27 @@ static int adc5_get_dt_channel_data(struct adc5_chip *adc,
 			adc->data->adc_chans[prop->channel].prescale_index;
 	}
 
-	ret = of_property_read_u32(node, "qcom,hw-settle-time", &value);
+	ret = fwnode_property_read_u32(fwnode, "qcom,hw-settle-time", &value);
 	if (!ret) {
 		u8 dig_version[2];
 
 		ret = adc5_read(adc, ADC5_USR_REVISION1, dig_version,
 							sizeof(dig_version));
-		if (ret < 0) {
+		if (ret) {
 			dev_err(dev, "Invalid dig version read %d\n", ret);
 			return ret;
 		}
 
-		pr_debug("dig_ver:minor:%d, major:%d\n", dig_version[0],
+		dev_dbg(dev, "dig_ver:minor:%d, major:%d\n", dig_version[0],
 						dig_version[1]);
 		/* Digital controller >= 5.3 have hw_settle_2 option */
 		if ((dig_version[0] >= ADC5_HW_SETTLE_DIFF_MINOR &&
 			dig_version[1] >= ADC5_HW_SETTLE_DIFF_MAJOR) ||
-			(adc->is_pmic7))
-			ret = adc5_hw_settle_time_from_dt(value,
-							data->hw_settle_2);
+			adc->data->info == &adc7_info ||
+			adc->data->info == &adc7_sw_calib_info)
+			ret = qcom_adc5_hw_settle_time_from_dt(value, data->hw_settle_2);
 		else
-			ret = adc5_hw_settle_time_from_dt(value,
-							data->hw_settle_1);
+			ret = qcom_adc5_hw_settle_time_from_dt(value, data->hw_settle_1);
 
 		if (ret < 0) {
 			dev_err(dev, "%02x invalid hw-settle-time %d us\n",
@@ -1175,9 +1295,9 @@ static int adc5_get_dt_channel_data(struct adc5_chip *adc,
 		prop->hw_settle_time = VADC_DEF_HW_SETTLE_TIME;
 	}
 
-	ret = of_property_read_u32(node, "qcom,avg-samples", &value);
+	ret = fwnode_property_read_u32(fwnode, "qcom,avg-samples", &value);
 	if (!ret) {
-		ret = adc5_avg_samples_from_dt(value);
+		ret = qcom_adc5_avg_samples_from_dt(value);
 		if (ret < 0) {
 			dev_err(dev, "%02x invalid avg-samples %d\n",
 				chan, value);
@@ -1189,13 +1309,13 @@ static int adc5_get_dt_channel_data(struct adc5_chip *adc,
 	}
 
 	prop->scale_fn_type = -EINVAL;
-	ret = of_property_read_u32(node, "qcom,scale-fn-type", &value);
+	ret = fwnode_property_read_u32(fwnode, "qcom,scale-fn-type", &value);
 	if (!ret && value < SCALE_HW_CALIB_INVALID)
 		prop->scale_fn_type = value;
 
-	if (of_property_read_bool(node, "qcom,ratiometric"))
+	if (fwnode_property_read_bool(fwnode, "qcom,ratiometric"))
 		prop->cal_method = ADC5_RATIOMETRIC_CAL;
-	else if (of_property_read_bool(node, "qcom,no-cal"))
+	else if (fwnode_property_read_bool(fwnode, "qcom,no-cal"))
 		prop->cal_method = ADC5_NO_CAL;
 	else
 		prop->cal_method = ADC5_ABSOLUTE_CAL;
@@ -1215,7 +1335,9 @@ static const struct adc5_data adc5_data_pmic = {
 	.name = "pm-adc5",
 	.full_scale_code_volt = 0x70e4,
 	.full_scale_code_cur = 0x2710,
+	.full_scale_code_raw = 0x4000,
 	.adc_chans = adc5_chans_pmic,
+	.info = &adc5_info,
 	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
 				{250, 420, 840},
 	.hw_settle_1 = (unsigned int [VADC_HW_SETTLE_SAMPLES_MAX])
@@ -1226,10 +1348,40 @@ static const struct adc5_data adc5_data_pmic = {
 				1, 2, 4, 8, 16, 32, 64, 128},
 };
 
+static const struct adc5_data adc5_data_pmic5_shared = {
+	.name = "pm-adc5-shared",
+	.full_scale_code_volt = 0x70e4,
+	.full_scale_code_cur = 0x2ee0,
+	.adc_chans = adc5_shared_chans_pmic,
+	.info = &adc5_shared_info,
+	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
+				{85, 340, 1360},
+	.hw_settle_1 = (unsigned int [VADC_HW_SETTLE_SAMPLES_MAX])
+				{15, 100, 200, 300, 400, 500, 600, 700,
+				1000, 2000, 4000, 8000, 16000, 32000,
+				64000, 128000},
+};
+
 static const struct adc5_data adc7_data_pmic = {
 	.name = "pm-adc7",
 	.full_scale_code_volt = 0x70e4,
+	.full_scale_code_raw = 0x4000,
 	.adc_chans = adc7_chans_pmic,
+	.info = &adc7_info,
+	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
+				{85, 340, 1360},
+	.hw_settle_2 = (unsigned int [VADC_HW_SETTLE_SAMPLES_MAX])
+				{15, 100, 200, 300, 400, 500, 600, 700,
+				1000, 2000, 4000, 8000, 16000, 32000,
+				64000, 128000},
+};
+
+static const struct adc5_data adc7_sw_calib_data_pmic = {
+	.name = "pm-adc7",
+	.full_scale_code_volt = 0x70e4,
+	.full_scale_code_raw = 0x4000,
+	.adc_chans = adc7_chans_pmic,
+	.info = &adc7_sw_calib_info,
 	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
 				{85, 340, 1360},
 	.hw_settle_2 = (unsigned int [VADC_HW_SETTLE_SAMPLES_MAX])
@@ -1243,6 +1395,7 @@ static const struct adc5_data adc5_data_pmic5_lite = {
 	.full_scale_code_volt = 0x70e4,
 	/* On PMI632, IBAT LSB = 5A/32767 */
 	.full_scale_code_cur = 5000,
+	.full_scale_code_raw = 0x4000,
 	.adc_chans = adc5_chans_pmic,
 	.decimation = (unsigned int []) {250, 420, 840},
 	.hw_settle_1 = (unsigned int []) {15, 100, 200, 300, 400, 500, 600, 700,
@@ -1253,7 +1406,9 @@ static const struct adc5_data adc5_data_pmic_rev2 = {
 	.name = "pm-adc4-rev2",
 	.full_scale_code_volt = 0x4000,
 	.full_scale_code_cur = 0x1800,
+	.full_scale_code_raw = 0x4000,
 	.adc_chans = adc5_chans_rev2,
+	.info = &adc5_info,
 	.decimation = (unsigned int [ADC5_DECIMATION_SAMPLES_MAX])
 				{256, 512, 1024},
 	.hw_settle_1 = (unsigned int [VADC_HW_SETTLE_SAMPLES_MAX])
@@ -1275,7 +1430,7 @@ static const struct of_device_id adc5_match_table[] = {
 	},
 	{
 		.compatible = "qcom,spmi-adc7-sw-calib",
-		.data = &adc7_data_pmic,
+		.data = &adc7_sw_calib_data_pmic,
 	},
 	{
 		.compatible = "qcom,spmi-adc-rev2",
@@ -1285,22 +1440,24 @@ static const struct of_device_id adc5_match_table[] = {
 		.compatible = "qcom,spmi-adc5-lite",
 		.data = &adc5_data_pmic5_lite,
 	},
+	{
+		.compatible = "qcom,spmi-adc5-shared",
+		.data = &adc5_data_pmic5_shared,
+	},
 	{ }
 };
 MODULE_DEVICE_TABLE(of, adc5_match_table);
 
-static int adc5_get_dt_data(struct adc5_chip *adc, struct device_node *node)
+static int adc5_get_fw_data(struct adc5_chip *adc)
 {
 	const struct adc5_channels *adc_chan;
 	struct iio_chan_spec *iio_chan;
 	struct adc5_channel_prop prop, *chan_props;
-	struct device_node *child;
+	struct fwnode_handle *child;
 	unsigned int index = 0;
-	const struct of_device_id *id;
-	const struct adc5_data *data;
 	int ret;
 
-	adc->nchannels = of_get_available_child_count(node);
+	adc->nchannels = device_get_child_node_count(adc->dev);
 	if (!adc->nchannels)
 		return -EINVAL;
 
@@ -1316,28 +1473,25 @@ static int adc5_get_dt_data(struct adc5_chip *adc, struct device_node *node)
 
 	chan_props = adc->chan_props;
 	iio_chan = adc->iio_chans;
-	id = of_match_node(adc5_match_table, node);
-	if (id)
-		data = id->data;
-	else
-		data = &adc5_data_pmic;
-	adc->data = data;
+	adc->data = device_get_match_data(adc->dev);
+	if (!adc->data)
+		adc->data = &adc5_data_pmic;
 
-	for_each_available_child_of_node(node, child) {
-		ret = adc5_get_dt_channel_data(adc, &prop, child, data);
+	device_for_each_child_node(adc->dev, child) {
+		ret = adc5_get_fw_channel_data(adc, &prop, child, adc->data);
 		if (ret) {
-			of_node_put(child);
+			fwnode_handle_put(child);
 			return ret;
 		}
 
 		if (prop.scale_fn_type == -EINVAL)
 			prop.scale_fn_type =
-				data->adc_chans[prop.channel].scale_fn_type;
+				adc->data->adc_chans[prop.channel].scale_fn_type;
+
 		*chan_props = prop;
-		adc_chan = &data->adc_chans[prop.channel];
+		adc_chan = &adc->data->adc_chans[prop.channel];
 
 		iio_chan->channel = prop.channel;
-		iio_chan->channel2 = prop.sid;
 		iio_chan->datasheet_name = prop.datasheet_name;
 		iio_chan->extend_name = prop.datasheet_name;
 		iio_chan->info_mask_separate = adc_chan->info_mask;
@@ -1353,14 +1507,13 @@ static int adc5_get_dt_data(struct adc5_chip *adc, struct device_node *node)
 
 static int adc5_probe(struct platform_device *pdev)
 {
-	struct device_node *node = pdev->dev.of_node;
 	struct device *dev = &pdev->dev;
 	struct iio_dev *indio_dev;
 	struct adc5_chip *adc;
 	struct regmap *regmap;
 	const char *irq_name;
 	const __be32 *prop_addr;
-	int ret, irq_eoc;
+	int ret;
 	u32 reg;
 	u8 val;
 
@@ -1368,7 +1521,7 @@ static int adc5_probe(struct platform_device *pdev)
 	if (!regmap)
 		return -ENODEV;
 
-	ret = of_property_read_u32(node, "reg", &reg);
+	ret = device_property_read_u32(dev, "reg", &reg);
 	if (ret < 0)
 		return ret;
 
@@ -1393,48 +1546,40 @@ static int adc5_probe(struct platform_device *pdev)
 	else
 		adc->cmn_base = be32_to_cpu(*prop_addr);
 
-	platform_set_drvdata(pdev, adc);
-
-	if (of_device_is_compatible(node, "qcom,spmi-adc7")) {
-		indio_dev->info = &adc7_info;
-		adc->is_pmic7 = true;
-	} else if (of_device_is_compatible(node, "qcom,spmi-adc7-sw-calib")) {
+	if (of_device_is_compatible(dev->of_node, "qcom,spmi-adc7-sw-calib")) {
 		if (!adc->cmn_base) {
 			pr_err("ADC_CMN undefined\n");
 			return -ENODEV;
 		}
-		indio_dev->info = &adc7_sw_calib_info;
-		adc->is_pmic7 = true;
-	} else {
-		indio_dev->info = &adc5_info;
 	}
 
 	init_completion(&adc->complete);
 	mutex_init(&adc->lock);
 
-	ret = adc5_get_dt_data(adc, node);
+	ret = adc5_get_fw_data(adc);
 	if (ret) {
-		pr_err("adc get dt data failed\n");
+		dev_err(dev, "adc get dt data failed\n");
 		return ret;
 	}
 
-	irq_eoc = platform_get_irq(pdev, 0);
-	if (irq_eoc < 0) {
-		if (irq_eoc == -EPROBE_DEFER || irq_eoc == -EINVAL)
-			return irq_eoc;
+	adc->irq_eoc = platform_get_irq(pdev, 0);
+	if (adc->irq_eoc < 0) {
+		if (adc->irq_eoc == -EPROBE_DEFER || adc->irq_eoc == -EINVAL)
+			return adc->irq_eoc;
 		adc->poll_eoc = true;
 	} else {
 		irq_name = "pm-adc5";
 		if (adc->data->name)
 			irq_name = adc->data->name;
 
-		ret = devm_request_irq(dev, irq_eoc, adc5_isr, 0,
+		ret = devm_request_irq(dev, adc->irq_eoc, adc5_isr, 0,
 				       irq_name, adc);
 		if (ret)
 			return ret;
 	}
 
-	if (of_device_is_compatible(node, "qcom,spmi-adc7-sw-calib")) {
+	platform_set_drvdata(pdev, adc);
+	if (of_device_is_compatible(dev->of_node, "qcom,spmi-adc7-sw-calib")) {
 		ret = adc7_calib(adc);
 		if (ret)
 			return ret;
@@ -1445,20 +1590,48 @@ static int adc5_probe(struct platform_device *pdev)
 			return ret;
 	}
 
-	indio_dev->dev.parent = dev;
-	indio_dev->dev.of_node = node;
 	indio_dev->name = pdev->name;
 	indio_dev->modes = INDIO_DIRECT_MODE;
+	indio_dev->info = adc->data->info;
 	indio_dev->channels = adc->iio_chans;
 	indio_dev->num_channels = adc->nchannels;
 
 	return devm_iio_device_register(dev, indio_dev);
 }
 
+static int adc_restore(struct device *dev)
+{
+	int ret = 0;
+	struct adc5_chip *adc = dev_get_drvdata(dev);
+
+	if (adc->irq_eoc > 0)
+		ret = devm_request_irq(dev, adc->irq_eoc, adc5_isr, 0,
+				       "pm-adc5", adc);
+
+	return ret;
+}
+
+static int adc_freeze(struct device *dev)
+{
+	struct adc5_chip *adc = dev_get_drvdata(dev);
+
+	if (adc->irq_eoc > 0)
+		devm_free_irq(dev, adc->irq_eoc, adc);
+
+	return 0;
+}
+
+static const struct dev_pm_ops adc_pm_ops = {
+	.freeze = adc_freeze,
+	.thaw = adc_restore,
+	.restore = adc_restore,
+};
+
 static struct platform_driver adc5_driver = {
 	.driver = {
 		.name = "qcom-spmi-adc5",
 		.of_match_table = adc5_match_table,
+		.pm = &adc_pm_ops,
 	},
 	.probe = adc5_probe,
 };

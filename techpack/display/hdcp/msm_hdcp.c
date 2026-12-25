@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
  */
 
@@ -135,8 +136,8 @@ static ssize_t tp_show(struct device *dev, struct device_attribute *attr,
 
 		ret += sizeof(struct HDCP_V2V1_MSG_TOPOLOGY);
 
-		/* clear the flag once data is read back to user space*/
-		hdcp->tp_msgid = -1;
+		/* reset the flag once the data is written back to user space */
+		hdcp->tp_msgid = DOWN_REQUEST_TOPOLOGY;
 		break;
 	default:
 		ret = -EINVAL;
@@ -264,7 +265,7 @@ static int msm_hdcp_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	hdcp->class = class_create(THIS_MODULE, CLASS_NAME);
+	hdcp->class = class_create(CLASS_NAME);
 	if (IS_ERR(hdcp->class)) {
 		ret = PTR_ERR(hdcp->class);
 		pr_err("couldn't create class rc = %d\n", ret);
@@ -290,6 +291,8 @@ static int msm_hdcp_probe(struct platform_device *pdev)
 	if (ret)
 		pr_err("unable to register msm_hdcp sysfs nodes\n");
 
+	hdcp->tp_msgid = DOWN_REQUEST_TOPOLOGY;
+
 	return 0;
 error_cdev_add:
 	device_destroy(hdcp->class, hdcp->dev_num);
@@ -300,7 +303,7 @@ error_class_create:
 	return ret;
 }
 
-static int msm_hdcp_remove(struct platform_device *pdev)
+static void msm_hdcp_remove(struct platform_device *pdev)
 {
 	struct msm_hdcp *hdcp;
 
@@ -314,8 +317,6 @@ static int msm_hdcp_remove(struct platform_device *pdev)
 	device_destroy(hdcp->class, hdcp->dev_num);
 	class_destroy(hdcp->class);
 	unregister_chrdev_region(hdcp->dev_num, 1);
-
-	return 0;
 }
 
 static struct platform_driver msm_hdcp_driver = {

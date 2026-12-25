@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2014, 2019-2020 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2014, 2019-2021 The Linux Foundation. All rights reserved.
  */
 
 #include <linux/device.h>
@@ -10,8 +10,10 @@
 #include <linux/pm_runtime.h>
 
 #include "clk-regmap.h"
+#include "clk-debug.h"
 
 static LIST_HEAD(clk_regmap_list);
+static DEFINE_SPINLOCK(clk_regmap_lock);
 
 /**
  * clk_is_enabled_regmap - standard is_enabled() for regmap users
@@ -108,7 +110,7 @@ int clk_pre_change_regmap(struct clk_hw *hw, unsigned long cur_rate,
 	int new_vdd_level;
 	int ret = 0;
 
-	if (!rclk->vdd_data.vdd_class)
+	if (!rclk->vdd_data.rate_max)
 		return 0;
 
 	new_vdd_level = clk_find_vdd_level(hw, &rclk->vdd_data, new_rate);
@@ -153,7 +155,7 @@ int clk_post_change_regmap(struct clk_hw *hw, unsigned long old_rate,
 	int cur_vdd_level;
 	int ret = 0;
 
-	if (!rclk->vdd_data.vdd_class)
+	if (!rclk->vdd_data.rate_max)
 		return 0;
 
 	cur_vdd_level = clk_find_vdd_level(hw, &rclk->vdd_data, cur_rate);
@@ -193,10 +195,10 @@ EXPORT_SYMBOL(clk_post_change_regmap);
 int clk_prepare_regmap(struct clk_hw *hw)
 {
 	struct clk_regmap *rclk = to_clk_regmap(hw);
-	int rate = clk_hw_get_rate(hw);
+	unsigned long rate = clk_hw_get_rate(hw);
 	int vdd_level;
 
-	if (!rclk->vdd_data.vdd_class)
+	if (!rclk->vdd_data.rate_max)
 		return 0;
 
 	vdd_level = clk_find_vdd_level(hw, &rclk->vdd_data, rate);
@@ -226,7 +228,7 @@ void clk_unprepare_regmap(struct clk_hw *hw)
 {
 	struct clk_regmap *rclk = to_clk_regmap(hw);
 
-	if (!rclk->vdd_data.vdd_class)
+	if (!rclk->vdd_data.rate_max)
 		return;
 
 	clk_unvote_vdd_level(&rclk->vdd_data, rclk->vdd_data.vdd_level);
@@ -246,20 +248,27 @@ EXPORT_SYMBOL(clk_unprepare_regmap);
 bool clk_is_regmap_clk(struct clk_hw *hw)
 {
 	struct clk_regmap *rclk;
+	bool is_regmap_clk = false;
 
 	if (hw) {
-		list_for_each_entry(rclk, &clk_regmap_list, list_node)
-			if (&rclk->hw  == hw)
-				return true;
+		spin_lock(&clk_regmap_lock);
+		list_for_each_entry(rclk, &clk_regmap_list, list_node) {
+			if (&rclk->hw == hw) {
+				is_regmap_clk = true;
+				break;
+			}
+		}
+		spin_unlock(&clk_regmap_lock);
 	}
 
-	return false;
+	return is_regmap_clk;
 }
 EXPORT_SYMBOL(clk_is_regmap_clk);
 
 /**
  * devm_clk_register_regmap - register a clk_regmap clock
  *
+ * @dev: reference to the caller's device
  * @rclk: clk to operate on
  *
  * Clocks that use regmap for their register I/O should register their
@@ -279,17 +288,23 @@ int devm_clk_register_regmap(struct device *dev, struct clk_regmap *rclk)
 	else if (dev && dev->parent)
 		rclk->regmap = dev_get_regmap(dev->parent, NULL);
 
-	if (rclk->flags & QCOM_CLK_IS_CRITICAL) {
+	if (rclk->flags & QCOM_CLK_IS_CRITICAL || rclk->flags & QCOM_CLK_BOOT_CRITICAL) {
 		ops = rclk->hw.init->ops;
 		if (ops && ops->enable)
 			ops->enable(&rclk->hw);
 
-		return 0;
+		if (rclk->flags & QCOM_CLK_IS_CRITICAL)
+			return 0;
 	}
 
 	ret = devm_clk_hw_register(dev, &rclk->hw);
-	if (!ret)
+	if (!ret) {
+		spin_lock(&clk_regmap_lock);
 		list_add(&rclk->list_node, &clk_regmap_list);
+		spin_unlock(&clk_regmap_lock);
+
+		ret = clk_hw_debug_register(dev, &rclk->hw);
+	}
 
 	return ret;
 }
@@ -306,7 +321,7 @@ void devm_clk_regmap_list_node(struct device *dev, struct clk_regmap *rclk)
 {
 	list_add(&rclk->list_node, &clk_regmap_list);
 }
-EXPORT_SYMBOL(devm_clk_regmap_list_node);
+EXPORT_SYMBOL_GPL(devm_clk_regmap_list_node);
 
 int clk_runtime_get_regmap(struct clk_regmap *rclk)
 {
@@ -328,3 +343,19 @@ void clk_runtime_put_regmap(struct clk_regmap *rclk)
 		pm_runtime_put_sync(rclk->dev);
 }
 EXPORT_SYMBOL(clk_runtime_put_regmap);
+
+void clk_restore_critical_clocks(struct device *dev)
+{
+	struct qcom_cc_desc *desc = dev_get_drvdata(dev);
+	struct regmap *regmap = dev_get_regmap(dev, NULL);
+	struct critical_clk_offset *cclks = desc->critical_clk_en;
+	int i;
+
+	if (!regmap)
+		return;
+
+	for (i = 0; i < desc->num_critical_clk; i++)
+		regmap_update_bits(regmap, cclks[i].offset, cclks[i].mask,
+					 cclks[i].mask);
+}
+EXPORT_SYMBOL(clk_restore_critical_clocks);

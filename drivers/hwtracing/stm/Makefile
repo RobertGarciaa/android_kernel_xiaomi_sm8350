@@ -18,3 +18,6 @@ obj-$(CONFIG_STM_SOURCE_FTRACE)		+= stm_ftrace.o
 stm_console-y		:= console.o
 stm_heartbeat-y		:= heartbeat.o
 stm_ftrace-y		:= ftrace.o
+
+# tundra (from seventeen-6.1)
+stm_p_ost-y		:= p_ost.o

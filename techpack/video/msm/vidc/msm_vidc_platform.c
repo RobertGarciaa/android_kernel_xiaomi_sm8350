@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/io.h>
+#include <soc/qcom/of_common.h>
 #include "msm_vidc_internal.h"
 #include "msm_vidc_debug.h"
 
@@ -1226,7 +1227,7 @@ static struct msm_vidc_common_data lahaina_common_data[] = {
 	},
 	{
 		.key = "qcom,decode-batching",
-		.value = 1,
+		.value = 0,
 	},
 	{
 		.key = "qcom,batch-timeout",
@@ -1355,7 +1356,7 @@ static struct msm_vidc_common_data yupik_common_data_v0[] = {
 	},
 	{
 		.key = "qcom,decode-batching",
-		.value = 1,
+		.value = 0,
 	},
 	{
 		.key = "qcom,batch-timeout",
@@ -1482,7 +1483,7 @@ static struct msm_vidc_common_data yupik_common_data_v1[] = {
 	},
 	{
 		.key = "qcom,decode-batching",
-		.value = 1,
+		.value = 0,
 	},
 	{
 		.key = "qcom,batch-timeout",
@@ -1754,7 +1755,7 @@ static struct msm_vidc_common_data shima_common_data_v0[] = {
 	},
 	{
 		.key = "qcom,decode-batching",
-		.value = 1,
+		.value = 0,
 	},
 	{
 		.key = "qcom,batch-timeout",
@@ -1871,7 +1872,7 @@ static struct msm_vidc_common_data shima_common_data_v1[] = {
 	},
 	{
 		.key = "qcom,decode-batching",
-		.value = 1,
+		.value = 0,
 	},
 	{
 		.key = "qcom,batch-timeout",
@@ -1988,7 +1989,7 @@ static struct msm_vidc_common_data shima_common_data_v2[] = {
 	},
 	{
 		.key = "qcom,decode-batching",
-		.value = 1,
+		.value = 0,
 	},
 	{
 		.key = "qcom,batch-timeout",

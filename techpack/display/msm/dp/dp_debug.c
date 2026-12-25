@@ -1,38 +1,46 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/debugfs.h>
 #include <linux/slab.h>
+#include <linux/version.h>
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+#include <drm/display/drm_dp_mst_helper.h>
+#else
+#include <drm/drm_dp_mst_helper.h>
+#endif
+#include <drm/drm_probe_helper.h>
 
 #include "dp_power.h"
 #include "dp_catalog.h"
 #include "dp_aux.h"
 #include "dp_debug.h"
-#include "drm_connector.h"
+#include "drm/drm_connector.h"
 #include "sde_connector.h"
 #include "dp_display.h"
 #include "dp_pll.h"
 #include "dp_hpd.h"
+#include "dp_mst_sim.h"
+#include "dp_mst_drm.h"
 
 #define DEBUG_NAME "drm_dp"
 
 struct dp_debug_private {
 	struct dentry *root;
-	u8 *edid;
-	u32 edid_size;
 
-	u8 *dpcd;
+	u32 dpcd_offset;
 	u32 dpcd_size;
 
 	u32 mst_con_id;
+	u32 mst_edid_idx;
 	bool hotplug;
+	u32 sim_mode;
 
 	char exe_mode[SZ_32];
 	char reg_dump[SZ_32];
-
-	const char *name;
 
 	struct dp_hpd *hpd;
 	struct dp_link *link;
@@ -45,41 +53,83 @@ struct dp_debug_private {
 	struct dp_parser *parser;
 	struct dp_ctrl *ctrl;
 	struct dp_pll *pll;
+	struct dp_display *display;
 	struct mutex lock;
+	struct dp_aux_bridge *sim_bridge;
 };
 
-static int dp_debug_get_edid_buf(struct dp_debug_private *debug)
+static int dp_debug_sim_hpd_cb(void *arg, bool hpd, bool hpd_irq)
 {
-	int rc = 0;
+	struct dp_debug_private *debug = arg;
+	int vdo = 0;
 
-	if (!debug->edid) {
-		debug->edid = devm_kzalloc(debug->dev, SZ_256, GFP_KERNEL);
-		if (!debug->edid) {
-			rc = -ENOMEM;
-			goto end;
-		}
+	if (hpd_irq) {
+		vdo |= BIT(7);
 
-		debug->edid_size = SZ_256;
+		if (hpd)
+			vdo |= BIT(8);
+
+		return debug->hpd->simulate_attention(debug->hpd, vdo);
+	} else {
+		return debug->hpd->simulate_connect(debug->hpd, hpd);
 	}
-end:
-	return rc;
 }
 
-static int dp_debug_get_dpcd_buf(struct dp_debug_private *debug)
+static int dp_debug_attach_sim_bridge(struct dp_debug_private *debug)
 {
-	int rc = 0;
+	int ret;
 
-	if (!debug->dpcd) {
-		debug->dpcd = devm_kzalloc(debug->dev, SZ_4K, GFP_KERNEL);
-		if (!debug->dpcd) {
-			rc = -ENOMEM;
-			goto end;
-		}
+	if (!debug->sim_bridge) {
+		ret = dp_sim_create_bridge(debug->dev, &debug->sim_bridge);
+		if (ret)
+			return ret;
 
-		debug->dpcd_size = SZ_4K;
+		if (debug->sim_bridge->register_hpd)
+			debug->sim_bridge->register_hpd(debug->sim_bridge,
+					dp_debug_sim_hpd_cb, debug);
 	}
-end:
-	return rc;
+
+	dp_sim_update_port_num(debug->sim_bridge, 1);
+
+	return 0;
+}
+
+static void dp_debug_enable_sim_mode(struct dp_debug_private *debug,
+		u32 mode_mask)
+{
+	/* return if mode is already enabled */
+	if ((debug->sim_mode & mode_mask) == mode_mask)
+		return;
+
+	/* create bridge if not yet */
+	if (dp_debug_attach_sim_bridge(debug))
+		return;
+
+	/* switch to bridge mode */
+	if (!debug->sim_mode)
+		debug->aux->set_sim_mode(debug->aux, debug->sim_bridge);
+
+	/* update sim mode */
+	debug->sim_mode |= mode_mask;
+	dp_sim_set_sim_mode(debug->sim_bridge, debug->sim_mode);
+}
+
+static void dp_debug_disable_sim_mode(struct dp_debug_private *debug,
+		u32 mode_mask)
+{
+	/* return if mode is already disabled */
+	if (!(debug->sim_mode & mode_mask))
+		return;
+
+	/* update sim mode */
+	debug->sim_mode &= ~mode_mask;
+	dp_sim_set_sim_mode(debug->sim_bridge, debug->sim_mode);
+
+	dp_sim_update_port_num(debug->sim_bridge, 0);
+
+	/* switch to normal mode */
+	if (!debug->sim_mode)
+		debug->aux->set_sim_mode(debug->aux, NULL);
 }
 
 static ssize_t dp_debug_write_edid(struct file *file,
@@ -113,32 +163,13 @@ static ssize_t dp_debug_write_edid(struct file *file,
 
 	edid_size = size / char_to_nib;
 	buf_t = buf;
+	size = edid_size;
 
-	if (dp_debug_get_edid_buf(debug))
+	edid = kzalloc(size, GFP_KERNEL);
+	if (!edid)
 		goto bail;
 
-	if (edid_size != debug->edid_size) {
-		DP_DEBUG("realloc debug edid\n");
-
-		if (debug->edid) {
-			devm_kfree(debug->dev, debug->edid);
-
-			debug->edid = devm_kzalloc(debug->dev,
-						edid_size, GFP_KERNEL);
-			if (!debug->edid) {
-				rc = -ENOMEM;
-				goto bail;
-			}
-
-			debug->edid_size = edid_size;
-
-			debug->aux->set_sim_mode(debug->aux,
-					debug->dp_debug.sim_mode,
-					debug->edid, debug->dpcd);
-		}
-	}
-
-	while (edid_size--) {
+	while (size--) {
 		char t[3];
 		int d;
 
@@ -150,23 +181,17 @@ static ssize_t dp_debug_write_edid(struct file *file,
 			goto bail;
 		}
 
-		if (debug->edid && (edid_buf_index < debug->edid_size))
-			debug->edid[edid_buf_index++] = d;
-
+		edid[edid_buf_index++] = d;
 		buf_t += char_to_nib;
 	}
 
-	edid = debug->edid;
+	dp_debug_enable_sim_mode(debug, DP_SIM_MODE_EDID);
+	dp_mst_clear_edid_cache(debug->display);
+	dp_sim_update_port_edid(debug->sim_bridge, debug->mst_edid_idx,
+			edid, edid_size);
 bail:
 	kfree(buf);
-	debug->panel->set_edid(debug->panel, edid, debug->edid_size);
-
-	/*
-	 * print edid status as this code is executed
-	 * only while running in debug mode which is manually
-	 * triggered by a tester or a script.
-	 */
-	DP_INFO("[%s]\n", edid ? "SET" : "CLEAR");
+	kfree(edid);
 
 	mutex_unlock(&debug->lock);
 	return rc;
@@ -183,7 +208,6 @@ static ssize_t dp_debug_write_dpcd(struct file *file,
 	ssize_t rc = count;
 	char offset_ch[5];
 	u32 offset, data_len;
-	const u32 dp_receiver_cap_size = 16;
 
 	if (!debug)
 		return -ENODEV;
@@ -195,7 +219,7 @@ static ssize_t dp_debug_write_dpcd(struct file *file,
 
 	size = min_t(size_t, count, SZ_2K);
 
-	if (size <= 4)
+	if (size < 4)
 		goto bail;
 
 	buf = kzalloc(size, GFP_KERNEL);
@@ -214,25 +238,21 @@ static ssize_t dp_debug_write_dpcd(struct file *file,
 		DP_ERR("offset kstrtoint error\n");
 		goto bail;
 	}
-
-	if (dp_debug_get_dpcd_buf(debug))
-		goto bail;
-
-	if (offset == 0xFFFF) {
-		DP_ERR("clearing dpcd\n");
-		memset(debug->dpcd, 0, debug->dpcd_size);
-		goto bail;
-	}
+	debug->dpcd_offset = offset;
 
 	size -= 4;
-	if (size == 0)
+	if (size < char_to_nib)
 		goto bail;
 
 	dpcd_size = size / char_to_nib;
 	data_len = dpcd_size;
 	buf_t = buf + 4;
 
-	dpcd_buf_index = offset;
+	dpcd = kzalloc(dpcd_size, GFP_KERNEL);
+	if (ZERO_OR_NULL_PTR(dpcd)) {
+		rc = -ENOMEM;
+		goto bail;
+	}
 
 	while (dpcd_size--) {
 		char t[3];
@@ -246,33 +266,32 @@ static ssize_t dp_debug_write_dpcd(struct file *file,
 			goto bail;
 		}
 
-		if (dpcd_buf_index < debug->dpcd_size)
-			debug->dpcd[dpcd_buf_index++] = d;
+		dpcd[dpcd_buf_index++] = d;
 
 		buf_t += char_to_nib;
 	}
 
-	dpcd = debug->dpcd;
+	/*
+	 * if link training status registers are reprogramed,
+	 * read link training status from simulator, otherwise
+	 * read link training status from real aux channel.
+	 */
+	if (offset <= DP_LANE0_1_STATUS &&
+			offset + dpcd_buf_index > DP_LANE0_1_STATUS)
+		dp_debug_enable_sim_mode(debug,
+			DP_SIM_MODE_DPCD_READ | DP_SIM_MODE_LINK_TRAIN);
+	else
+		dp_debug_enable_sim_mode(debug, DP_SIM_MODE_DPCD_READ);
+
+	dp_sim_write_dpcd_reg(debug->sim_bridge,
+			dpcd, dpcd_buf_index, offset);
+	debug->dpcd_size = dpcd_buf_index;
+
 bail:
 	kfree(buf);
-
-	if (!dpcd || (size / char_to_nib) >= dp_receiver_cap_size ||
-	    offset == 0xffff) {
-		debug->panel->set_dpcd(debug->panel, dpcd);
-		/*
-		 * print dpcd status as this code is executed
-		 * only while running in debug mode which is manually
-		 * triggered by a tester or a script.
-		 */
-		if (!dpcd || (offset == 0xffff))
-			DP_INFO("[%s]\n", "CLEAR");
-		else
-			DP_INFO("[%s]\n", "SET");
-	}
+	kfree(dpcd);
 
 	mutex_unlock(&debug->lock);
-
-	debug->aux->dpcd_updated(debug->aux);
 	return rc;
 }
 
@@ -284,44 +303,155 @@ static ssize_t dp_debug_read_dpcd(struct file *file,
 	int const buf_size = SZ_4K;
 	u32 offset = 0;
 	u32 len = 0;
-	bool notify = false;
+	u8 *dpcd;
 
-	if (!debug || !debug->aux || !debug->dpcd)
+	if (!debug || !debug->aux)
 		return -ENODEV;
 
-	mutex_lock(&debug->lock);
 	if (*ppos)
-		goto end;
+		return 0;
 
 	buf = kzalloc(buf_size, GFP_KERNEL);
 	if (!buf)
-		goto end;
+		return -ENOMEM;
 
-	len += snprintf(buf, buf_size, "0x%x", debug->aux->reg);
+	mutex_lock(&debug->lock);
+	dpcd = kzalloc(buf_size, GFP_KERNEL);
+	if (!dpcd)
+		goto bail;
 
-	if (!debug->aux->read) {
-		while (1) {
-			if (debug->aux->reg + offset >= buf_size ||
-			    offset >= debug->aux->size)
-				break;
+	/*
+	 * In simulation mode, this function returns the last written DPCD node.
+	 * For a real monitor plug in, it dumps the first byte at the last written DPCD address
+	 * unless the address is 0, in which case the first 20 bytes are dumped
+	 */
+	if (debug->dp_debug.sim_mode) {
+		dp_sim_read_dpcd_reg(debug->sim_bridge, dpcd, debug->dpcd_size, debug->dpcd_offset);
+	} else {
+		if (debug->dpcd_offset) {
+			debug->dpcd_size = 1;
+			if (drm_dp_dpcd_read(debug->aux->drm_aux, debug->dpcd_offset, dpcd,
+					debug->dpcd_size) != 1)
+				goto bail;
+		} else {
+			debug->dpcd_size = sizeof(debug->panel->dpcd);
+			memcpy(dpcd, debug->panel->dpcd, debug->dpcd_size);
+		}
+	}
 
-			len += snprintf(buf + len, buf_size - len, "0x%x",
-				debug->dpcd[debug->aux->reg + offset++]);
+	len += scnprintf(buf + len, buf_size - len, "%04x: ", debug->dpcd_offset);
+
+	while (offset < debug->dpcd_size)
+		len += scnprintf(buf + len, buf_size - len, "%02x ", dpcd[offset++]);
+
+	kfree(dpcd);
+
+	len = min_t(size_t, count, len);
+	if (!copy_to_user(user_buff, buf, len))
+		*ppos += len;
+
+bail:
+	mutex_unlock(&debug->lock);
+	kfree(buf);
+
+	return len;
+}
+
+static ssize_t dp_debug_read_crc(struct file *file, char __user *user_buff, size_t count,
+		loff_t *ppos)
+{
+	struct dp_debug_private *debug = file->private_data;
+	char *buf;
+	int const buf_size = SZ_4K;
+	u32 len = 0;
+	u16 src_crc[3] = {0};
+	u16 sink_crc[3] = {0};
+	struct dp_misr40_data misr40 = {0};
+	u32 retries = 2;
+	struct drm_connector *drm_conn;
+	struct sde_connector *sde_conn;
+	struct dp_panel *panel;
+	int i;
+	int rc;
+
+	if (!debug || !debug->aux)
+		return -ENODEV;
+
+	if (*ppos)
+		return 0;
+
+	buf = kzalloc(buf_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	mutex_lock(&debug->lock);
+
+	if (!debug->panel || !debug->ctrl)
+		goto bail;
+
+	if (debug->panel->mst_state) {
+		drm_conn = drm_connector_lookup((*debug->connector)->dev, NULL, debug->mst_con_id);
+		if (!drm_conn) {
+			DP_ERR("connector %u not in mst list\n", debug->mst_con_id);
+			goto bail;
 		}
 
-		notify = true;
+		sde_conn = to_sde_connector(drm_conn);
+		panel = sde_conn->drv_panel;
+		drm_connector_put(drm_conn);
+
+		if (!panel)
+			goto bail;
+	} else {
+		panel = debug->panel;
+	}
+
+	if (!panel->pclk_on)
+		goto bail;
+
+	panel->get_sink_crc(panel, sink_crc);
+	if (!(sink_crc[0] + sink_crc[1] + sink_crc[2])) {
+		panel->sink_crc_enable(panel, true);
+		mutex_unlock(&debug->lock);
+		msleep(30);
+		mutex_lock(&debug->lock);
+		panel->get_sink_crc(panel, sink_crc);
+	}
+
+	panel->get_src_crc(panel, src_crc);
+
+	len += scnprintf(buf + len, buf_size - len, "FRAME_CRC:\nSource vs Sink\n");
+
+	len += scnprintf(buf + len, buf_size - len, "CRC_R: %04X %04X\n", src_crc[0], sink_crc[0]);
+	len += scnprintf(buf + len, buf_size - len, "CRC_G: %04X %04X\n", src_crc[1], sink_crc[1]);
+	len += scnprintf(buf + len, buf_size - len, "CRC_B: %04X %04X\n", src_crc[2], sink_crc[2]);
+
+	debug->ctrl->setup_misr(debug->ctrl);
+
+	while (retries--) {
+		mutex_unlock(&debug->lock);
+		msleep(30);
+		mutex_lock(&debug->lock);
+
+		rc = debug->ctrl->read_misr(debug->ctrl, &misr40);
+		if (rc != -EAGAIN)
+			break;
+	}
+
+	len += scnprintf(buf + len, buf_size - len, "\nMISR40:\nCTLR vs PHY\n");
+	for (i = 0; i < 4; i++) {
+		len += scnprintf(buf + len, buf_size - len, "Lane%d %08X%08X %08X%08X\n", i,
+				misr40.ctrl_misr[2 * i], misr40.ctrl_misr[(2 * i) + 1],
+				misr40.phy_misr[2 * i], misr40.phy_misr[(2 * i) + 1]);
 	}
 
 	len = min_t(size_t, count, len);
 	if (!copy_to_user(user_buff, buf, len))
 		*ppos += len;
 
-	kfree(buf);
-end:
+bail:
 	mutex_unlock(&debug->lock);
-
-	if (notify)
-		debug->aux->dpcd_updated(debug->aux);
+	kfree(buf);
 
 	return len;
 }
@@ -372,6 +502,7 @@ static ssize_t dp_debug_write_edid_modes(struct file *file,
 		const char __user *user_buff, size_t count, loff_t *ppos)
 {
 	struct dp_debug_private *debug = file->private_data;
+	struct dp_panel *panel;
 	char buf[SZ_32];
 	size_t len = 0;
 	int hdisplay = 0, vdisplay = 0, vrefresh = 0, aspect_ratio;
@@ -381,6 +512,8 @@ static ssize_t dp_debug_write_edid_modes(struct file *file,
 
 	if (*ppos)
 		goto end;
+
+	panel = debug->panel;
 
 	/* Leave room for termination char */
 	len = min_t(size_t, count, SZ_32 - 1);
@@ -396,15 +529,15 @@ static ssize_t dp_debug_write_edid_modes(struct file *file,
 	if (!hdisplay || !vdisplay || !vrefresh)
 		goto clear;
 
-	debug->dp_debug.debug_en = true;
-	debug->dp_debug.hdisplay = hdisplay;
-	debug->dp_debug.vdisplay = vdisplay;
-	debug->dp_debug.vrefresh = vrefresh;
-	debug->dp_debug.aspect_ratio = aspect_ratio;
+	panel->mode_override = true;
+	panel->hdisplay = hdisplay;
+	panel->vdisplay = vdisplay;
+	panel->vrefresh = vrefresh;
+	panel->aspect_ratio = aspect_ratio;
 	goto end;
 clear:
 	DP_DEBUG("clearing debug modes\n");
-	debug->dp_debug.debug_en = false;
+	panel->mode_override = false;
 end:
 	return len;
 }
@@ -413,17 +546,20 @@ static ssize_t dp_debug_write_edid_modes_mst(struct file *file,
 		const char __user *user_buff, size_t count, loff_t *ppos)
 {
 	struct dp_debug_private *debug = file->private_data;
-	struct dp_mst_connector *mst_connector;
+	struct drm_connector *connector;
+	struct sde_connector *sde_conn;
+	struct dp_panel *panel = NULL;
 	char buf[SZ_512];
 	char *read_buf;
 	size_t len = 0;
 
 	int hdisplay = 0, vdisplay = 0, vrefresh = 0, aspect_ratio = 0;
 	int con_id = 0, offset = 0, debug_en = 0;
-	bool in_list = false;
 
 	if (!debug)
 		return -ENODEV;
+
+	mutex_lock(&debug->lock);
 
 	if (*ppos)
 		goto end;
@@ -435,33 +571,32 @@ static ssize_t dp_debug_write_edid_modes_mst(struct file *file,
 	buf[len] = '\0';
 	read_buf = buf;
 
-	mutex_lock(&debug->dp_debug.dp_mst_connector_list.lock);
 	while (sscanf(read_buf, "%d %d %d %d %d %d%n", &debug_en, &con_id,
 			&hdisplay, &vdisplay, &vrefresh, &aspect_ratio,
 			&offset) == 6) {
-		list_for_each_entry(mst_connector,
-				&debug->dp_debug.dp_mst_connector_list.list,
-				list) {
-			if (mst_connector->con_id == con_id) {
-				in_list = true;
-				mst_connector->debug_en = (bool) debug_en;
-				mst_connector->hdisplay = hdisplay;
-				mst_connector->vdisplay = vdisplay;
-				mst_connector->vrefresh = vrefresh;
-				mst_connector->aspect_ratio = aspect_ratio;
-				DP_INFO("Setting %dx%dp%d on conn %d\n",
-					hdisplay, vdisplay, vrefresh, con_id);
+		connector = drm_connector_lookup((*debug->connector)->dev,
+				NULL, con_id);
+		if (connector) {
+			sde_conn = to_sde_connector(connector);
+			panel = sde_conn->drv_panel;
+			if (panel && sde_conn->mst_port) {
+				panel->mode_override = debug_en;
+				panel->hdisplay = hdisplay;
+				panel->vdisplay = vdisplay;
+				panel->vrefresh = vrefresh;
+				panel->aspect_ratio = aspect_ratio;
+			} else {
+				DP_ERR("connector id %d is not mst\n", con_id);
 			}
+			drm_connector_put(connector);
+		} else {
+			DP_ERR("invalid connector id %d\n", con_id);
 		}
 
-		if (!in_list)
-			DP_DEBUG("dp connector id %d is invalid\n", con_id);
-
-		in_list = false;
 		read_buf += offset;
 	}
-	mutex_unlock(&debug->dp_debug.dp_mst_connector_list.lock);
 end:
+	mutex_unlock(&debug->lock);
 	return len;
 }
 
@@ -469,16 +604,18 @@ static ssize_t dp_debug_write_mst_con_id(struct file *file,
 		const char __user *user_buff, size_t count, loff_t *ppos)
 {
 	struct dp_debug_private *debug = file->private_data;
-	struct dp_mst_connector *mst_connector;
+	struct drm_connector *connector;
+	struct sde_connector *sde_conn;
+	struct drm_dp_mst_port *mst_port;
+	struct dp_panel *dp_panel;
 	char buf[SZ_32];
 	size_t len = 0;
 	int con_id = 0, status;
-	bool in_list = false;
-	const int dp_en = BIT(3), hpd_high = BIT(7), hpd_irq = BIT(8);
-	int vdo = dp_en | hpd_high | hpd_irq;
 
 	if (!debug)
 		return -ENODEV;
+
+	mutex_lock(&debug->lock);
 
 	if (*ppos)
 		goto end;
@@ -490,50 +627,56 @@ static ssize_t dp_debug_write_mst_con_id(struct file *file,
 
 	buf[len] = '\0';
 
-	if (sscanf(buf, "%d %d", &con_id, &status) != 2) {
-		len = 0;
+	if (sscanf(buf, "%d %d", &con_id, &status) != 2)
 		goto end;
-	}
 
 	if (!con_id)
 		goto clear;
 
-	/* Verify that the connector id is for a valid mst connector. */
-	mutex_lock(&debug->dp_debug.dp_mst_connector_list.lock);
-	list_for_each_entry(mst_connector,
-			&debug->dp_debug.dp_mst_connector_list.list, list) {
-		if (mst_connector->con_id == con_id) {
-			in_list = true;
-			debug->mst_con_id = con_id;
-			mst_connector->state = status;
-			break;
-		}
-	}
-	mutex_unlock(&debug->dp_debug.dp_mst_connector_list.lock);
-
-	if (!in_list && status != connector_status_connected) {
+	connector = drm_connector_lookup((*debug->connector)->dev,
+			NULL, con_id);
+	if (!connector) {
 		DP_ERR("invalid connector id %u\n", con_id);
 		goto end;
 	}
 
-	if (status == connector_status_unknown)
-		goto end;
+	sde_conn = to_sde_connector(connector);
 
-	debug->dp_debug.mst_hpd_sim = true;
-
-	if (status == connector_status_connected) {
-		DP_INFO("plug mst connector %d\n", con_id);
-		debug->dp_debug.mst_sim_add_con = true;
-	} else {
-		DP_INFO("unplug mst connector %d\n", con_id);
+	if (!sde_conn->drv_panel || !sde_conn->mst_port) {
+		DP_ERR("invalid connector state %d\n", con_id);
+		goto out;
 	}
 
-	debug->hpd->simulate_attention(debug->hpd, vdo);
+	debug->mst_con_id = con_id;
+
+	if (status == connector_status_unknown)
+		goto out;
+
+	if (status == connector_status_connected)
+		DP_INFO("plug mst connector %d\n", con_id);
+	else if (status == connector_status_disconnected)
+		DP_INFO("unplug mst connector %d\n", con_id);
+
+	mst_port = sde_conn->mst_port;
+	dp_panel = sde_conn->drv_panel;
+	if (!dp_panel)
+		goto out;
+
+	if (debug->dp_debug.sim_mode)
+		dp_sim_update_port_status(debug->sim_bridge, mst_port->port_num, status);
+	else
+		dp_panel->mst_hide = (status == connector_status_disconnected);
+
+	drm_kms_helper_hotplug_event(connector->dev);
+
+out:
+	drm_connector_put(connector);
 	goto end;
 clear:
 	DP_DEBUG("clearing mst_con_id\n");
 	debug->mst_con_id = 0;
 end:
+	mutex_unlock(&debug->lock);
 	return len;
 }
 
@@ -557,7 +700,6 @@ static ssize_t dp_debug_write_mst_con_add(struct file *file,
 	if (copy_from_user(buf, user_buff, len))
 		goto end;
 
-	debug->dp_debug.mst_hpd_sim = true;
 	debug->dp_debug.mst_sim_add_con = true;
 	debug->hpd->simulate_attention(debug->hpd, vdo);
 end:
@@ -568,7 +710,8 @@ static ssize_t dp_debug_write_mst_con_remove(struct file *file,
 		const char __user *user_buff, size_t count, loff_t *ppos)
 {
 	struct dp_debug_private *debug = file->private_data;
-	struct dp_mst_connector *mst_connector;
+	struct drm_connector_list_iter conn_iter;
+	struct drm_connector *connector;
 	char buf[SZ_32];
 	size_t len = 0;
 	int con_id = 0;
@@ -597,27 +740,62 @@ static ssize_t dp_debug_write_mst_con_remove(struct file *file,
 	if (!con_id)
 		goto end;
 
-	/* Verify that the connector id is for a valid mst connector. */
-	mutex_lock(&debug->dp_debug.dp_mst_connector_list.lock);
-	list_for_each_entry(mst_connector,
-			&debug->dp_debug.dp_mst_connector_list.list, list) {
-		if (mst_connector->con_id == con_id) {
+	drm_connector_list_iter_begin((*debug->connector)->dev, &conn_iter);
+	drm_for_each_connector_iter(connector, &conn_iter) {
+		if (connector->base.id == con_id) {
 			in_list = true;
 			break;
 		}
 	}
-	mutex_unlock(&debug->dp_debug.dp_mst_connector_list.lock);
+	drm_connector_list_iter_end(&conn_iter);
 
 	if (!in_list) {
 		DRM_ERROR("invalid connector id %u\n", con_id);
 		goto end;
 	}
 
-	debug->dp_debug.mst_hpd_sim = true;
 	debug->dp_debug.mst_sim_remove_con = true;
 	debug->dp_debug.mst_sim_remove_con_id = con_id;
 	debug->hpd->simulate_attention(debug->hpd, vdo);
 end:
+	return len;
+}
+
+static ssize_t dp_debug_mmrm_clk_cb_write(struct file *file,
+		 const char __user *user_buff, size_t count, loff_t *ppos)
+{
+	struct dp_debug_private *debug = file->private_data;
+	char buf[SZ_8];
+	size_t len = 0;
+	struct dss_clk_mmrm_cb mmrm_cb_data;
+	struct mmrm_client_notifier_data notifier_data;
+	struct dp_display *dp_display;
+	int cb_type;
+
+	if (!debug)
+		return -ENODEV;
+	if (*ppos)
+		return 0;
+
+	dp_display = debug->display;
+
+	len = min_t(size_t, count, SZ_8 - 1);
+	if (copy_from_user(buf, user_buff, len))
+		return 0;
+
+	buf[len] = '\0';
+
+	if (kstrtoint(buf, 10, &cb_type) != 0)
+		return 0;
+	if (cb_type != MMRM_CLIENT_RESOURCE_VALUE_CHANGE)
+		return 0;
+
+	notifier_data.cb_type = MMRM_CLIENT_RESOURCE_VALUE_CHANGE;
+	mmrm_cb_data.phandle = (void *)dp_display;
+	notifier_data.pvt_data = (void *)&mmrm_cb_data;
+
+	dp_display_mmrm_callback(&notifier_data);
+
 	return len;
 }
 
@@ -778,6 +956,8 @@ static ssize_t dp_debug_mst_sideband_mode_write(struct file *file,
 	if (!debug)
 		return -ENODEV;
 
+	mutex_lock(&debug->lock);
+
 	/* Leave room for termination char */
 	len = min_t(size_t, count, SZ_8 - 1);
 	if (copy_from_user(buf, user_buff, len))
@@ -787,19 +967,29 @@ static ssize_t dp_debug_mst_sideband_mode_write(struct file *file,
 
 	if (sscanf(buf, "%d %u", &mst_sideband_mode, &mst_port_cnt) != 2) {
 		DP_ERR("invalid input\n");
-		return -EINVAL;
+		goto bail;
 	}
 
-	if (mst_port_cnt > DP_MST_SIM_MAX_PORTS) {
-		DP_ERR("port cnt:%d exceeding max:%d\n", mst_port_cnt,
-				DP_MST_SIM_MAX_PORTS);
-		return -EINVAL;
-	}
+	if (!mst_port_cnt)
+		mst_port_cnt = 1;
 
-	debug->parser->has_mst_sideband = mst_sideband_mode ? true : false;
-	debug->dp_debug.mst_port_cnt = mst_port_cnt;
+	debug->mst_edid_idx = 0;
+
+	if (mst_sideband_mode)
+		dp_debug_disable_sim_mode(debug, DP_SIM_MODE_MST);
+	else
+		dp_debug_enable_sim_mode(debug, DP_SIM_MODE_MST);
+
+	dp_sim_update_port_num(debug->sim_bridge, mst_port_cnt);
+
+	buf[0] = !mst_sideband_mode;
+	dp_sim_write_dpcd_reg(debug->sim_bridge, buf, 1, DP_MSTM_CAP);
+
 	DP_DEBUG("mst_sideband_mode: %d port_cnt:%d\n",
 			mst_sideband_mode, mst_port_cnt);
+
+bail:
+	mutex_unlock(&debug->lock);
 	return count;
 }
 
@@ -809,7 +999,7 @@ static ssize_t dp_debug_tpg_write(struct file *file,
 	struct dp_debug_private *debug = file->private_data;
 	char buf[SZ_8];
 	size_t len = 0;
-	u32 tpg_state = 0;
+	u32 tpg_pattern = 0;
 
 	if (!debug)
 		return -ENODEV;
@@ -824,19 +1014,18 @@ static ssize_t dp_debug_tpg_write(struct file *file,
 
 	buf[len] = '\0';
 
-	if (kstrtoint(buf, 10, &tpg_state) != 0)
+	if (kstrtoint(buf, 10, &tpg_pattern) != 0)
 		goto bail;
 
-	tpg_state &= 0x1;
-	DP_DEBUG("tpg_state: %d\n", tpg_state);
+	DP_DEBUG("tpg_pattern: %d\n", tpg_pattern);
 
-	if (tpg_state == debug->dp_debug.tpg_state)
+	if (tpg_pattern == debug->dp_debug.tpg_pattern)
 		goto bail;
 
 	if (debug->panel)
-		debug->panel->tpg_config(debug->panel, tpg_state);
+		debug->panel->tpg_config(debug->panel, tpg_pattern);
 
-	debug->dp_debug.tpg_state = tpg_state;
+	debug->dp_debug.tpg_pattern = tpg_pattern;
 bail:
 	return len;
 }
@@ -996,7 +1185,7 @@ static ssize_t dp_debug_read_edid_modes(struct file *file,
 	list_for_each_entry(mode, &connector->modes, head) {
 		ret = snprintf(buf + len, max_size,
 		"%s %d %d %d %d %d 0x%x\n",
-		mode->name, mode->vrefresh, mode->picture_aspect_ratio,
+		mode->name, drm_mode_vrefresh(mode), mode->picture_aspect_ratio,
 		mode->htotal, mode->vtotal, mode->clock, mode->flags);
 		if (dp_debug_check_buffer_overflow(ret, &max_size, &len))
 			break;
@@ -1022,56 +1211,35 @@ static ssize_t dp_debug_read_edid_modes_mst(struct file *file,
 		char __user *user_buff, size_t count, loff_t *ppos)
 {
 	struct dp_debug_private *debug = file->private_data;
-	struct dp_mst_connector *mst_connector;
 	char *buf;
 	u32 len = 0, ret = 0, max_size = SZ_4K;
-	int rc = 0;
 	struct drm_connector *connector;
 	struct drm_display_mode *mode;
-	bool in_list = false;
 
 	if (!debug) {
 		DP_ERR("invalid data\n");
-		rc = -ENODEV;
-		goto error;
-	}
-
-	mutex_lock(&debug->dp_debug.dp_mst_connector_list.lock);
-	list_for_each_entry(mst_connector,
-			&debug->dp_debug.dp_mst_connector_list.list, list) {
-		if (mst_connector->con_id == debug->mst_con_id) {
-			connector = mst_connector->conn;
-			in_list = true;
-		}
-	}
-	mutex_unlock(&debug->dp_debug.dp_mst_connector_list.lock);
-
-	if (!in_list) {
-		DP_ERR("connector %u not in mst list\n", debug->mst_con_id);
-		rc = -EINVAL;
-		goto error;
-	}
-
-	if (!connector) {
-		DP_ERR("connector is NULL\n");
-		rc = -EINVAL;
-		goto error;
+		return -ENODEV;
 	}
 
 	if (*ppos)
-		goto error;
+		return 0;
+
+	connector = drm_connector_lookup((*debug->connector)->dev,
+			NULL, debug->mst_con_id);
+	if (!connector) {
+		DP_ERR("connector %u not in mst list\n", debug->mst_con_id);
+		return 0;
+	}
 
 	buf = kzalloc(SZ_4K, GFP_KERNEL);
-	if (!buf) {
-		rc = -ENOMEM;
-		goto error;
-	}
+	if (!buf)
+		goto clean;
 
 	mutex_lock(&connector->dev->mode_config.mutex);
 	list_for_each_entry(mode, &connector->modes, head) {
 		ret = snprintf(buf + len, max_size,
 				"%s %d %d %d %d %d 0x%x\n",
-				mode->name, mode->vrefresh,
+				mode->name, drm_mode_vrefresh(mode),
 				mode->picture_aspect_ratio, mode->htotal,
 				mode->vtotal, mode->clock, mode->flags);
 		if (dp_debug_check_buffer_overflow(ret, &max_size, &len))
@@ -1081,17 +1249,15 @@ static ssize_t dp_debug_read_edid_modes_mst(struct file *file,
 
 	len = min_t(size_t, count, len);
 	if (copy_to_user(user_buff, buf, len)) {
-		kfree(buf);
-		rc = -EFAULT;
-		goto error;
+		len = -EFAULT;
+		goto clean;
 	}
 
 	*ppos += len;
+clean:
 	kfree(buf);
-
+	drm_connector_put(connector);
 	return len;
-error:
-	return rc;
 }
 
 static ssize_t dp_debug_read_mst_con_id(struct file *file,
@@ -1139,11 +1305,13 @@ static ssize_t dp_debug_read_mst_conn_info(struct file *file,
 		char __user *user_buff, size_t count, loff_t *ppos)
 {
 	struct dp_debug_private *debug = file->private_data;
-	struct dp_mst_connector *mst_connector;
+	struct drm_connector_list_iter conn_iter;
+	struct drm_connector *connector;
+	struct sde_connector *sde_conn;
+	struct dp_display *display;
 	char *buf;
 	u32 len = 0, ret = 0, max_size = SZ_4K;
 	int rc = 0;
-	struct drm_connector *connector;
 
 	if (!debug) {
 		DP_ERR("invalid data\n");
@@ -1160,21 +1328,13 @@ static ssize_t dp_debug_read_mst_conn_info(struct file *file,
 		goto error;
 	}
 
-	mutex_lock(&debug->dp_debug.dp_mst_connector_list.lock);
-	list_for_each_entry(mst_connector,
-			&debug->dp_debug.dp_mst_connector_list.list, list) {
-		/* Do not print info for head node */
-		if (mst_connector->con_id == -1)
+	drm_connector_list_iter_begin((*debug->connector)->dev, &conn_iter);
+	drm_for_each_connector_iter(connector, &conn_iter) {
+		sde_conn = to_sde_connector(connector);
+		display = sde_conn->display;
+		if (!sde_conn->mst_port ||
+				display->base_connector != (*debug->connector))
 			continue;
-
-		connector = mst_connector->conn;
-
-		if (!connector) {
-			DP_ERR("connector for id %d is NULL\n",
-					mst_connector->con_id);
-			continue;
-		}
-
 		ret = scnprintf(buf + len, max_size,
 				"conn name:%s, conn id:%d state:%d\n",
 				connector->name, connector->base.id,
@@ -1182,7 +1342,7 @@ static ssize_t dp_debug_read_mst_conn_info(struct file *file,
 		if (dp_debug_check_buffer_overflow(ret, &max_size, &len))
 			break;
 	}
-	mutex_unlock(&debug->dp_debug.dp_mst_connector_list.lock);
+	drm_connector_list_iter_end(&conn_iter);
 
 	len = min_t(size_t, count, len);
 	if (copy_to_user(user_buff, buf, len)) {
@@ -1331,7 +1491,7 @@ static ssize_t dp_debug_tpg_read(struct file *file,
 	if (*ppos)
 		return 0;
 
-	len += snprintf(buf, SZ_8, "%d\n", debug->dp_debug.tpg_state);
+	len += scnprintf(buf, SZ_8, "%d\n", debug->dp_debug.tpg_pattern);
 
 	len = min_t(size_t, count, len);
 	if (copy_to_user(user_buff, buf, len))
@@ -1536,7 +1696,7 @@ static ssize_t dp_debug_read_hdr_mst(struct file *file,
 	struct dp_debug_private *debug = file->private_data;
 	char *buf = NULL;
 	u32 len = 0, max_size = SZ_4K;
-	struct dp_mst_connector *mst_connector;
+	struct drm_connector_list_iter conn_iter;
 	struct drm_connector *connector;
 	bool in_list = false;
 
@@ -1545,15 +1705,14 @@ static ssize_t dp_debug_read_hdr_mst(struct file *file,
 		return -ENODEV;
 	}
 
-	mutex_lock(&debug->dp_debug.dp_mst_connector_list.lock);
-	list_for_each_entry(mst_connector,
-			&debug->dp_debug.dp_mst_connector_list.list, list) {
-		if (mst_connector->con_id == debug->mst_con_id) {
-			connector = mst_connector->conn;
+	drm_connector_list_iter_begin((*debug->connector)->dev, &conn_iter);
+	drm_for_each_connector_iter(connector, &conn_iter) {
+		if (connector->base.id == debug->mst_con_id) {
 			in_list = true;
+			break;
 		}
 	}
-	mutex_unlock(&debug->dp_debug.dp_mst_connector_list.lock);
+	drm_connector_list_iter_end(&conn_iter);
 
 	if (!in_list) {
 		DP_ERR("connector %u not in mst list\n", debug->mst_con_id);
@@ -1592,20 +1751,15 @@ static ssize_t dp_debug_read_hdr_mst(struct file *file,
 
 static void dp_debug_set_sim_mode(struct dp_debug_private *debug, bool sim)
 {
+	struct drm_connector_list_iter conn_iter;
+	struct drm_connector *connector;
+	struct sde_connector *sde_conn;
+	struct dp_display *display;
+	struct dp_panel *panel;
+
 	if (sim) {
-		if (dp_debug_get_edid_buf(debug))
-			return;
-
-		if (dp_debug_get_dpcd_buf(debug)) {
-			devm_kfree(debug->dev, debug->edid);
-			debug->edid = NULL;
-			return;
-		}
-
 		debug->dp_debug.sim_mode = true;
-		debug->aux->set_sim_mode(debug->aux, true,
-			debug->edid, debug->dpcd);
-		debug->ctrl->set_sim_mode(debug->ctrl, true);
+		dp_debug_enable_sim_mode(debug, DP_SIM_MODE_ALL);
 	} else {
 		if (debug->hotplug) {
 			DP_WARN("sim mode off before hotplug disconnect\n");
@@ -1615,22 +1769,26 @@ static void dp_debug_set_sim_mode(struct dp_debug_private *debug, bool sim)
 		debug->aux->abort(debug->aux, true);
 		debug->ctrl->abort(debug->ctrl, true);
 
-		debug->aux->set_sim_mode(debug->aux, false, NULL, NULL);
-		debug->ctrl->set_sim_mode(debug->ctrl, false);
 		debug->dp_debug.sim_mode = false;
 
-		debug->panel->set_edid(debug->panel, 0, 0);
-		if (debug->edid) {
-			devm_kfree(debug->dev, debug->edid);
-			debug->edid = NULL;
-		}
+		debug->mst_edid_idx = 0;
+		dp_debug_disable_sim_mode(debug, DP_SIM_MODE_ALL);
+	}
 
-		debug->panel->set_dpcd(debug->panel, 0);
-		if (debug->dpcd) {
-			devm_kfree(debug->dev, debug->dpcd);
-			debug->dpcd = NULL;
+	/* clear override settings in panel */
+	drm_connector_list_iter_begin((*debug->connector)->dev, &conn_iter);
+	drm_for_each_connector_iter(connector, &conn_iter) {
+		sde_conn = to_sde_connector(connector);
+		display = sde_conn->display;
+		if (display->base_connector == (*debug->connector)) {
+			panel = sde_conn->drv_panel;
+			if (panel) {
+				panel->mode_override = false;
+				panel->mst_hide = false;
+			}
 		}
 	}
+	drm_connector_list_iter_end(&conn_iter);
 
 	/*
 	 * print simulation status as this code is executed
@@ -1726,7 +1884,7 @@ static ssize_t dp_debug_write_dump(struct file *file,
 
 	/* qfprom register dump not supported */
 	if (!strcmp(debug->reg_dump, "qfprom_physical"))
-		strlcpy(debug->reg_dump, "clear", sizeof(debug->reg_dump));
+		strscpy(debug->reg_dump, "clear", sizeof(debug->reg_dump));
 end:
 	return len;
 }
@@ -1821,6 +1979,11 @@ static const struct file_operations dpcd_fops = {
 	.read = dp_debug_read_dpcd,
 };
 
+static const struct file_operations crc_fops = {
+	.open = simple_open,
+	.read = dp_debug_read_crc,
+};
+
 static const struct file_operations connected_fops = {
 	.open = simple_open,
 	.read = dp_debug_read_connected,
@@ -1891,6 +2054,11 @@ static const struct file_operations hdcp_fops = {
 	.read = dp_debug_read_hdcp,
 };
 
+static const struct file_operations mmrm_clk_cb_fops = {
+	.open = simple_open,
+	.write = dp_debug_mmrm_clk_cb_write,
+};
+
 static int dp_debug_init_mst(struct dp_debug_private *debug, struct dentry *dir)
 {
 	int rc = 0;
@@ -1901,7 +2069,7 @@ static int dp_debug_init_mst(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs create mst_con_id failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -1910,7 +2078,7 @@ static int dp_debug_init_mst(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs create mst_conn_info failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -1919,7 +2087,7 @@ static int dp_debug_init_mst(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DRM_ERROR("[%s] debugfs create mst_con_add failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -1928,7 +2096,7 @@ static int dp_debug_init_mst(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DRM_ERROR("[%s] debugfs create mst_con_remove failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -1937,7 +2105,7 @@ static int dp_debug_init_mst(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs mst_mode failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -1946,9 +2114,11 @@ static int dp_debug_init_mst(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs mst_sideband_mode failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
+
+	debugfs_create_u32("mst_edid_idx", 0644, dir, &debug->mst_edid_idx);
 
 	return rc;
 }
@@ -1964,7 +2134,7 @@ static int dp_debug_init_link(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs max_bw_code failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -1973,34 +2143,22 @@ static int dp_debug_init_link(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs max_pclk_khz failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
-
-	file = debugfs_create_u32("max_lclk_khz", 0644, dir,
-			&debug->parser->max_lclk_khz);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs max_lclk_khz failed, rc=%d\n",
 		       DEBUG_NAME, rc);
 		return rc;
 	}
 
-	file = debugfs_create_u32("lane_count", 0644, dir,
-			&debug->panel->lane_count);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs lane_count failed, rc=%d\n",
-		       DEBUG_NAME, rc);
-		return rc;
-	}
+	debugfs_create_u32("max_lclk_khz", 0644, dir, &debug->parser->max_lclk_khz);
 
-	file = debugfs_create_u32("link_bw_code", 0644, dir,
-			&debug->panel->link_bw_code);
+	debugfs_create_u32("lane_count", 0644, dir, &debug->panel->lane_count);
+
+	debugfs_create_u32("link_bw_code", 0644, dir, &debug->panel->link_bw_code);
+
+	debugfs_create_u32("max_bpp", 0644, dir, &debug->panel->max_supported_bpp);
+
+	file = debugfs_create_file("mmrm_clk_cb", 0644, dir, debug, &mmrm_clk_cb_fops);
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs link_bw_code failed, rc=%d\n",
-			debug->name, rc);
+		DP_ERR("[%s] debugfs mmrm_clk_cb failed, rc=%d\n", DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2011,25 +2169,10 @@ static int dp_debug_init_hdcp(struct dp_debug_private *debug,
 		struct dentry *dir)
 {
 	int rc = 0;
-	struct dentry *file;
 
-	file = debugfs_create_bool("hdcp_wait_sink_sync", 0644, dir,
-			&debug->dp_debug.hdcp_wait_sink_sync);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs hdcp_wait_sink_sync failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("hdcp_wait_sink_sync", 0644, dir, &debug->dp_debug.hdcp_wait_sink_sync);
 
-	file = debugfs_create_bool("force_encryption", 0644, dir,
-			&debug->dp_debug.force_encryption);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs force_encryption failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("force_encryption", 0644, dir, &debug->dp_debug.force_encryption);
 
 	return rc;
 }
@@ -2045,7 +2188,7 @@ static int dp_debug_init_sink_caps(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs create edid_modes failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2054,7 +2197,7 @@ static int dp_debug_init_sink_caps(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs create edid_modes_mst failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2063,7 +2206,7 @@ static int dp_debug_init_sink_caps(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs edid failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2072,7 +2215,14 @@ static int dp_debug_init_sink_caps(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs dpcd failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
+		return rc;
+	}
+
+	file = debugfs_create_file("crc", 0644, dir, debug, &crc_fops);
+	if (IS_ERR_OR_NULL(file)) {
+		rc = PTR_ERR(file);
+		DP_ERR("[%s] debugfs crc failed, rc=%d\n", DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2090,7 +2240,7 @@ static int dp_debug_init_status(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs create file failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2099,7 +2249,7 @@ static int dp_debug_init_status(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs connected failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2107,7 +2257,7 @@ static int dp_debug_init_status(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs hdr failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2115,7 +2265,7 @@ static int dp_debug_init_status(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs hdr_mst failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2123,7 +2273,7 @@ static int dp_debug_init_status(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs hdcp failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2139,7 +2289,7 @@ static int dp_debug_init_sim(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs hpd failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2147,7 +2297,7 @@ static int dp_debug_init_sim(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs sim failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2156,27 +2306,13 @@ static int dp_debug_init_sim(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs attention failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
-	file = debugfs_create_bool("skip_uevent", 0644, dir,
-			&debug->dp_debug.skip_uevent);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs skip_uevent failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("skip_uevent", 0644, dir, &debug->dp_debug.skip_uevent);
 
-	file = debugfs_create_bool("force_multi_func", 0644, dir,
-			&debug->hpd->force_multi_func);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs force_multi_func failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("force_multi_func", 0644, dir, &debug->hpd->force_multi_func);
 
 	return rc;
 }
@@ -2185,25 +2321,10 @@ static int dp_debug_init_dsc_fec(struct dp_debug_private *debug,
 		struct dentry *dir)
 {
 	int rc = 0;
-	struct dentry *file;
 
-	file = debugfs_create_bool("dsc_feature_enable", 0644, dir,
-			&debug->parser->dsc_feature_enable);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs dsc_feature failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("dsc_feature_enable", 0644, dir, &debug->parser->dsc_feature_enable);
 
-	file = debugfs_create_bool("fec_feature_enable", 0644, dir,
-			&debug->parser->fec_feature_enable);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs fec_feature_enable failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("fec_feature_enable", 0644, dir, &debug->parser->fec_feature_enable);
 
 	return rc;
 }
@@ -2218,7 +2339,7 @@ static int dp_debug_init_tpg(struct dp_debug_private *debug, struct dentry *dir)
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs tpg failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2236,7 +2357,7 @@ static int dp_debug_init_reg_dump(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs register failed, rc=%d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2245,7 +2366,7 @@ static int dp_debug_init_reg_dump(struct dp_debug_private *debug,
 	if (IS_ERR_OR_NULL(file)) {
 		rc = PTR_ERR(file);
 		DP_ERR("[%s] debugfs dump failed, rc=%d\n",
-			debug->name, rc);
+			DEBUG_NAME, rc);
 		return rc;
 	}
 
@@ -2256,25 +2377,10 @@ static int dp_debug_init_feature_toggle(struct dp_debug_private *debug,
 		struct dentry *dir)
 {
 	int rc = 0;
-	struct dentry *file;
 
-	file = debugfs_create_bool("ssc_enable", 0644, dir,
-			&debug->pll->ssc_en);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs ssc_enable failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("ssc_enable", 0644, dir, &debug->pll->ssc_en);
 
-	file = debugfs_create_bool("widebus_mode", 0644, dir,
-			&debug->parser->has_widebus);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs widebus_mode failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+	debugfs_create_bool("widebus_mode", 0644, dir, &debug->parser->has_widebus);
 
 	return rc;
 }
@@ -2283,27 +2389,15 @@ static int dp_debug_init_configs(struct dp_debug_private *debug,
 		struct dentry *dir)
 {
 	int rc = 0;
-	struct dentry *file;
 
-	file = debugfs_create_ulong("connect_notification_delay_ms", 0644, dir,
+	debugfs_create_ulong("connect_notification_delay_ms", 0644, dir,
 		&debug->dp_debug.connect_notification_delay_ms);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs connect_notification_delay_ms failed, rc=%d\n",
-		       debug->name, rc);
-		return rc;
-	}
+
 	debug->dp_debug.connect_notification_delay_ms =
 		DEFAULT_CONNECT_NOTIFICATION_DELAY_MS;
 
-	file = debugfs_create_u32("disconnect_delay_ms", 0644, dir,
-		&debug->dp_debug.disconnect_delay_ms);
-	if (IS_ERR_OR_NULL(file)) {
-		rc = PTR_ERR(file);
-		DP_ERR("[%s] debugfs disconnect_delay_ms failed, rc=%d\n",
-		       DEBUG_NAME, rc);
-		return rc;
-	}
+	debugfs_create_u32("disconnect_delay_ms", 0644, dir, &debug->dp_debug.disconnect_delay_ms);
+
 	debug->dp_debug.disconnect_delay_ms = DEFAULT_DISCONNECT_DELAY_MS;
 
 	return rc;
@@ -2323,18 +2417,14 @@ static int dp_debug_init(struct dp_debug *dp_debug)
 		return 0;
 	}
 
-	debug->name = of_get_property(debug->dev->of_node, "label", NULL);
-	if (!debug->name)
-		debug->name = DEBUG_NAME;
-
-	dir = debugfs_create_dir(debug->name, NULL);
+	dir = debugfs_create_dir(DEBUG_NAME, NULL);
 	if (IS_ERR_OR_NULL(dir)) {
 		if (!dir)
 			rc = -EINVAL;
 		else
 			rc = PTR_ERR(dir);
 		DP_ERR("[%s] debugfs create dir failed, rc = %d\n",
-		       debug->name, rc);
+		       DEBUG_NAME, rc);
 		goto error;
 	}
 
@@ -2392,18 +2482,6 @@ error:
 	return rc;
 }
 
-u8 *dp_debug_get_edid(struct dp_debug *dp_debug)
-{
-	struct dp_debug_private *debug;
-
-	if (!dp_debug)
-		return NULL;
-
-	debug = container_of(dp_debug, struct dp_debug_private, dp_debug);
-
-	return debug->edid;
-}
-
 static void dp_debug_abort(struct dp_debug *dp_debug)
 {
 	struct dp_debug_private *debug;
@@ -2414,6 +2492,8 @@ static void dp_debug_abort(struct dp_debug *dp_debug)
 	debug = container_of(dp_debug, struct dp_debug_private, dp_debug);
 
 	mutex_lock(&debug->lock);
+	// disconnect has already been handled. so clear hotplug
+	debug->hotplug = false;
 	dp_debug_set_sim_mode(debug, false);
 	mutex_unlock(&debug->lock);
 }
@@ -2451,7 +2531,6 @@ struct dp_debug *dp_debug_get(struct dp_debug_in *in)
 		goto error;
 	}
 
-	debug->dp_debug.debug_en = false;
 	debug->hpd = in->hpd;
 	debug->link = in->link;
 	debug->panel = in->panel;
@@ -2462,11 +2541,9 @@ struct dp_debug *dp_debug_get(struct dp_debug_in *in)
 	debug->parser = in->parser;
 	debug->ctrl = in->ctrl;
 	debug->pll = in->pll;
+	debug->display = in->display;
 
 	dp_debug = &debug->dp_debug;
-	dp_debug->vdisplay = 0;
-	dp_debug->hdisplay = 0;
-	dp_debug->vrefresh = 0;
 
 	mutex_init(&debug->lock);
 
@@ -2477,20 +2554,8 @@ struct dp_debug *dp_debug_get(struct dp_debug_in *in)
 	}
 
 	debug->aux->access_lock = &debug->lock;
-	dp_debug->get_edid = dp_debug_get_edid;
 	dp_debug->abort = dp_debug_abort;
 	dp_debug->set_mst_con = dp_debug_set_mst_con;
-
-	INIT_LIST_HEAD(&dp_debug->dp_mst_connector_list.list);
-
-	/*
-	 * Do not associate the head of the list with any connector in order to
-	 * maintain backwards compatibility with the SST use case.
-	 */
-	dp_debug->dp_mst_connector_list.con_id = -1;
-	dp_debug->dp_mst_connector_list.conn = NULL;
-	dp_debug->dp_mst_connector_list.debug_en = false;
-	mutex_init(&dp_debug->dp_mst_connector_list.lock);
 
 	dp_debug->max_pclk_khz = debug->parser->max_pclk_khz;
 
@@ -2510,6 +2575,9 @@ static int dp_debug_deinit(struct dp_debug *dp_debug)
 
 	debugfs_remove_recursive(debug->root);
 
+	if (debug->sim_bridge)
+		dp_sim_destroy_bridge(debug->sim_bridge);
+
 	return 0;
 }
 
@@ -2524,14 +2592,7 @@ void dp_debug_put(struct dp_debug *dp_debug)
 
 	dp_debug_deinit(dp_debug);
 
-	mutex_destroy(&dp_debug->dp_mst_connector_list.lock);
 	mutex_destroy(&debug->lock);
-
-	if (debug->edid)
-		devm_kfree(debug->dev, debug->edid);
-
-	if (debug->dpcd)
-		devm_kfree(debug->dev, debug->dpcd);
 
 	devm_kfree(debug->dev, debug);
 }

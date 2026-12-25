@@ -1,14 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2016-2020, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef __KGSL_DRAWOBJ_H
 #define __KGSL_DRAWOBJ_H
 
 #include <linux/dma-fence.h>
-#include <linux/irq_work.h>
 #include <linux/kref.h>
 
 #define DRAWOBJ(obj) (&obj->base)
@@ -20,6 +19,7 @@
 #define CMDOBJ_TYPE     BIT(0)
 #define MARKEROBJ_TYPE  BIT(1)
 #define SYNCOBJ_TYPE    BIT(2)
+#define BINDOBJ_TYPE    BIT(3)
 #define TIMELINEOBJ_TYPE    BIT(4)
 
 /**
@@ -83,7 +83,16 @@ struct kgsl_drawobj_cmd {
 	uint64_t profiling_buffer_gpuaddr;
 	unsigned int profile_index;
 	uint64_t submit_ticks;
+	/* @numibs: Number of ibs in this cmdobj */
+	u32 numibs;
+	/* @requeue_cnt: Number of times cmdobj was requeued before submission to dq succeeded */
+	u32 requeue_cnt;
 };
+
+/* This sync object cannot be sent to hardware */
+#define KGSL_SYNCOBJ_SW BIT(0)
+/* This sync object can be sent to hardware */
+#define KGSL_SYNCOBJ_HW BIT(1)
 
 /**
  * struct kgsl_drawobj_sync - KGSL sync object
@@ -103,7 +112,31 @@ struct kgsl_drawobj_sync {
 	unsigned long pending;
 	struct timer_list timer;
 	unsigned long timeout_jiffies;
+	/** @flags: sync object internal flags */
+	u32 flags;
+	/** @num_hw_fence: number of hw fences in this syncobj */
+	u32 num_hw_fence;
 };
+
+#define KGSL_BINDOBJ_STATE_START 0
+#define KGSL_BINDOBJ_STATE_DONE  1
+
+/**
+ * struct kgsl_drawobj_bind - KGSL virtual buffer object bind operation
+ * @base: &struct kgsl_drawobj container
+ * @state: Current state of the draw operation
+ * @bind: Pointer to the VBO bind operation struct
+ */
+struct kgsl_drawobj_bind {
+	struct kgsl_drawobj base;
+	unsigned long state;
+	struct kgsl_sharedmem_bind_op *bind;
+};
+
+static inline struct kgsl_drawobj_bind *BINDOBJ(struct kgsl_drawobj *obj)
+{
+	return container_of(obj, struct kgsl_drawobj_bind, base);
+}
 
 /**
  * struct kgsl_drawobj_timeline - KGSL timeline signal operation
@@ -111,12 +144,10 @@ struct kgsl_drawobj_sync {
 struct kgsl_drawobj_timeline {
 	/** @base: &struct kgsl_drawobj container */
 	struct kgsl_drawobj base;
-	struct {
-		/** @timeline: Pointer to a &struct kgsl_timeline */
-		struct kgsl_timeline *timeline;
-		/** @seqno: Sequence number to signal */
-		u64 seqno;
-	} *timelines;
+	/** @sig_refcount: Refcount to trigger timeline signaling */
+	struct kref sig_refcount;
+	/* @timelines: Array of timeline events to signal */
+	struct kgsl_timeline_event *timelines;
 	/** @count: Number of items in timelines */
 	int count;
 };
@@ -192,6 +223,9 @@ struct kgsl_drawobj_sync_event {
  * @CMDOBJ_PROFILE - store the start / retire ticks for
  * @CMDOBJ_FAULT - Mark the command object as faulted
  * the command obj in the profiling buffer
+ * @CMDOBJ_RECURRING_START: To track recurring command object at GMU
+ * @CMDOBJ_RECURRING_STOP: To untrack recurring command object from GMU
+ * @CMDOBJ_MARKER_EXPIRED: Whether this MARKER object is retired or not
  */
 enum kgsl_drawobj_cmd_priv {
 	CMDOBJ_SKIP = 0,
@@ -199,6 +233,9 @@ enum kgsl_drawobj_cmd_priv {
 	CMDOBJ_WFI,
 	CMDOBJ_PROFILE,
 	CMDOBJ_FAULT,
+	CMDOBJ_RECURRING_START,
+	CMDOBJ_RECURRING_STOP,
+	CMDOBJ_MARKER_EXPIRED,
 };
 
 struct kgsl_ibdesc;
@@ -274,6 +311,12 @@ struct kgsl_drawobj_sync *
 kgsl_drawobj_create_timestamp_syncobj(struct kgsl_device *device,
 		struct kgsl_context *context, unsigned int timestamp);
 
+struct kgsl_drawobj_bind *kgsl_drawobj_bind_create(struct kgsl_device *device,
+		struct kgsl_context *context);
+
+int kgsl_drawobj_add_bind(struct kgsl_device_private *dev_priv,
+		struct kgsl_drawobj_bind *bindobj,
+		void __user *src, u64 cmdsize);
 
 /**
  * kgsl_drawobj_timeline_create - Create a timeline draw object

@@ -1,9 +1,11 @@
-# SPDX-License-Identifier: GPL-2.0-only
-#
-# Makefile for the MHI stack
-#
+# Host MHI stack
+obj-$(CONFIG_MHI_BUS) += host/
 
-# core layer
-obj-y += core/
-obj-y += controllers/
+# Endpoint MHI stack
+obj-$(CONFIG_MHI_BUS_EP) += ep/
+
+# tundra (from seventeen-6.1)
+obj-y += host/
+obj-y += ep/
 obj-y += devices/
+obj-y += controllers/

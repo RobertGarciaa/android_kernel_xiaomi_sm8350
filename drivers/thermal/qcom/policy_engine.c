@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2022, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/module.h>
@@ -11,8 +12,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/interrupt.h>
-
-#include "../thermal_core.h"
+#include "thermal_zone_internal.h"
 
 #define PE_SENS_DRIVER		"policy-engine-sensor"
 #define PE_INT_ENABLE_OFFSET	0x530
@@ -34,6 +34,27 @@ struct pe_sensor_data {
 	struct mutex			mutex;
 };
 
+static int pe_sensor_get_trend(struct thermal_zone_device *tz,
+			       const struct thermal_trip *trip,
+			       enum thermal_trend *trend)
+{
+	int value, last_value;
+
+	value = READ_ONCE(tz->temperature);
+	last_value = READ_ONCE(tz->last_temperature);
+
+	if (!value)
+		*trend = THERMAL_TREND_DROPPING;
+	else if (value > last_value)
+		*trend = THERMAL_TREND_RAISING;
+	else if (value < last_value)
+		*trend = THERMAL_TREND_DROPPING;
+	else
+		*trend = THERMAL_TREND_STABLE;
+
+	return 0;
+}
+
 static int fetch_mitigation_table_idx(struct pe_sensor_data *pe_sens, int *temp)
 {
 	u32 data = 0;
@@ -45,16 +66,16 @@ static int fetch_mitigation_table_idx(struct pe_sensor_data *pe_sens, int *temp)
 	return 0;
 }
 
-static int pe_sensor_read(void *data, int *temp)
+static int pe_sensor_read(struct thermal_zone_device *tz, int *temp)
 {
-	struct pe_sensor_data *pe_sens = (struct pe_sensor_data *)data;
+	struct pe_sensor_data *pe_sens = tz->devdata;
 
 	return fetch_mitigation_table_idx(pe_sens, temp);
 }
 
-static int pe_sensor_set_trips(void *data, int low, int high)
+static int pe_sensor_set_trips(struct thermal_zone_device *tz, int low, int high)
 {
-	struct pe_sensor_data *pe_sens = (struct pe_sensor_data *)data;
+	struct pe_sensor_data *pe_sens = tz->devdata;
 
 	mutex_lock(&pe_sens->mutex);
 	if (pe_sens->high_thresh == high &&
@@ -70,9 +91,10 @@ unlock_exit:
 	return 0;
 }
 
-static struct thermal_zone_of_device_ops pe_sensor_ops = {
+static const struct thermal_zone_device_ops pe_sensor_ops = {
 	.get_temp = pe_sensor_read,
 	.set_trips = pe_sensor_set_trips,
+	.get_trend = pe_sensor_get_trend,
 };
 
 static irqreturn_t pe_handle_irq(int irq, void *data)
@@ -92,7 +114,8 @@ static irqreturn_t pe_handle_irq(int irq, void *data)
 	if (pe_sens->tz_dev && (val >= pe_sens->high_thresh ||
 			val <= pe_sens->low_thresh)) {
 		mutex_unlock(&pe_sens->mutex);
-		of_thermal_handle_trip_temp(pe_sens->dev, pe_sens->tz_dev, val);
+		thermal_zone_device_update(pe_sens->tz_dev,
+				THERMAL_TRIP_VIOLATED);
 	} else
 		mutex_unlock(&pe_sens->mutex);
 
@@ -120,13 +143,12 @@ static int pe_sens_device_probe(struct platform_device *pdev)
 		dev_err(dev, "Couldn't get MEM resource\n");
 		return -EINVAL;
 	}
-	dev_dbg(dev, "pe@0x%x size:%d\n", res->start,
-			resource_size(res));
+	dev_dbg(dev, "pe@%pR\n", res);
 
 	pe_sens->regmap = devm_ioremap_resource(dev, res);
-	if (!pe_sens->regmap) {
+	if (IS_ERR(pe_sens->regmap)) {
 		dev_err(dev, "Couldn't get regmap\n");
-		return -EINVAL;
+		return PTR_ERR(pe_sens->regmap);
 	}
 
 	pe_sens->irq_num = platform_get_irq(pdev, 0);
@@ -134,7 +156,7 @@ static int pe_sens_device_probe(struct platform_device *pdev)
 		dev_err(dev, "Couldn't get irq number\n");
 		return pe_sens->irq_num;
 	}
-	pe_sens->tz_dev = devm_thermal_zone_of_sensor_register(
+	pe_sens->tz_dev = devm_thermal_of_zone_register(
 				dev, 0, pe_sens, &pe_sensor_ops);
 	if (IS_ERR_OR_NULL(pe_sens->tz_dev)) {
 		ret = PTR_ERR(pe_sens->tz_dev);
@@ -143,6 +165,8 @@ static int pe_sens_device_probe(struct platform_device *pdev)
 		pe_sens->tz_dev = NULL;
 		return ret;
 	}
+	qti_update_tz_ops(pe_sens->tz_dev, true);
+
 	writel_relaxed(PE_INTR_CFG, pe_sens->regmap + PE_INT_ENABLE_OFFSET);
 	writel_relaxed(PE_INTR_CLEAR, pe_sens->regmap + PE_INT_STATUS_OFFSET);
 	writel_relaxed(PE_STS_CLEAR, pe_sens->regmap + PE_INT_STATUS1_OFFSET);
@@ -152,8 +176,8 @@ static int pe_sens_device_probe(struct platform_device *pdev)
 				dev_name(dev), pe_sens);
 	if (ret) {
 		dev_err(dev, "Couldn't get irq registered\n");
-		thermal_zone_of_sensor_unregister(pe_sens->dev,
-				pe_sens->tz_dev);
+		qti_update_tz_ops(pe_sens->tz_dev, false);
+		devm_thermal_of_zone_unregister(pe_sens->dev, pe_sens->tz_dev);
 		return ret;
 	}
 	enable_irq_wake(pe_sens->irq_num);
@@ -163,14 +187,13 @@ static int pe_sens_device_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int pe_sens_device_remove(struct platform_device *pdev)
+static void pe_sens_device_remove(struct platform_device *pdev)
 {
 	struct pe_sensor_data *pe_sens =
 		(struct pe_sensor_data *)dev_get_drvdata(&pdev->dev);
 
-	thermal_zone_of_sensor_unregister(pe_sens->dev, pe_sens->tz_dev);
-
-	return 0;
+	qti_update_tz_ops(pe_sens->tz_dev, false);
+	devm_thermal_of_zone_unregister(pe_sens->dev, pe_sens->tz_dev);
 }
 
 static const struct of_device_id pe_sens_device_match[] = {
@@ -188,4 +211,4 @@ static struct platform_driver pe_sens_device_driver = {
 };
 
 module_platform_driver(pe_sens_device_driver);
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

@@ -11,10 +11,14 @@
 #define pr_fmt(fmt) "ashmem: " fmt
 
 #include <linux/init.h>
+#include <linux/capability.h>
+#include <linux/dcache.h>
 #include <linux/export.h>
+#include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/falloc.h>
+#include <linux/memfd.h>
 #include <linux/miscdevice.h>
 #include <linux/security.h>
 #include <linux/mm.h>
@@ -23,12 +27,13 @@
 #include <linux/personality.h>
 #include <linux/bitops.h>
 #include <linux/mutex.h>
+#include <linux/sched/mm.h>
 #include <linux/shmem_fs.h>
+#include <linux/shrinker.h>
 #include "ashmem.h"
 
-#define ASHMEM_NAME_PREFIX "dev/ashmem/"
-#define ASHMEM_NAME_PREFIX_LEN (sizeof(ASHMEM_NAME_PREFIX) - 1)
-#define ASHMEM_FULL_NAME_LEN (ASHMEM_NAME_LEN + ASHMEM_NAME_PREFIX_LEN)
+/* Same limit as ASHMEM_MAX_SIZE in the Rust driver this file replaces */
+#define ASHMEM_MAX_SIZE (SIZE_MAX >> 1)
 
 /**
  * struct ashmem_area - The anonymous shared memory area
@@ -103,6 +108,20 @@ static struct kmem_cache *ashmem_range_cachep __read_mostly;
  * syscalls operating on the backing shmem.
  */
 static struct lock_class_key backing_shmem_inode_class;
+
+/* Enable unpinning feature by default to retain compatibility with existing behavior. */
+static bool unpinning_enable = true;
+
+/*
+ * memfd does not allow removing permissions to map a buffer with PROT_READ or PROT_EXEC. These
+ * variables are exposed as tunables so that they can be used to make ashmem behave more like memfd
+ * for test purposes.
+ *
+ * They are set to false by default to retain compatibility with the original behavior of the
+ * driver.
+ */
+static bool ignore_unset_prot_read;
+static bool ignore_unset_prot_exec;
 
 static inline unsigned long range_size(struct ashmem_range *range)
 {
@@ -179,6 +198,7 @@ static inline void lru_del(struct ashmem_range *range)
  * @purged:	   Initial purge status (ASMEM_NOT_PURGED or ASHMEM_WAS_PURGED)
  * @start:	   The starting page (inclusive)
  * @end:	   The ending page (inclusive)
+ * @new_range:	   The placeholder for the new range
  *
  * This function is protected by ashmem_mutex.
  */
@@ -371,7 +391,7 @@ ashmem_vmfile_get_unmapped_area(struct file *file, unsigned long addr,
 				unsigned long len, unsigned long pgoff,
 				unsigned long flags)
 {
-	return current->mm->get_unmapped_area(file, addr, len, pgoff, flags);
+	return mm_get_unmapped_area(current->mm, file, addr, len, pgoff, flags);
 }
 
 static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
@@ -383,7 +403,7 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 	mutex_lock(&ashmem_mutex);
 
 	/* user needs to SET_SIZE before mapping */
-	if (!asma->size) {
+	if (!asma->size || asma->size >= ASHMEM_MAX_SIZE) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -400,7 +420,7 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		ret = -EPERM;
 		goto out;
 	}
-	vma->vm_flags &= ~calc_vm_may_flags(~asma->prot_mask);
+	vm_flags_clear(vma, calc_vm_may_flags(~asma->prot_mask));
 
 	if (!asma->file) {
 		char *name = ASHMEM_NAME_DEF;
@@ -450,9 +470,9 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		vma_set_anonymous(vma);
 	}
 
-	if (vma->vm_file)
-		fput(vma->vm_file);
-	vma->vm_file = asma->file;
+	vma_set_file(vma, asma->file);
+	/* XXX: merge this with the get_file() above if possible */
+	fput(asma->file);
 
 out:
 	mutex_unlock(&ashmem_mutex);
@@ -477,6 +497,9 @@ static unsigned long
 ashmem_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 {
 	unsigned long freed = 0;
+
+	if (!unpinning_enable)
+		return 0;
 
 	/* We might recurse into filesystem code, so bail out if necessary */
 	if (!(sc->gfp_mask & __GFP_FS))
@@ -523,24 +546,24 @@ ashmem_shrink_count(struct shrinker *shrink, struct shrink_control *sc)
 	 * objects on the list. This means the scan function needs to return the
 	 * number of pages freed, not the number of objects scanned.
 	 */
-	return lru_count;
+	return unpinning_enable ? lru_count : SHRINK_EMPTY;
 }
 
-static struct shrinker ashmem_shrinker = {
-	.count_objects = ashmem_shrink_count,
-	.scan_objects = ashmem_shrink_scan,
-	/*
-	 * XXX (dchinner): I wish people would comment on why they need on
-	 * significant changes to the default value here
-	 */
-	.seeks = DEFAULT_SEEKS * 4,
-};
+static struct shrinker *ashmem_shrinker;
 
 static int set_prot_mask(struct ashmem_area *asma, unsigned long prot)
 {
 	int ret = 0;
 
 	mutex_lock(&ashmem_mutex);
+
+	/* Ensure the buffer can only be mapped with PROT_READ iff it has that permission. */
+	if (ignore_unset_prot_read)
+		prot |= asma->prot_mask & PROT_READ;
+
+	/* Ensure the buffer can only be mapped with PROT_EXEC iff it has that permission. */
+	if (ignore_unset_prot_exec)
+		prot |= asma->prot_mask & PROT_EXEC;
 
 	/* the user can only remove, not add, protection bits */
 	if ((asma->prot_mask & prot) != prot) {
@@ -567,7 +590,7 @@ static int set_name(struct ashmem_area *asma, void __user *name)
 
 	/*
 	 * Holding the ashmem_mutex while doing a copy_from_user might cause
-	 * an data abort which would try to access mmap_sem. If another
+	 * an data abort which would try to access mmap_lock. If another
 	 * thread has invoked ashmem_mmap then it will be holding the
 	 * semaphore and will be waiting for ashmem_mutex, there by leading to
 	 * deadlock. We'll release the mutex and take the name to a local
@@ -577,14 +600,14 @@ static int set_name(struct ashmem_area *asma, void __user *name)
 	len = strncpy_from_user(local_name, name, ASHMEM_NAME_LEN);
 	if (len < 0)
 		return len;
-	if (len == ASHMEM_NAME_LEN)
-		local_name[ASHMEM_NAME_LEN - 1] = '\0';
+
 	mutex_lock(&ashmem_mutex);
 	/* cannot change an existing mapping's name */
 	if (asma->file)
 		ret = -EINVAL;
 	else
-		strcpy(asma->name + ASHMEM_NAME_PREFIX_LEN, local_name);
+		strscpy(asma->name + ASHMEM_NAME_PREFIX_LEN, local_name,
+			ASHMEM_NAME_LEN);
 
 	mutex_unlock(&ashmem_mutex);
 	return ret;
@@ -598,7 +621,7 @@ static int get_name(struct ashmem_area *asma, void __user *name)
 	 * Have a local variable to which we'll copy the content
 	 * from asma with the lock held. Later we can copy this to the user
 	 * space safely without holding any locks. So even if we proceed to
-	 * wait for mmap_sem, it won't lead to deadlock.
+	 * wait for mmap_lock, it won't lead to deadlock.
 	 */
 	char local_name[ASHMEM_NAME_LEN];
 
@@ -702,30 +725,33 @@ static int ashmem_pin(struct ashmem_area *asma, size_t pgstart, size_t pgend,
 static int ashmem_unpin(struct ashmem_area *asma, size_t pgstart, size_t pgend,
 			struct ashmem_range **new_range)
 {
-	struct ashmem_range *range, *next;
+	struct ashmem_range *range = NULL, *iter, *next;
 	unsigned int purged = ASHMEM_NOT_PURGED;
 
 restart:
-	list_for_each_entry_safe(range, next, &asma->unpinned_list, unpinned) {
+	list_for_each_entry_safe(iter, next, &asma->unpinned_list, unpinned) {
 		/* short circuit: this is our insertion point */
-		if (range_before_page(range, pgstart))
+		if (range_before_page(iter, pgstart)) {
+			range = iter;
 			break;
+		}
 
 		/*
 		 * The user can ask us to unpin pages that are already entirely
 		 * or partially pinned. We handle those two cases here.
 		 */
-		if (page_range_subsumed_by_range(range, pgstart, pgend))
+		if (page_range_subsumed_by_range(iter, pgstart, pgend))
 			return 0;
-		if (page_range_in_range(range, pgstart, pgend)) {
-			pgstart = min(range->pgstart, pgstart);
-			pgend = max(range->pgend, pgend);
-			purged |= range->purged;
-			range_del(range);
+		if (page_range_in_range(iter, pgstart, pgend)) {
+			pgstart = min(iter->pgstart, pgstart);
+			pgend = max(iter->pgend, pgend);
+			purged |= iter->purged;
+			range_del(iter);
 			goto restart;
 		}
 	}
 
+	range = list_prepare_entry(range, &asma->unpinned_list, unpinned);
 	range_alloc(asma, range, purged, pgstart, pgend, new_range);
 	return 0;
 }
@@ -798,7 +824,7 @@ static int ashmem_pin_unpin(struct ashmem_area *asma, unsigned long cmd,
 		ret = ashmem_pin(asma, pgstart, pgend, &range);
 		break;
 	case ASHMEM_UNPIN:
-		ret = ashmem_unpin(asma, pgstart, pgend, &range);
+		ret = unpinning_enable ? ashmem_unpin(asma, pgstart, pgend, &range) : 0;
 		break;
 	case ASHMEM_GET_PIN_STATUS:
 		ret = ashmem_get_pin_status(asma, pgstart, pgend);
@@ -813,9 +839,23 @@ out_unlock:
 	return ret;
 }
 
+static int get_file_id(struct ashmem_area *asma, unsigned long *ino_ptr)
+{
+	/* Lock around our check to avoid racing with ashmem_mmap(). */
+	mutex_lock(&ashmem_mutex);
+	if (!asma->file) {
+		mutex_unlock(&ashmem_mutex);
+		return -EINVAL;
+	}
+	*ino_ptr = file_inode(asma->file)->i_ino;
+	mutex_unlock(&ashmem_mutex);
+	return 0;
+}
+
 static long ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ashmem_area *asma = file->private_data;
+	unsigned long ino;
 	long ret = -ENOTTY;
 
 	switch (cmd) {
@@ -855,9 +895,16 @@ static long ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				.gfp_mask = GFP_KERNEL,
 				.nr_to_scan = LONG_MAX,
 			};
-			ret = ashmem_shrink_count(&ashmem_shrinker, &sc);
-			ashmem_shrink_scan(&ashmem_shrinker, &sc);
+			ret = ashmem_shrink_count(ashmem_shrinker, &sc);
+			ashmem_shrink_scan(ashmem_shrinker, &sc);
 		}
+		break;
+	case ASHMEM_GET_FILE_ID:
+		ret = get_file_id(asma, &ino);
+		if (ret)
+			break;
+
+		ret = put_user(ino, (unsigned long __user *)arg) ? -EFAULT : 0;
 		break;
 	}
 
@@ -869,6 +916,10 @@ static long ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 static long compat_ashmem_ioctl(struct file *file, unsigned int cmd,
 				unsigned long arg)
 {
+	struct ashmem_area *asma = file->private_data;
+	unsigned long ino;
+	long ret;
+
 	switch (cmd) {
 	case COMPAT_ASHMEM_SET_SIZE:
 		cmd = ASHMEM_SET_SIZE;
@@ -876,10 +927,112 @@ static long compat_ashmem_ioctl(struct file *file, unsigned int cmd,
 	case COMPAT_ASHMEM_SET_PROT_MASK:
 		cmd = ASHMEM_SET_PROT_MASK;
 		break;
+	case COMPAT_ASHMEM_GET_FILE_ID:
+		ret = get_file_id(asma, &ino);
+		if (ret)
+			return ret;
+
+		return put_user(ino, (compat_uptr_t __user *)compat_ptr(arg)) ? -EFAULT : 0;
 	}
 	return ashmem_ioctl(file, cmd, arg);
 }
 #endif
+
+#define ASHMEM_MEMFD_WRITE_SEALS (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)
+
+static long ashmem_memfd_get_name(struct file *file, void __user *name)
+{
+	char local_name[ASHMEM_NAME_LEN] = {};
+	struct name_snapshot snapshot;
+	const char *str;
+	size_t len;
+
+	take_dentry_name_snapshot(&snapshot, file->f_path.dentry);
+	str = snapshot.name.name;
+	len = snapshot.name.len;
+	if (len >= 6 && !memcmp(str, "memfd:", 6)) {
+		str += 6;
+		len -= 6;
+	}
+	len = min_t(size_t, len, ASHMEM_NAME_LEN - 1);
+	memcpy(local_name, str, len);
+	release_dentry_name_snapshot(&snapshot);
+
+	return copy_to_user(name, local_name, len + 1) ? -EFAULT : 0;
+}
+
+static long ashmem_memfd_set_prot_mask(struct file *file, unsigned long prot)
+{
+	long seals = memfd_fcntl(file, F_GET_SEALS, 0);
+	bool writable;
+
+	if (seals < 0)
+		return seals;
+
+	writable = !(seals & ASHMEM_MEMFD_WRITE_SEALS);
+	if (prot & PROT_WRITE)
+		return writable ? 0 : -EINVAL;
+	if (writable) {
+		long ret = memfd_fcntl(file, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
+
+		if (ret < 0)
+			return ret;
+	}
+	return 0;
+}
+
+/*
+ * Ashmem ioctls on a memfd: reached only by callers that believe they hold an
+ * ashmem fd, created through libcutils. libcutils sets the name and size when
+ * it creates the fd, so SET_NAME and SET_SIZE are never valid here, and memfd
+ * has no way to unpin.
+ */
+long ashmem_memfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	unsigned long ino = file_inode(file)->i_ino;
+	long seals;
+
+	switch (cmd) {
+	case ASHMEM_GET_NAME:
+		return ashmem_memfd_get_name(file, (void __user *)arg);
+	case ASHMEM_GET_SIZE:
+		return i_size_read(file_inode(file));
+#ifdef CONFIG_COMPAT
+	case COMPAT_ASHMEM_SET_PROT_MASK:
+#endif
+	case ASHMEM_SET_PROT_MASK:
+		return ashmem_memfd_set_prot_mask(file, arg);
+	case ASHMEM_GET_PROT_MASK:
+		seals = memfd_fcntl(file, F_GET_SEALS, 0);
+		if (seals < 0)
+			return seals;
+		return PROT_READ | PROT_EXEC |
+		       (seals & ASHMEM_MEMFD_WRITE_SEALS ? 0 : PROT_WRITE);
+	case ASHMEM_GET_FILE_ID:
+		return put_user(ino, (unsigned long __user *)arg) ? -EFAULT : 0;
+#ifdef CONFIG_COMPAT
+	case COMPAT_ASHMEM_GET_FILE_ID:
+		return put_user(ino, (compat_uptr_t __user *)compat_ptr(arg)) ?
+		       -EFAULT : 0;
+#endif
+	case ASHMEM_PIN:
+		return ASHMEM_NOT_PURGED;
+	case ASHMEM_UNPIN:
+		return 0;
+	case ASHMEM_GET_PIN_STATUS:
+		return ASHMEM_IS_PINNED;
+	case ASHMEM_PURGE_ALL_CACHES:
+		return capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
+	case ASHMEM_SET_NAME:
+#ifdef CONFIG_COMPAT
+	case COMPAT_ASHMEM_SET_SIZE:
+#endif
+	case ASHMEM_SET_SIZE:
+		return -EINVAL;
+	}
+	return -ENOTTY;
+}
+
 #ifdef CONFIG_PROC_FS
 static void ashmem_show_fdinfo(struct seq_file *m, struct file *file)
 {
@@ -894,9 +1047,57 @@ static void ashmem_show_fdinfo(struct seq_file *m, struct file *file)
 		seq_printf(m, "name:\t%s\n",
 			   asma->name + ASHMEM_NAME_PREFIX_LEN);
 
+	seq_printf(m, "size:\t%zu\n", asma->size);
+
 	mutex_unlock(&ashmem_mutex);
 }
 #endif
+
+static int unpinning_enable_open(struct inode *inode, struct file *file)
+{
+	file->private_data = &unpinning_enable;
+	return 0;
+}
+
+static int ignore_unset_prot_read_open(struct inode *inode, struct file *file)
+{
+	file->private_data = &ignore_unset_prot_read;
+	return 0;
+}
+
+static int ignore_unset_prot_exec_open(struct inode *inode, struct file *file)
+{
+	file->private_data = &ignore_unset_prot_exec;
+	return 0;
+}
+
+static ssize_t attr_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
+{
+	bool *attrp = file->private_data;
+	char val_str[2];
+
+	val_str[0] = *attrp ? '1' : '0';
+	val_str[1] = '\n';
+	return simple_read_from_buffer(buf, count, ppos, val_str, sizeof(val_str));
+}
+
+static ssize_t attr_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
+{
+	bool *attrp = file->private_data;
+	bool enable;
+	ssize_t ret = count;
+
+	if (!kstrtobool_from_user(buf, count, &enable)) {
+		mutex_lock(&ashmem_mutex);
+		*attrp = enable;
+		mutex_unlock(&ashmem_mutex);
+	} else {
+		ret = -EINVAL;
+	}
+
+	return ret;
+}
+
 static const struct file_operations ashmem_fops = {
 	.owner = THIS_MODULE,
 	.open = ashmem_open,
@@ -913,15 +1114,63 @@ static const struct file_operations ashmem_fops = {
 #endif
 };
 
-static struct miscdevice ashmem_misc = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "ashmem",
-	.fops = &ashmem_fops,
+/*
+ * is_ashmem_file - Check if struct file* is associated with ashmem
+ */
+bool is_ashmem_file(struct file *file)
+{
+	return file->f_op == &ashmem_fops;
+}
+EXPORT_SYMBOL_GPL(is_ashmem_file);
+
+static const struct file_operations unpinning_enable_fops = {
+	.owner = THIS_MODULE,
+	.open = unpinning_enable_open,
+	.read = attr_read,
+	.write = attr_write,
+};
+
+static const struct file_operations ignore_unset_prot_read_fops = {
+	.owner = THIS_MODULE,
+	.open = ignore_unset_prot_read_open,
+	.read = attr_read,
+	.write = attr_write,
+};
+
+static const struct file_operations ignore_unset_prot_exec_fops = {
+	.owner = THIS_MODULE,
+	.open = ignore_unset_prot_exec_open,
+	.read= attr_read,
+	.write = attr_write,
+};
+
+static struct miscdevice ashmem_miscs[] = {
+	{
+		.minor = MISC_DYNAMIC_MINOR,
+		.name = "ashmem",
+		.fops = &ashmem_fops,
+	},
+	{
+		.minor = MISC_DYNAMIC_MINOR,
+		.name = "ashmem_unpinning_enable",
+		.fops = &unpinning_enable_fops,
+	},
+	{
+		.minor = MISC_DYNAMIC_MINOR,
+		.name = "ashmem_ignore_unset_prot_read",
+		.fops = &ignore_unset_prot_read_fops,
+	},
+	{
+		.minor = MISC_DYNAMIC_MINOR,
+		.name = "ashmem_ignore_unset_prot_exec",
+		.fops = &ignore_unset_prot_exec_fops,
+	},
 };
 
 static int __init ashmem_init(void)
 {
 	int ret = -ENOMEM;
+	int i;
 
 	ashmem_area_cachep = kmem_cache_create("ashmem_area_cache",
 					       sizeof(struct ashmem_area),
@@ -933,31 +1182,42 @@ static int __init ashmem_init(void)
 
 	ashmem_range_cachep = kmem_cache_create("ashmem_range_cache",
 						sizeof(struct ashmem_range),
-						0, 0, NULL);
+						0, SLAB_RECLAIM_ACCOUNT, NULL);
 	if (!ashmem_range_cachep) {
 		pr_err("failed to create slab cache\n");
 		goto out_free1;
 	}
 
-	ret = misc_register(&ashmem_misc);
-	if (ret) {
-		pr_err("failed to register misc device!\n");
-		goto out_free2;
+	for (i = 0; i < ARRAY_SIZE(ashmem_miscs); i++) {
+		ret = misc_register(&ashmem_miscs[i]);
+		if (ret) {
+			pr_err("failed to register %s misc device!\n", ashmem_miscs[i].name);
+			goto out_demisc;
+		}
 	}
 
-	ret = register_shrinker(&ashmem_shrinker);
-	if (ret) {
-		pr_err("failed to register shrinker!\n");
+	ashmem_shrinker = shrinker_alloc(0, "android-ashmem");
+	if (!ashmem_shrinker) {
+		pr_err("failed to allocate shrinker!\n");
+		ret = -ENOMEM;
 		goto out_demisc;
 	}
+	ashmem_shrinker->count_objects = ashmem_shrink_count;
+	ashmem_shrinker->scan_objects = ashmem_shrink_scan;
+	/*
+	 * XXX (dchinner): I wish people would comment on why they need on
+	 * significant changes to the default value here
+	 */
+	ashmem_shrinker->seeks = DEFAULT_SEEKS * 4;
+	shrinker_register(ashmem_shrinker);
 
 	pr_info("initialized\n");
 
 	return 0;
 
 out_demisc:
-	misc_deregister(&ashmem_misc);
-out_free2:
+	while (--i >= 0)
+		misc_deregister(&ashmem_miscs[i]);
 	kmem_cache_destroy(ashmem_range_cachep);
 out_free1:
 	kmem_cache_destroy(ashmem_area_cachep);

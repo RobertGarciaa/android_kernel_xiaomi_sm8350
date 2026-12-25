@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright (c) 2019-2020, The Linux Foundation. All rights reserved. */
+/* Copyright (c) 2019-2021, The Linux Foundation. All rights reserved. */
 
 #include <linux/clk-provider.h>
 #include <linux/kernel.h>
@@ -7,7 +7,6 @@
 #include <linux/device.h>
 
 #include "vdd-class.h"
-#include "clk-regmap.h"
 
 static DEFINE_MUTEX(vdd_lock);
 
@@ -69,22 +68,9 @@ set_voltage_fail:
 	return ret;
 }
 
-/**
- * clk_vote_vdd_level - Add a vote for a given voltage level
- * @vdd_data:	vdd_class data for the clock
- * @level:	voltage level to add a vote for
- *
- * Add a regulator framework voltage request for the vdd_class regulator(s)
- * by decrementing the reference count for a given voltage level. This ensures
- * that the supply regulator is allowed to potentially lower its voltage after
- * re-aggregating overall voltage requests.
- *
- * Returns 0 on success, -EERROR otherwise.
- */
-int clk_vote_vdd_level(struct clk_vdd_class_data *vdd_data, int level)
+static int clk_vote_vdd_class_level(struct clk_vdd_class *vdd_class, int level)
 {
-	struct clk_vdd_class *vdd_class = vdd_data->vdd_class;
-	int ret = 0;
+	int ret;
 
 	if (level >= vdd_class->num_levels)
 		return -EINVAL;
@@ -99,6 +85,91 @@ int clk_vote_vdd_level(struct clk_vdd_class_data *vdd_data, int level)
 	mutex_unlock(&vdd_lock);
 
 	return ret;
+}
+
+static int clk_unvote_vdd_class_level(struct clk_vdd_class *vdd_class, int level)
+{
+	int ret;
+
+	if (level >= vdd_class->num_levels)
+		return -EINVAL;
+
+	if (WARN(!vdd_class->level_votes[level],
+		 "Reference counts are incorrect for %s level %d\n",
+		 vdd_class->class_name, level)) {
+		return -EINVAL;
+	}
+
+	mutex_lock(&vdd_lock);
+	vdd_class->level_votes[level]--;
+
+	ret = clk_aggregate_vdd(vdd_class);
+	if (ret)
+		vdd_class->level_votes[level]++;
+
+	mutex_unlock(&vdd_lock);
+
+	return ret;
+}
+
+/**
+ * clk_get_vdd_voltage - Return corner voltage for a vdd class
+ * @vdd_data:	vdd_class data for the clock
+ * @level:	voltage level
+ *
+ * Returns corner voltage on success, -EERROR otherwise.
+ */
+int clk_get_vdd_voltage(struct clk_vdd_class_data *vdd_data, int vdd_level)
+{
+	int i, corner = -EINVAL;
+
+	for (i = 0; i < vdd_data->num_vdd_classes; i++)
+		corner = max(corner, vdd_data->vdd_classes[i]->vdd_uv[vdd_level]);
+
+	if (vdd_data->vdd_class)
+		corner = max(corner, vdd_data->vdd_class->vdd_uv[vdd_level]);
+
+	return corner;
+
+}
+EXPORT_SYMBOL(clk_get_vdd_voltage);
+
+/**
+ * clk_vote_vdd_level - Add a vote for a given voltage level
+ * @vdd_data:	vdd_class data for the clock
+ * @level:	voltage level to add a vote for
+ *
+ * Add a regulator framework voltage request for the vdd_class regulator(s)
+ * by decrementing the reference count for a given voltage level. This ensures
+ * that the supply regulator is allowed to potentially lower its voltage after
+ * re-aggregating overall voltage requests.
+ *
+ * Returns 0 on success, -EERROR otherwise.
+ */
+int clk_vote_vdd_level(struct clk_vdd_class_data *vdd_data, int level)
+{
+	int ret, i;
+
+	for (i = 0; i < vdd_data->num_vdd_classes; i++) {
+		ret = clk_vote_vdd_class_level(vdd_data->vdd_classes[i], level);
+		if (ret)
+			goto vote_fail;
+	}
+
+	if (vdd_data->vdd_class) {
+		ret = clk_vote_vdd_class_level(vdd_data->vdd_class, level);
+		if (ret)
+			goto vote_fail;
+	}
+
+	return 0;
+
+vote_fail:
+	for (i--; i >= 0; i--)
+		clk_unvote_vdd_class_level(vdd_data->vdd_classes[i], level);
+
+	return ret;
+
 }
 EXPORT_SYMBOL(clk_vote_vdd_level);
 
@@ -115,26 +186,25 @@ EXPORT_SYMBOL(clk_vote_vdd_level);
  */
 int clk_unvote_vdd_level(struct clk_vdd_class_data *vdd_data, int level)
 {
-	struct clk_vdd_class *vdd_class = vdd_data->vdd_class;
-	int ret = 0;
+	int ret, i;
 
-	if (level >= vdd_class->num_levels)
-		return -EINVAL;
-
-	if (WARN(!vdd_class->level_votes[level],
-			"Reference counts are incorrect for %s level %d\n",
-			vdd_class->class_name, level)) {
-		return -EINVAL;
+	for (i = 0; i < vdd_data->num_vdd_classes; i++) {
+		ret = clk_unvote_vdd_class_level(vdd_data->vdd_classes[i], level);
+		if (ret)
+			goto unvote_fail;
 	}
 
-	mutex_lock(&vdd_lock);
-	vdd_class->level_votes[level]--;
+	if (vdd_data->vdd_class) {
+		ret = clk_unvote_vdd_class_level(vdd_data->vdd_class, level);
+		if (ret)
+			goto unvote_fail;
+	}
 
-	ret = clk_aggregate_vdd(vdd_class);
-	if (ret)
-		vdd_class->level_votes[level]++;
+	return 0;
 
-	mutex_unlock(&vdd_lock);
+unvote_fail:
+	for (i--; i >= 0; i--)
+		clk_vote_vdd_class_level(vdd_data->vdd_classes[i], level);
 
 	return ret;
 }
@@ -183,23 +253,13 @@ int clk_find_vdd_level(struct clk_hw *hw,
 }
 EXPORT_SYMBOL(clk_find_vdd_level);
 
-int clk_list_rate_vdd_level(struct clk_hw *hw, unsigned int rate)
-{
-	struct clk_regmap *rclk = to_clk_regmap(hw);
-	struct clk_vdd_class_data *vdd_data = &rclk->vdd_data;
-
-	if (!vdd_data->vdd_class)
-		return 0;
-
-	return clk_find_vdd_level(hw, vdd_data, rate);
-}
-
 int clk_regulator_init(struct device *dev, const struct qcom_cc_desc *desc)
 {
 	struct clk_vdd_class *vdd_class;
 	struct regulator *regulator;
 	const char *name;
-	u32 i, cnt;
+	int i, cnt, ret;
+	size_t array_size;
 
 	for (i = 0; i < desc->num_clk_regulators; i++) {
 		vdd_class = desc->clk_regulators[i];
@@ -214,27 +274,50 @@ int clk_regulator_init(struct device *dev, const struct qcom_cc_desc *desc)
 				if (PTR_ERR(regulator) != -EPROBE_DEFER)
 					dev_err(dev, "%s error %s regulator\n",
 						__func__, name);
-				return PTR_ERR(regulator);
+				ret = PTR_ERR(regulator);
+				goto err_regulator_get;
 			}
 			vdd_class->regulator[cnt] = regulator;
 		}
 	}
 
 	return 0;
+
+err_regulator_get:
+	while (i >= 0) {
+		vdd_class = desc->clk_regulators[i];
+		array_size = vdd_class->num_regulators * sizeof(*vdd_class->regulator);
+		memset(vdd_class->regulator, 0, array_size);
+		i--;
+	}
+
+	return ret;
+}
+
+void clk_regulator_deinit(const struct qcom_cc_desc *desc)
+{
+	struct clk_vdd_class *vdd_class;
+	size_t array_size;
+	int i;
+
+	for (i = 0; i < desc->num_clk_regulators; i++) {
+		vdd_class = desc->clk_regulators[i];
+		array_size = vdd_class->num_regulators * sizeof(*vdd_class->regulator);
+		memset(vdd_class->regulator, 0, array_size);
+	}
 }
 
 int clk_vdd_proxy_vote(struct device *dev, const struct qcom_cc_desc *desc)
 {
-	struct clk_vdd_class_data vdd_data;
 	struct clk_vdd_class *vdd_class;
 	u32 i;
 	int ret = 0;
 
 	for (i = 0; i < desc->num_clk_regulators; i++) {
-		vdd_data.vdd_class = vdd_class = desc->clk_regulators[i];
+		vdd_class = desc->clk_regulators[i];
 
-		ret = clk_vote_vdd_level(&vdd_data,
-					 vdd_class->num_levels - 1);
+		ret = clk_vote_vdd_class_level(vdd_class,
+					       vdd_class->num_levels - 1);
 		if (ret)
 			WARN(ret, "%s failed, ret=%d\n", __func__, ret);
 	}
@@ -244,16 +327,15 @@ int clk_vdd_proxy_vote(struct device *dev, const struct qcom_cc_desc *desc)
 
 int clk_vdd_proxy_unvote(struct device *dev, const struct qcom_cc_desc *desc)
 {
-	struct clk_vdd_class_data vdd_data;
 	struct clk_vdd_class *vdd_class;
 	u32 i;
 	int ret = 0;
 
 	for (i = 0; i < desc->num_clk_regulators; i++) {
-		vdd_data.vdd_class = vdd_class = desc->clk_regulators[i];
+		vdd_class = desc->clk_regulators[i];
 
-		ret = clk_unvote_vdd_level(&vdd_data,
-					   vdd_class->num_levels - 1);
+		ret = clk_unvote_vdd_class_level(vdd_class,
+						 vdd_class->num_levels - 1);
 		if (ret)
 			WARN(ret, "clk_unvote_vdd_level failed ret=%d\n", ret);
 	}

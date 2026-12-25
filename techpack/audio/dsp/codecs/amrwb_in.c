@@ -7,7 +7,7 @@
 #include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/miscdevice.h>
-#include <audio/linux/msm_audio_amrwb.h>
+#include <linux/msm_audio_amrwb.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -152,10 +152,11 @@ static long amrwb_in_ioctl(struct file *file,
 	}
 	case AUDIO_GET_AMRWB_ENC_CONFIG: {
 		if (copy_to_user((void *)arg, audio->enc_cfg,
-				sizeof(struct msm_audio_amrwb_enc_config)))
+				sizeof(struct msm_audio_amrwb_enc_config))) {
 			pr_err("%s: copy_to_user for AUDIO_GET_AMRWB_ENC_CONFIG failed\n",
 				__func__);
 			rc = -EFAULT;
+		}
 		break;
 	}
 	case AUDIO_SET_AMRWB_ENC_CONFIG: {

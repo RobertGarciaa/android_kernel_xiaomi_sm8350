@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2014-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/devfreq.h>
-#include <linux/module.h>
 #include <linux/slab.h>
 
-#include "../../devfreq/governor.h"
+#include "governor.h"
 #include "msm_adreno_devfreq.h"
 
 #define MIN_BUSY                1000
@@ -41,7 +41,7 @@ static ssize_t cur_ab_show(struct device *dev,
 					struct msm_busmon_extended_profile,
 					profile);
 
-	return scnprintf(buf, PAGE_SIZE, "%llu\n", bus_profile->ab_mbytes);
+	return scnprintf(buf, PAGE_SIZE, "%lu\n", bus_profile->ab_mbytes);
 }
 
 static ssize_t sampling_interval_show(struct device *dev,
@@ -86,6 +86,60 @@ static const struct device_attribute *gpubw_attr_list[] = {
 	NULL
 };
 
+static u32 generate_hint(struct devfreq_msm_adreno_tz_data *priv, int buslevel,
+		unsigned long freq, unsigned long minfreq)
+{
+	int act_level;
+	int norm_max_cycles;
+	int norm_cycles;
+	int wait_active_percent;
+	int gpu_percent;
+
+	norm_max_cycles = (unsigned int)(priv->bus.ram_time) /
+			(unsigned int) priv->bus.total_time;
+	norm_cycles = (unsigned int)(priv->bus.ram_time + priv->bus.ram_wait) /
+			(unsigned int) priv->bus.total_time;
+	wait_active_percent = (100 * (unsigned int)priv->bus.ram_wait) /
+			(unsigned int) priv->bus.ram_time;
+	gpu_percent = (100 * (unsigned int)priv->bus.gpu_time) /
+			(unsigned int) priv->bus.total_time;
+
+	/*
+	 * If there's a new high watermark, update the cutoffs and send the
+	 * FAST hint, provided that we are using a floating watermark.
+	 * Otherwise check the current value against the current
+	 * cutoffs.
+	 */
+	if (norm_max_cycles > priv->bus.max && priv->bus.floating) {
+		_update_cutoff(priv, norm_max_cycles);
+		return BUSMON_FLAG_FAST_HINT;
+	}
+
+	/* Increase BW vote to avoid starving GPU for BW if required */
+	if (priv->fast_bus_hint && minfreq == freq) {
+		if (wait_active_percent > 95)
+			return BUSMON_FLAG_SUPER_FAST_HINT;
+
+		if (wait_active_percent > 80)
+			return BUSMON_FLAG_FAST_HINT;
+	}
+
+	/* GPU votes for IB not AB so don't under vote the system */
+	norm_cycles = (100 * norm_cycles) / TARGET;
+	act_level = max_t(int, buslevel, 0);
+	act_level = min_t(int, act_level, priv->bus.num - 1);
+
+	if ((norm_cycles > priv->bus.up[act_level] ||
+			wait_active_percent > WAIT_THRESHOLD) &&
+			gpu_percent > CAP)
+		return BUSMON_FLAG_FAST_HINT;
+
+	if (norm_cycles < priv->bus.down[act_level] && buslevel)
+		return BUSMON_FLAG_SLOW_HINT;
+
+	return 0;
+}
+
 static int devfreq_gpubw_get_target(struct devfreq *df,
 				unsigned long *freq)
 {
@@ -98,18 +152,13 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	struct devfreq_dev_status *stats = &df->last_status;
 	struct xstats b = {0};
 	int result;
-	int act_level;
-	int norm_max_cycles;
-	int norm_cycles;
-	int wait_active_percent = 0;
-	int gpu_percent;
+	int norm_ab;
+	unsigned long ab_mbytes = 0;
 	/*
 	 * Normalized AB should at max usage be the gpu_bimc frequency in MHz.
 	 * Start with a reasonable value and let the system push it up to max.
 	 */
 	static int norm_ab_max = 300;
-	int norm_ab;
-	unsigned long ab_mbytes = 0;
 
 	if (priv == NULL)
 		return 0;
@@ -117,6 +166,9 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	stats->private_data = &b;
 
 	result = devfreq_update_stats(df);
+	/* Return if devfreq is not enabled */
+	if (result)
+		return result;
 
 	*freq = stats->current_frequency;
 
@@ -128,39 +180,8 @@ static int devfreq_gpubw_get_target(struct devfreq *df,
 	if (priv->bus.total_time < bus_profile->sampling_ms)
 		return result;
 
-	norm_max_cycles = (unsigned int)(priv->bus.ram_time) /
-			(unsigned int) priv->bus.total_time;
-	norm_cycles = (unsigned int)(priv->bus.ram_time + priv->bus.ram_wait) /
-			(unsigned int) priv->bus.total_time;
-	if (priv->bus.ram_time)
-		wait_active_percent = (100 * (unsigned int)priv->bus.ram_wait) /
-				(unsigned int) priv->bus.ram_time;
-	gpu_percent = (100 * (unsigned int)priv->bus.gpu_time) /
-			(unsigned int) priv->bus.total_time;
-
-	/*
-	 * If there's a new high watermark, update the cutoffs and send the
-	 * FAST hint, provided that we are using a floating watermark.
-	 * Otherwise check the current value against the current
-	 * cutoffs.
-	 */
-	if (norm_max_cycles > priv->bus.max && priv->bus.floating) {
-		_update_cutoff(priv, norm_max_cycles);
-		bus_profile->flag = DEVFREQ_FLAG_FAST_HINT;
-	} else {
-		/* GPU votes for IB not AB so don't under vote the system */
-		norm_cycles = (100 * norm_cycles) / TARGET;
-		act_level = b.buslevel;
-		act_level = (act_level < 0) ? 0 : act_level;
-		act_level = (act_level >= priv->bus.num) ?
-		(priv->bus.num - 1) : act_level;
-		if ((norm_cycles > priv->bus.up[act_level] ||
-				wait_active_percent > WAIT_THRESHOLD) &&
-				gpu_percent > CAP)
-			bus_profile->flag = DEVFREQ_FLAG_FAST_HINT;
-		else if (norm_cycles < priv->bus.down[act_level] && b.buslevel)
-			bus_profile->flag = DEVFREQ_FLAG_SLOW_HINT;
-	}
+	bus_profile->flag = generate_hint(priv, b.buslevel, *freq,
+			b.gpu_minfreq);
 
 	/* Calculate the AB vote based on bus width if defined */
 	if (priv->bus.width) {
@@ -301,16 +322,15 @@ static struct devfreq_governor devfreq_gpubw = {
 	.name = "gpubw_mon",
 	.get_target_freq = devfreq_gpubw_get_target,
 	.event_handler = devfreq_gpubw_event_handler,
-	.immutable = 1,
+	.flags = DEVFREQ_GOV_FLAG_IMMUTABLE,
 };
 
-static int __init devfreq_gpubw_init(void)
+int devfreq_gpubw_init(void)
 {
 	return devfreq_add_governor(&devfreq_gpubw);
 }
-subsys_initcall(devfreq_gpubw_init);
 
-static void __exit devfreq_gpubw_exit(void)
+void devfreq_gpubw_exit(void)
 {
 	int ret;
 
@@ -319,8 +339,3 @@ static void __exit devfreq_gpubw_exit(void)
 		pr_err("%s: failed remove governor %d\n", __func__, ret);
 
 }
-module_exit(devfreq_gpubw_exit);
-
-MODULE_DESCRIPTION("GPU bus bandwidth voting driver. Uses VBIF counters");
-MODULE_LICENSE("GPL v2");
-

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * QTI TEE shared memory bridge driver
- *
- * Copyright (c) 2020,2021 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
+
+#define pr_fmt(fmt)	"qtee_shmbridge: [%s][%d]:" fmt, __func__, __LINE__
 
 #include <linux/module.h>
 #include <linux/device.h>
@@ -13,17 +14,17 @@
 #include <linux/mod_devicetable.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/dma-mapping.h>
-#include <linux/msm_ion.h>
-#include <soc/qcom/qseecomi.h>
 #include <linux/qtee_shmbridge.h>
 #include <linux/of_platform.h>
+
+#include <linux/gunyah/gh_rm_drv.h>
 
 #include "qtee_shmbridge_internal.h"
 
 #define DEFAULT_BRIDGE_SIZE	SZ_4M	/*4M*/
-#define MIN_BRIDGE_SIZE	SZ_4K	/*4K*/
+#define MIN_BRIDGE_SIZE		SZ_4K   /*4K*/
 
 #define MAXSHMVMS 4
 #define PERM_BITS 3
@@ -37,6 +38,8 @@
 #define VM_PERM_W PERM_WRITE
 
 #define SHMBRIDGE_E_NOT_SUPPORTED 4	/* SHMbridge is not implemented */
+
+#define AC_ERR_SHARED_MEMORY_SINGLE_SOURCE 15
 
 /* ns_vmids */
 #define UPDATE_NS_VMIDS(ns_vmids, id)	\
@@ -80,6 +83,7 @@ struct bridge_list_entry {
 	struct list_head list;
 	phys_addr_t paddr;
 	uint64_t handle;
+	int32_t ref_count;
 };
 
 struct cma_heap_bridge_info {
@@ -105,6 +109,13 @@ static int32_t qtee_shmbridge_enable(bool enable)
 	int32_t ret = 0;
 
 	qtee_shmbridge_enabled = false;
+
+	/* control shmbridge in kernel using property */
+	if (of_property_read_bool(default_bridge.dev->of_node,
+	    "qcom,disable-shmbridge-support")) {
+		return ret;
+	}
+
 	if (!enable) {
 		pr_warn("shmbridge isn't enabled\n");
 		return ret;
@@ -131,7 +142,7 @@ bool qtee_shmbridge_is_enabled(void)
 }
 EXPORT_SYMBOL(qtee_shmbridge_is_enabled);
 
-static int32_t qtee_shmbridge_list_add_nolock(phys_addr_t paddr,
+static int32_t qtee_shmbridge_list_add_locked(phys_addr_t paddr,
 						uint64_t handle)
 {
 	struct bridge_list_entry *entry;
@@ -141,11 +152,13 @@ static int32_t qtee_shmbridge_list_add_nolock(phys_addr_t paddr,
 		return -ENOMEM;
 	entry->handle = handle;
 	entry->paddr = paddr;
+	entry->ref_count = 0;
+
 	list_add_tail(&entry->list, &bridge_list_head.head);
 	return 0;
 }
 
-static void qtee_shmbridge_list_del_nolock(uint64_t handle)
+static void qtee_shmbridge_list_del_locked(uint64_t handle)
 {
 	struct bridge_list_entry *entry;
 
@@ -158,7 +171,102 @@ static void qtee_shmbridge_list_del_nolock(uint64_t handle)
 	}
 }
 
-static int32_t qtee_shmbridge_query_nolock(phys_addr_t paddr)
+/*
+ * qtee_shmbridge_list_clean_locked - remove and free every entry in the list.
+ *
+ * Must be called with bridge_list_head.lock held.
+ * Used during hibernate restore/thaw to discard all stale handles before
+ * re-registering bridges with TZ.
+ */
+static void qtee_shmbridge_list_clean_locked(void)
+{
+	struct bridge_list_entry *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, &bridge_list_head.head, list) {
+		list_del(&entry->list);
+		kfree(entry);
+	}
+}
+
+/********************************************************************
+ *Function: Decrement the reference count of registered shmbridge
+ *and if refcount reached to zero delete the shmbridge (i.e send a
+ *scm call to tz and remove that from out local list too.
+ *Conditions: API suppose to be called in a locked enviorment
+ *Return: return 0 in case of success
+ *        return error code in case of failure
+ ********************************************************************/
+static int32_t qtee_shmbridge_list_dec_refcount_locked(uint64_t handle)
+{
+	struct bridge_list_entry *entry;
+	int32_t ret = -EINVAL;
+
+	list_for_each_entry(entry, &bridge_list_head.head, list)
+		if (entry->handle == handle) {
+
+			if (entry->ref_count > 0) {
+				//decrement reference count
+				entry->ref_count--;
+				pr_debug("%s: bridge on %lld exists decrease refcount :%d\n",
+					__func__, handle, entry->ref_count);
+
+				if (entry->ref_count == 0) {
+				// All valid reference are freed, it's time to delete the bridge
+					ret = qcom_scm_delete_shm_bridge(handle);
+					if (ret) {
+						pr_err(" %s: Failed to del bridge %lld, ret = %d\n"
+							, __func__, handle, ret);
+						//restore reference count in case of failure
+						entry->ref_count++;
+						goto exit;
+					}
+					qtee_shmbridge_list_del_locked(handle);
+				}
+				ret = 0;
+			} else
+				pr_err("%s: weird, ref_count should not be negative handle %lld , refcount: %d\n",
+					 __func__, handle, entry->ref_count);
+			break;
+		}
+exit:
+	if (ret == -EINVAL)
+		pr_err("Not able to find bridge handle %lld in map\n", handle);
+
+	return ret;
+}
+
+/********************************************************************
+ *Function: Increment the ref count in case if we try to register a
+ *pre-registered phyaddr with shmbridge and provide a valid handle
+ *to the caller API which was passed by caller as a pointer.
+ *Conditions: API suppose to be called in a locked enviorment.
+ *Return: return 0 in case of success.
+ *        return error code in case of failure.
+ ********************************************************************/
+static int32_t qtee_shmbridge_list_inc_refcount_locked(phys_addr_t paddr, uint64_t *handle)
+{
+	struct bridge_list_entry *entry;
+	int32_t ret = -EINVAL;
+
+	list_for_each_entry(entry, &bridge_list_head.head, list)
+		if (entry->paddr == paddr) {
+
+			entry->ref_count++;
+			pr_debug("%s: bridge on %llx exists increase refcount :%d\n",
+				__func__, (uint64_t)paddr, entry->ref_count);
+
+			//update handle in case we found paddr already exist
+			*handle = entry->handle;
+			ret = 0;
+			break;
+		}
+	if (ret)
+		pr_err("%s: Not able to find bridge paddr %llx in map\n",
+			__func__, (uint64_t)paddr);
+	return ret;
+}
+
+static int32_t qtee_shmbridge_query_locked(phys_addr_t paddr)
 {
 	struct bridge_list_entry *entry;
 
@@ -176,7 +284,7 @@ int32_t qtee_shmbridge_query(phys_addr_t paddr)
 	int32_t ret = 0;
 
 	mutex_lock(&bridge_list_head.lock);
-	ret = qtee_shmbridge_query_nolock(paddr);
+	ret = qtee_shmbridge_query_locked(paddr);
 	mutex_unlock(&bridge_list_head.lock);
 	return ret;
 }
@@ -201,6 +309,8 @@ int32_t qtee_shmbridge_register(
 	uint64_t ns_vmids = 0;
 	int i = 0;
 
+	gh_vmid_t temp_vmid;
+
 	if (!qtee_shmbridge_enabled)
 		return 0;
 
@@ -211,9 +321,29 @@ int32_t qtee_shmbridge_register(
 	}
 
 	mutex_lock(&bridge_list_head.lock);
-	ret = qtee_shmbridge_query_nolock(paddr);
-	if (ret)
-		goto exit;
+	ret = qtee_shmbridge_query_locked(paddr);
+	if (ret) {
+		pr_debug("%s: found 0%x already exist with shmbridge\n",
+			__func__, paddr);
+		goto bridge_exist;
+	}
+
+	if (support_hyp) {
+
+		/* Calls to create SHMBridge from HLOS-VM is handled by QHEEBSP AC Layer while from
+		 * secondary CPU-VMs, such as OEM-VM and QTVM, it is handled by Hypervisor RM.
+		 * RM always expects the destination VM fields to be 0 and only expects the self
+		 * owner bit to be set.
+		 */
+
+		if (ns_vmid_num == 1) {
+			if (!gh_rm_get_this_vmid(&temp_vmid) &&
+				(temp_vmid == ns_vmid_list[0])) {
+
+				ns_vmid_num = 0;
+			}
+		}
+	}
 
 	for (i = 0; i < ns_vmid_num; i++) {
 		ns_perms = UPDATE_NS_PERMS(ns_perms, ns_vm_perm_list[i]);
@@ -224,7 +354,7 @@ int32_t qtee_shmbridge_register(
 	ipfn_and_s_perm_flags = UPDATE_IPFN_AND_S_PERM_FLAGS(paddr, tz_perm);
 	size_and_flags = UPDATE_SIZE_AND_FLAGS(size, ns_vmid_num);
 
-	if (support_hyp) {
+	if (support_hyp && (ns_vmid_num == 0)) {
 		size_and_flags |= SELF_OWNER_BIT << 1;
 		size_and_flags |= (VM_PERM_R | VM_PERM_W) << 2;
 	}
@@ -238,12 +368,25 @@ int32_t qtee_shmbridge_register(
 			handle);
 
 	if (ret) {
-		pr_err("create shmbridge failed, ret = %d\n", ret);
-		ret = -EINVAL;
-		goto exit;
+		pr_err("%s: create shmbridge failed, ret = %d\n", __func__, ret);
+
+		/* if bridge is already existing and we are not real owner also paddr not
+		 * exist in our map we will add an entry in our map and go for deregister
+		 * for this since QTEE also maintain ref_count. So for this we should
+		 * deregister to decrease ref_count in QTEE.
+		 */
+		if (ret == AC_ERR_SHARED_MEMORY_SINGLE_SOURCE)
+			pr_err("%s: bridge %llx exist but not registered in our map\n",
+				__func__, (uint64_t)paddr);
+		else {
+			ret = -EINVAL;
+			goto exit;
+		}
 	}
 
-	ret = qtee_shmbridge_list_add_nolock(paddr, *handle);
+	ret = qtee_shmbridge_list_add_locked(paddr, *handle);
+bridge_exist:
+	ret = qtee_shmbridge_list_inc_refcount_locked(paddr, handle);
 exit:
 	mutex_unlock(&bridge_list_head.lock);
 	return ret;
@@ -259,17 +402,9 @@ int32_t qtee_shmbridge_deregister(uint64_t handle)
 		return 0;
 
 	mutex_lock(&bridge_list_head.lock);
-
-	ret = qcom_scm_delete_shm_bridge(handle);
-
-	if (ret) {
-		pr_err("Failed to del bridge %lld, ret = %d\n", handle, ret);
-		goto exit;
-	}
-	qtee_shmbridge_list_del_nolock(handle);
-
-exit:
+	ret = qtee_shmbridge_list_dec_refcount_locked(handle);
 	mutex_unlock(&bridge_list_head.lock);
+
 	return ret;
 }
 EXPORT_SYMBOL(qtee_shmbridge_deregister);
@@ -294,6 +429,12 @@ int32_t qtee_shmbridge_allocate_shm(size_t size, struct qtee_shm *shm)
 		goto exit;
 	}
 
+	if (!default_bridge.genpool) {
+		pr_err("Shmbridge pool not available!\n");
+		ret = -ENOMEM;
+		goto exit;
+	}
+
 	size = roundup(size, 1 << default_bridge.min_alloc_order);
 
 	va = gen_pool_alloc(default_bridge.genpool, size);
@@ -309,7 +450,7 @@ int32_t qtee_shmbridge_allocate_shm(size_t size, struct qtee_shm *shm)
 	shm->size = size;
 
 	pr_debug("%s: shm->paddr %llx, size %zu\n",
-			__func__, (uint64_t)shm->paddr, shm->size);
+		__func__, (uint64_t)shm->paddr, shm->size);
 
 exit:
 	return ret;
@@ -346,27 +487,67 @@ void qtee_shmbridge_inv_shm_buf(struct qtee_shm *shm)
 EXPORT_SYMBOL(qtee_shmbridge_inv_shm_buf);
 
 /*
+ * shmbridge_register_v2
+ */
+static int qtee_shmbridge_register_v2(void)
+{
+	int ret = 0;
+	int mem_protection_enabled = 0;
+	uint32_t ns_vm_ids_hlos[] = {VMID_HLOS};
+	uint32_t ns_vm_ids_hyp[] = {};
+	uint32_t ns_vm_perms[] = {VM_PERM_R|VM_PERM_W};
+	uint32_t *ns_vm_ids;
+
+	if (default_bridge.vaddr == NULL)
+		goto out;
+	ret = qtee_shmbridge_enable(true);
+	if (ret) {
+		pr_warn("shmbridge enable failed during register_v2 ret=%d\n", ret);
+		ret = 0;
+		goto out;
+	}
+
+	if (support_hyp) {
+		ns_vm_ids = ns_vm_ids_hyp;
+		ret = qtee_shmbridge_register(default_bridge.paddr,
+			default_bridge.size, ns_vm_ids,
+			ns_vm_perms, 0, VM_PERM_R | VM_PERM_W,
+			&default_bridge.handle);
+	} else {
+		ns_vm_ids = ns_vm_ids_hlos;
+		ret = qtee_shmbridge_register(default_bridge.paddr,
+			default_bridge.size, ns_vm_ids,
+			ns_vm_perms, 1, VM_PERM_R | VM_PERM_W,
+			&default_bridge.handle);
+	}
+
+	if (ret) {
+		pr_err("Failed to register default bridge, ret=%d\n", ret);
+		goto out;
+	}
+	mem_protection_enabled = scm_mem_protection_init_do();
+	pr_debug("MEM protection %s, %d\n",
+		(!mem_protection_enabled ? "Enabled" : "Not enabled"),
+		mem_protection_enabled);
+out:
+	return ret;
+}
+
+/*
  * shared memory bridge initialization
  *
  */
+
 static int qtee_shmbridge_init(struct platform_device *pdev)
 {
 	int ret = 0;
 	uint32_t custom_bridge_size;
-	uint32_t *ns_vm_ids;
-	uint32_t ns_vm_ids_hlos[] = {VMID_HLOS};
-	uint32_t ns_vm_ids_hyp[] = {};
-	uint32_t ns_vm_perms[] = {VM_PERM_R|VM_PERM_W};
 
 	support_hyp = of_property_read_bool((&pdev->dev)->of_node,
 			"qcom,support-hypervisor");
-	if (support_hyp)
-		ns_vm_ids = ns_vm_ids_hyp;
-	else
-		ns_vm_ids = ns_vm_ids_hlos;
 
 	if (default_bridge.vaddr) {
-		pr_warn("qtee shmbridge is already initialized\n");
+		pr_err("qtee shmbridge is already initialized\n");
 		return 0;
 	}
 
@@ -377,13 +558,14 @@ static int qtee_shmbridge_init(struct platform_device *pdev)
 	else
 		default_bridge.size = custom_bridge_size * MIN_BRIDGE_SIZE;
 
-	pr_debug("qtee shmbridge registered default bridge with size %x bytes\n",
+	pr_debug("qtee shmbridge registered default bridge with size %d bytes\n",
 		default_bridge.size);
 
 	default_bridge.vaddr = (void *)__get_free_pages(GFP_KERNEL|__GFP_COMP,
 				get_order(default_bridge.size));
 	if (!default_bridge.vaddr)
 		return -ENOMEM;
+
 	default_bridge.paddr = dma_map_single(&pdev->dev,
 				default_bridge.vaddr, default_bridge.size,
 				DMA_TO_DEVICE);
@@ -416,34 +598,14 @@ static int qtee_shmbridge_init(struct platform_device *pdev)
 	mutex_init(&bridge_list_head.lock);
 	INIT_LIST_HEAD(&bridge_list_head.head);
 
-	/* temporarily disable shm bridge mechanism */
-	ret = qtee_shmbridge_enable(true);
-	if (ret) {
-		/* keep the mem pool and return if failed to enable bridge */
-		ret = 0;
-		goto exit;
-	}
-
 	/*register default bridge*/
-	if (support_hyp)
-		ret = qtee_shmbridge_register(default_bridge.paddr,
-			default_bridge.size, ns_vm_ids,
-			ns_vm_perms, 0, VM_PERM_R|VM_PERM_W,
-			&default_bridge.handle);
-	else
-		ret = qtee_shmbridge_register(default_bridge.paddr,
-			default_bridge.size, ns_vm_ids,
-			ns_vm_perms, 1, VM_PERM_R|VM_PERM_W,
-			&default_bridge.handle);
-
+	ret = qtee_shmbridge_register_v2();
 	if (ret) {
-		pr_err("Failed to register default bridge, size %zu\n",
-			default_bridge.size);
 		goto exit_deregister_default_bridge;
 	}
 
-	pr_debug("qtee shmbridge registered default bridge with size %d bytes\n",
-			default_bridge.size);
+	pr_info("shmbridge registered default bridge with size %zu bytes, paddr: %llx\n",
+			default_bridge.size, (uint64_t)default_bridge.paddr);
 
 	return 0;
 
@@ -452,33 +614,98 @@ exit_deregister_default_bridge:
 	qtee_shmbridge_enable(false);
 exit_destroy_pool:
 	gen_pool_destroy(default_bridge.genpool);
+	default_bridge.genpool = NULL;
 exit_unmap:
 	dma_unmap_single(&pdev->dev, default_bridge.paddr, default_bridge.size,
 			DMA_TO_DEVICE);
 exit_freebuf:
 	free_pages((long)default_bridge.vaddr, get_order(default_bridge.size));
 	default_bridge.vaddr = NULL;
-exit:
+
 	return ret;
 }
 
 static int qtee_shmbridge_probe(struct platform_device *pdev)
 {
 #ifdef CONFIG_ARM64
-	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	int ret = 0;
+
+	ret = dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
+	if (ret < 0)
+		pr_err("Failed to set mask, ret:%d\n", ret);
 #endif
 	return qtee_shmbridge_init(pdev);
 }
 
-static int qtee_shmbridge_remove(struct platform_device *pdev)
+static void qtee_shmbridge_remove(struct platform_device *pdev)
 {
-	qtee_shmbridge_deregister(default_bridge.handle);
+	int ret = 0;
+
+	ret = qtee_shmbridge_deregister(default_bridge.handle);
+	if (ret < 0)
+		pr_err("shmbridge deregisteration fails, ret: %d\n", ret);
+	ret = qtee_shmbridge_enable(false);
+	if (ret < 0)
+		pr_err("Disabling shmbridge fails, ret: %d\n", ret);
 	gen_pool_destroy(default_bridge.genpool);
+	default_bridge.genpool = NULL;
 	dma_unmap_single(&pdev->dev, default_bridge.paddr, default_bridge.size,
 			DMA_TO_DEVICE);
 	free_pages((long)default_bridge.vaddr, get_order(default_bridge.size));
+	default_bridge.vaddr = NULL;
+}
+
+#ifdef CONFIG_PM
+
+static int qtee_shmbridge_freeze(struct device *dev)
+{
+	pr_debug("shmbridge: Freeze entry\n");
+
+	qtee_shmbridge_enabled = false;
+
+	pr_debug("shmbridge: Freeze Completed.\n");
 	return 0;
 }
+
+static int qtee_shmbridge_restore(struct device *dev)
+{
+	int ret = 0;
+
+	pr_debug("shmbridge: Restore entry\n");
+
+	mutex_lock(&bridge_list_head.lock);
+	qtee_shmbridge_list_clean_locked();
+	mutex_unlock(&bridge_list_head.lock);
+
+	ret = qtee_shmbridge_register_v2();
+	if (ret < 0)
+		pr_err("Restore: shmbridge register_v2 failed, ret = %d\n", ret);
+
+	pr_debug("shmbridge: Restore completed.\n");
+	return 0;
+}
+
+static int qtee_shmbridge_thaw(struct device *dev)
+{
+	pr_debug("shmbridge: Thaw entry\n");
+
+	qtee_shmbridge_enabled = false;
+
+	pr_debug("shmbridge: Thaw completed\n");
+	return 0;
+}
+
+static const struct dev_pm_ops qtee_shmbridge_pmops = {
+	.freeze_late = qtee_shmbridge_freeze,
+	.restore_early = qtee_shmbridge_restore,
+	.thaw_early = qtee_shmbridge_thaw,
+};
+
+#define QTEE_SHMBRIDGE_PMOPS (&qtee_shmbridge_pmops)
+
+#else
+#define QTEE_SHMBRIDGE_PMOPS NULL
+#endif
 
 static const struct of_device_id qtee_shmbridge_of_match[] = {
 	{ .compatible = "qcom,tee-shared-memory-bridge"},
@@ -492,6 +719,7 @@ static struct platform_driver qtee_shmbridge_driver = {
 	.driver = {
 		.name = "shared_memory_bridge",
 		.of_match_table = qtee_shmbridge_of_match,
+		.pm = QTEE_SHMBRIDGE_PMOPS,
 	},
 };
 

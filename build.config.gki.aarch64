@@ -1,33 +1,20 @@
-. ${ROOT_DIR}/${KERNEL_DIR}/build.config.common
-. ${ROOT_DIR}/${KERNEL_DIR}/build.config.aarch64
-. ${ROOT_DIR}/${KERNEL_DIR}/build.config.gki
+# Note: This file is no longer used by the GKI to build. The file is kept
+# here because of external usages.
+# TODO(b/236012223): Deprecate and remove this file once build-config-less
+#   builds are fully supported.
 
-ABI_DEFINITION=android/abi_gki_aarch64.xml
-KMI_SYMBOL_LIST=android/abi_gki_aarch64
-ADDITIONAL_KMI_SYMBOL_LISTS="
-android/abi_gki_aarch64_cuttlefish
-android/abi_gki_aarch64_db845c
-android/abi_gki_aarch64_exynos
-android/abi_gki_aarch64_exynosauto
-android/abi_gki_aarch64_fcnt
-android/abi_gki_aarch64_galaxy
-android/abi_gki_aarch64_goldfish
-android/abi_gki_aarch64_hikey960
-android/abi_gki_aarch64_imx
-android/abi_gki_aarch64_oneplus
-android/abi_gki_aarch64_microsoft
-android/abi_gki_aarch64_oplus
-android/abi_gki_aarch64_qcom
-android/abi_gki_aarch64_sony
-android/abi_gki_aarch64_sonywalkman
-android/abi_gki_aarch64_sunxi
-android/abi_gki_aarch64_trimble
-android/abi_gki_aarch64_unisoc
-android/abi_gki_aarch64_vivo
-android/abi_gki_aarch64_xiaomi
-android/abi_gki_aarch64_zebra
-"
-TRIM_NONLISTED_KMI=1
-KMI_SYMBOL_LIST_ADD_ONLY=1
-KMI_SYMBOL_LIST_STRICT_MODE=1
-KMI_ENFORCED=1
+echo 'ERROR: Do not source build.config.gki.aarch64.
+
+    - If you need -D__ANDROID_COMMON_KERNEL__ in KCFLAGS, set kernel_build.kcflags.
+      Otherwise leave it empty.
+    - Set kernel_build.make_goals accordingly (e.g. ["modules"])
+    - Set kernel_build.defconfig accordingly (e.g. //common:arch/arm64/configs/gki_defconfig).
+    - Set kernel_build.check_defconfig if necessary (read docs for possible values)
+
+    After you clean up the aforementioned build configs:
+    - If you still have build configs, use:
+        . ${ROOT_DIR}/${KERNEL_DIR}/build.config.constants
+      at the top of your build config, and file a bug with your existing build config.
+    - If you do not have any build configs, delete kernel_build.build_config entirely.
+' >&2
+exit 1

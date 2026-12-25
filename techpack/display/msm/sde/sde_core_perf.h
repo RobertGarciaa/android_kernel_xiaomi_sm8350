@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  */
 
@@ -10,6 +11,7 @@
 #include <linux/dcache.h>
 #include <linux/mutex.h>
 #include <drm/drm_crtc.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "sde_hw_catalog.h"
 #include "sde_power_handle.h"
@@ -76,8 +78,8 @@ struct sde_core_perf_tune {
  * @bw_vote_mode_updated: bandwidth vote mode update
  * @llcc_active: status of the llcc, true if active.
  * @uidle_enabled: indicates if uidle is already enabled
- * @idle_sys_cache_enabled: override system cache enable state
- *                          for idle usecase
+ * @core_clk_reserve_rate: reserve core clk rate for built-in display
+ * @sys_cache_enabled: override system cache enable state
  */
 struct sde_core_perf {
 	struct drm_device *dev;
@@ -98,8 +100,24 @@ struct sde_core_perf {
 	bool bw_vote_mode_updated;
 	bool llcc_active[SDE_SYS_CACHE_MAX];
 	bool uidle_enabled;
-	bool idle_sys_cache_enabled;
+	u64 core_clk_reserve_rate;
+	u32 sys_cache_enabled;
 };
+
+/**
+ * sde_core_perf_llcc_stale_configure - configure llcc staling feature
+ * @sde_cfg: Pointer to sde catalog
+ * @slice:   Pointer to llcc slice
+ */
+void sde_core_perf_llcc_stale_configure(struct sde_mdss_cfg *sde_cfg,
+		struct llcc_slice_desc *slice);
+
+/**
+ * sde_core_perf_llcc_stale_frame - update llcc stale frame
+ * @crtc: Pointer to crtc
+ * @type: System Cache type
+ */
+void sde_core_perf_llcc_stale_frame(struct drm_crtc *crtc, enum sde_sys_cache_type type);
 
 /**
  * sde_core_perf_crtc_update_llcc - update llcc performance for crtc
@@ -132,6 +150,13 @@ void sde_core_perf_crtc_update(struct drm_crtc *crtc,
 void sde_core_perf_crtc_release_bw(struct drm_crtc *crtc);
 
 /**
+ * sde_core_perf_reserve_res - reserve core clock resource for built-in displays.
+ * @crtc: Pointer to crtc
+ * @reserve_rate: core clock rate for built-in display
+ */
+void sde_core_perf_crtc_reserve_res(struct drm_crtc *crtc, u64 reserve_rate);
+
+/**
  * sde_core_perf_crtc_update_uidle - attempts to enable uidle of the given crtc
  * @crtc: Pointer to crtc
  * @enable: enable/disable uidle
@@ -139,11 +164,11 @@ void sde_core_perf_crtc_release_bw(struct drm_crtc *crtc);
 void sde_core_perf_crtc_update_uidle(struct drm_crtc *crtc, bool enable);
 
 /**
- * sde_core_uidle_setup_ctl - enable uidle DB control
+ * sde_core_perf_uidle_setup_ctl - enable uidle DB control
  * @crtc: Pointer to crtc
  * @enable: enable/disable uidle DB
  */
-void sde_core_uidle_setup_ctl(struct drm_crtc *crtc, bool enable);
+void sde_core_perf_uidle_setup_ctl(struct drm_crtc *crtc, bool enable);
 
 /**
  * sde_core_perf_destroy - destroy the given core performance context

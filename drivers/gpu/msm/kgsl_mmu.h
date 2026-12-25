@@ -1,13 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2002,2007-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #ifndef __KGSL_MMU_H
 #define __KGSL_MMU_H
 
 #include <linux/platform_device.h>
-
-#include "kgsl_iommu.h"
 
 /* Identifier for the global page table */
 /*
@@ -16,13 +15,36 @@
  */
 #define KGSL_MMU_GLOBAL_PT 0
 #define KGSL_MMU_SECURE_PT 1
-#define KGSL_MMU_GLOBAL_LPAC_PT 2
 
 #define MMU_DEFAULT_TTBR0(_d) \
 	(kgsl_mmu_pagetable_get_ttbr0((_d)->mmu.defaultpagetable))
 
-#define MMU_DEFAULT_CONTEXTIDR(_d) \
-	(kgsl_mmu_pagetable_get_contextidr((_d)->mmu.defaultpagetable))
+/* Mask ASID fields to match 48bit ptbase address*/
+#define MMU_SW_PT_BASE(_ttbr0) \
+	(_ttbr0 & (BIT_ULL(KGSL_IOMMU_ASID_START_BIT) - 1))
+
+#define KGSL_MMU_DEVICE(_mmu) \
+	container_of((_mmu), struct kgsl_device, mmu)
+
+/**
+ * enum kgsl_ft_pagefault_policy_bits - KGSL pagefault policy bits
+ * @KGSL_FT_PAGEFAULT_INT_ENABLE: No longer used, but retained for compatibility
+ * @KGSL_FT_PAGEFAULT_GPUHALT_ENABLE: enable GPU halt on pagefaults
+ * @KGSL_FT_PAGEFAULT_LOG_ONE_PER_PAGE: log one pagefault per page
+ * @KGSL_FT_PAGEFAULT_LOG_ONE_PER_INT: log one pagefault per interrupt
+ */
+enum {
+	KGSL_FT_PAGEFAULT_INT_ENABLE = 0,
+	KGSL_FT_PAGEFAULT_GPUHALT_ENABLE = 1,
+	KGSL_FT_PAGEFAULT_LOG_ONE_PER_PAGE = 2,
+	KGSL_FT_PAGEFAULT_LOG_ONE_PER_INT = 3,
+	/* KGSL_FT_PAGEFAULT_MAX_BITS is used to calculate the mask */
+	KGSL_FT_PAGEFAULT_MAX_BITS,
+};
+
+#define KGSL_FT_PAGEFAULT_MASK GENMASK(KGSL_FT_PAGEFAULT_MAX_BITS - 1, 0)
+
+#define KGSL_FT_PAGEFAULT_DEFAULT_POLICY 0
 
 struct kgsl_device;
 
@@ -48,8 +70,33 @@ struct kgsl_pagetable {
 	} stats;
 	const struct kgsl_mmu_pt_ops *pt_ops;
 	uint64_t fault_addr;
-	void *priv;
 	struct kgsl_mmu *mmu;
+	/** @rbtree: all buffers mapped into the pagetable, indexed by gpuaddr */
+	struct rb_root rbtree;
+	/** @va_start: Start of virtual range used in this pagetable */
+	u64 va_start;
+	/** @va_end: End of virtual range */
+	u64 va_end;
+	/**
+	 * @svm_start: Start of shared virtual memory range. Addresses in this
+	 * range are also valid in the process's CPU address space.
+	 */
+	u64 svm_start;
+	/** @svm_end: end of 32 bit compatible range */
+	u64 svm_end;
+	/**
+	 * @compat_va_start - Start of the "compat" virtual address range for
+	 * forced 32 bit allocations
+	 */
+	u64 compat_va_start;
+	/**
+	 * @compat_va_end - End of the "compat" virtual address range for
+	 * forced 32 bit allocations
+	 */
+	u64 compat_va_end;
+	/** @va_hint: Virtual address hint for 64-bit non-SVM allocations */
+	u64 va_hint;
+	u64 global_base;
 };
 
 struct kgsl_mmu;
@@ -57,31 +104,37 @@ struct kgsl_mmu;
 struct kgsl_mmu_ops {
 	void (*mmu_close)(struct kgsl_mmu *mmu);
 	int (*mmu_start)(struct kgsl_mmu *mmu);
-	int (*mmu_set_pt)(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt);
-	uint64_t (*mmu_get_current_ttbr0)(struct kgsl_mmu *mmu);
-	void (*mmu_pagefault_resume)(struct kgsl_mmu *mmu);
+	uint64_t (*mmu_get_current_ttbr0)(struct kgsl_mmu *mmu, struct kgsl_context *context);
+	void (*mmu_pagefault_resume)(struct kgsl_mmu *mmu, bool terminate);
 	void (*mmu_clear_fsr)(struct kgsl_mmu *mmu);
 	void (*mmu_enable_clk)(struct kgsl_mmu *mmu);
 	void (*mmu_disable_clk)(struct kgsl_mmu *mmu);
-	bool (*mmu_pt_equal)(struct kgsl_mmu *mmu,
-			struct kgsl_pagetable *pt, u64 ttbr0);
 	int (*mmu_set_pf_policy)(struct kgsl_mmu *mmu, unsigned long pf_policy);
 	int (*mmu_init_pt)(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt);
 	struct kgsl_pagetable * (*mmu_getpagetable)(struct kgsl_mmu *mmu,
 			unsigned long name);
 	void (*mmu_map_global)(struct kgsl_mmu *mmu,
 		struct kgsl_memdesc *memdesc, u32 padding);
+	void (*mmu_send_tlb_hint)(struct kgsl_mmu *mmu, bool hint);
 };
 
 struct kgsl_mmu_pt_ops {
 	int (*mmu_map)(struct kgsl_pagetable *pt,
 			struct kgsl_memdesc *memdesc);
+	int (*mmu_map_child)(struct kgsl_pagetable *pt,
+		struct kgsl_memdesc *memdesc, u64 offset,
+		struct kgsl_memdesc *child, u64 child_offset,
+		u64 length);
+	int (*mmu_map_zero_page_to_range)(struct kgsl_pagetable *pt,
+		struct kgsl_memdesc *memdesc, u64 start, u64 length);
 	int (*mmu_unmap)(struct kgsl_pagetable *pt,
 			struct kgsl_memdesc *memdesc);
+	int (*mmu_unmap_range)(struct kgsl_pagetable *pt,
+			struct kgsl_memdesc *memdesc, u64 offset, u64 length);
 	void (*mmu_destroy_pagetable)(struct kgsl_pagetable *pt);
 	u64 (*get_ttbr0)(struct kgsl_pagetable *pt);
-	u32 (*get_contextidr)(struct kgsl_pagetable *pt);
-	int (*get_context_bank)(struct kgsl_pagetable *pt);
+	int (*get_context_bank)(struct kgsl_pagetable *pt, struct kgsl_context *context);
+	int (*get_asid)(struct kgsl_pagetable *pt, struct kgsl_context *context);
 	int (*get_gpuaddr)(struct kgsl_pagetable *pt,
 				struct kgsl_memdesc *memdesc);
 	void (*put_gpuaddr)(struct kgsl_memdesc *memdesc);
@@ -96,8 +149,6 @@ struct kgsl_mmu_pt_ops {
 };
 
 enum kgsl_mmu_feature {
-	/* @KGSL_MMU_GLOBAL_PAGETABLE: Do not use per process pagetables */
-	KGSL_MMU_GLOBAL_PAGETABLE = 0,
 	/* @KGSL_MMU_64BIT: Use 64 bit virtual address space */
 	KGSL_MMU_64BIT,
 	/* @KGSL_MMU_PAGED: Support paged memory */
@@ -109,22 +160,24 @@ enum kgsl_mmu_feature {
 	KGSL_MMU_NEED_GUARD_PAGE,
 	/** @KGSL_MMU_IO_COHERENT: Set if a device supports I/O coherency */
 	KGSL_MMU_IO_COHERENT,
-	/**
-	 * @KGSL_MMU_SECURE_CB_ALT: Set if the device should use the
-	 * "alternate" secure context name
-	 */
-	KGSL_MMU_SECURE_CB_ALT,
 	/** @KGSL_MMU_LLC_ENABLE: Set if LLC is activated for the target */
 	KGSL_MMU_LLCC_ENABLE,
 	/** @KGSL_MMU_SMMU_APERTURE: Set the SMMU aperture */
 	KGSL_MMU_SMMU_APERTURE,
-	/** @KGSL_MMU_SPLIT_TABLES_GC: Split pagetables are enabled for GC */
-	KGSL_MMU_SPLIT_TABLES_GC,
 	/**
-	 * @KGSL_MMU_SPLIT_TABLES_LPAC: Split pagetables are enabled for LPAC
+	 * @KGSL_MMU_IOPGTABLE: Set if the qcom,adreno-smmu implementation is
+	 * available. Implies split address space and per-process pagetables
 	 */
-	KGSL_MMU_SPLIT_TABLES_LPAC,
+	KGSL_MMU_IOPGTABLE,
+	/** @KGSL_MMU_SUPPORT_VBO: Non-secure VBOs are supported */
+	KGSL_MMU_SUPPORT_VBO,
+	/** @KGSL_MMU_PAGEFAULT_TERMINATE: Set to make pagefaults fatal */
+	KGSL_MMU_PAGEFAULT_TERMINATE,
+	/** @KGSL_MMU_LLCC_NWA: Set to make no write allocate the default LLCC policy */
+	KGSL_MMU_FORCE_LLCC_NWA,
 };
+
+#include "kgsl_iommu.h"
 
 /**
  * struct kgsl_mmu - Master definition for KGSL MMU devices
@@ -136,57 +189,47 @@ enum kgsl_mmu_feature {
  * @mmu_ops: Function pointers for the MMU sub-type
  * @secured: True if the MMU needs to be secured
  * @feature: Static list of MMU features
- * @priv: Union of sub-device specific members
  */
 struct kgsl_mmu {
 	unsigned long flags;
 	enum kgsl_mmutype type;
 	u32 subtype;
 	struct kgsl_pagetable *defaultpagetable;
-	/** @lpac_pagetable: Default lpac pagetable object for the MMU */
-	struct kgsl_pagetable *lpac_pagetable;
 	struct kgsl_pagetable *securepagetable;
 	const struct kgsl_mmu_ops *mmu_ops;
 	bool secured;
 	unsigned long features;
-	union {
-		struct kgsl_iommu iommu;
-	} priv;
+	/** @pfpolicy: The current pagefault policy for the device */
+	unsigned long pfpolicy;
+	/** mmu: Pointer to the IOMMU sub-device */
+	struct kgsl_iommu iommu;
 };
 
-#define KGSL_IOMMU_PRIV(_device) (&((_device)->mmu.priv.iommu))
+#define KGSL_IOMMU(d) (&((d)->mmu.iommu))
 
-int kgsl_mmu_probe(struct kgsl_device *device);
+int __init kgsl_mmu_init(void);
+void kgsl_mmu_exit(void);
+
 int kgsl_mmu_start(struct kgsl_device *device);
-struct kgsl_pagetable *kgsl_mmu_getpagetable_ptbase(struct kgsl_mmu *mmu,
-						u64 ptbase);
 
-void kgsl_print_global_pt_entries(struct seq_file *s);
 void kgsl_mmu_putpagetable(struct kgsl_pagetable *pagetable);
 
-int kgsl_mmu_get_gpuaddr(struct kgsl_pagetable *pagetable,
-		 struct kgsl_memdesc *memdesc);
 int kgsl_mmu_map(struct kgsl_pagetable *pagetable,
 		 struct kgsl_memdesc *memdesc);
+int kgsl_mmu_map_child(struct kgsl_pagetable *pt,
+		struct kgsl_memdesc *memdesc, u64 offset,
+		struct kgsl_memdesc *child, u64 child_offset,
+		u64 length);
+int kgsl_mmu_map_zero_page_to_range(struct kgsl_pagetable *pt,
+		struct kgsl_memdesc *memdesc, u64 start, u64 length);
 int kgsl_mmu_unmap(struct kgsl_pagetable *pagetable,
 		    struct kgsl_memdesc *memdesc);
-void kgsl_mmu_put_gpuaddr(struct kgsl_memdesc *memdesc);
-unsigned int kgsl_virtaddr_to_physaddr(void *virtaddr);
+int kgsl_mmu_unmap_range(struct kgsl_pagetable *pt,
+		struct kgsl_memdesc *memdesc, u64 offset, u64 length);
 unsigned int kgsl_mmu_log_fault_addr(struct kgsl_mmu *mmu,
 		u64 ttbr0, uint64_t addr);
 bool kgsl_mmu_gpuaddr_in_range(struct kgsl_pagetable *pt, uint64_t gpuaddr,
 		uint64_t size);
-
-int kgsl_mmu_get_region(struct kgsl_pagetable *pagetable,
-		uint64_t gpuaddr, uint64_t size);
-
-int kgsl_mmu_find_region(struct kgsl_pagetable *pagetable,
-		uint64_t region_start, uint64_t region_end,
-		uint64_t *gpuaddr, uint64_t size, unsigned int align);
-
-struct kgsl_pagetable *kgsl_mmu_get_pt_from_ptname(struct kgsl_mmu *mmu,
-							int ptname);
-void kgsl_mmu_close(struct kgsl_device *device);
 
 uint64_t kgsl_mmu_find_svm_region(struct kgsl_pagetable *pagetable,
 		uint64_t start, uint64_t end, uint64_t size,
@@ -201,9 +244,6 @@ int kgsl_mmu_svm_range(struct kgsl_pagetable *pagetable,
 		uint64_t *lo, uint64_t *hi, uint64_t memflags);
 
 struct kgsl_pagetable *kgsl_get_pagetable(unsigned long name);
-
-struct kgsl_pagetable *
-kgsl_mmu_createpagetableobject(struct kgsl_mmu *mmu, unsigned int name);
 
 /*
  * Static inline functions of MMU that simply call the SMMU specific
@@ -221,10 +261,40 @@ kgsl_mmu_createpagetableobject(struct kgsl_mmu *mmu, unsigned int name);
 	 ((_pt)->pt_ops != NULL) && \
 	 ((_pt)->pt_ops->_field != NULL))
 
-static inline u64 kgsl_mmu_get_current_ttbr0(struct kgsl_mmu *mmu)
+/**
+ * kgsl_mmu_get_gpuaddr - Assign a GPU address to the memdesc
+ * @pagetable: GPU pagetable to assign the address in
+ * @memdesc: mem descriptor to assign the memory to
+ *
+ * Return: 0 on success or negative on failure
+ */
+static inline int kgsl_mmu_get_gpuaddr(struct kgsl_pagetable *pagetable,
+		 struct kgsl_memdesc *memdesc)
+{
+	if (PT_OP_VALID(pagetable, get_gpuaddr))
+		return pagetable->pt_ops->get_gpuaddr(pagetable, memdesc);
+
+	return -ENOMEM;
+}
+
+/**
+ * kgsl_mmu_put_gpuaddr - Remove a GPU address from a pagetable
+ * @pagetable: Pagetable to release the memory from
+ * @memdesc: Memory descriptor containing the GPU address to free
+ *
+ * Release a GPU address in the MMU virtual address space.
+ */
+static inline void kgsl_mmu_put_gpuaddr(struct kgsl_pagetable *pagetable,
+		struct kgsl_memdesc *memdesc)
+{
+	if (PT_OP_VALID(pagetable, put_gpuaddr))
+		pagetable->pt_ops->put_gpuaddr(memdesc);
+}
+
+static inline u64 kgsl_mmu_get_current_ttbr0(struct kgsl_mmu *mmu, struct kgsl_context *context)
 {
 	if (MMU_OP_VALID(mmu, mmu_get_current_ttbr0))
-		return mmu->mmu_ops->mmu_get_current_ttbr0(mmu);
+		return mmu->mmu_ops->mmu_get_current_ttbr0(mmu, context);
 
 	return 0;
 }
@@ -236,24 +306,6 @@ static inline struct kgsl_pagetable *kgsl_mmu_getpagetable(struct kgsl_mmu *mmu,
 		return mmu->mmu_ops->mmu_getpagetable(mmu, name);
 
 	return NULL;
-}
-
-static inline int kgsl_mmu_set_pt(struct kgsl_mmu *mmu,
-					struct kgsl_pagetable *pagetable)
-{
-	if (MMU_OP_VALID(mmu, mmu_set_pt))
-		return mmu->mmu_ops->mmu_set_pt(mmu, pagetable);
-
-	return 0;
-}
-
-static inline bool kgsl_mmu_pt_equal(struct kgsl_mmu *mmu,
-			struct kgsl_pagetable *pt, u64 ttbr0)
-{
-	if (MMU_OP_VALID(mmu, mmu_pt_equal))
-		return mmu->mmu_ops->mmu_pt_equal(mmu, pt, ttbr0);
-
-	return false;
 }
 
 static inline void kgsl_mmu_enable_clk(struct kgsl_mmu *mmu)
@@ -277,10 +329,11 @@ static inline int kgsl_mmu_set_pagefault_policy(struct kgsl_mmu *mmu,
 	return 0;
 }
 
-static inline void kgsl_mmu_pagefault_resume(struct kgsl_mmu *mmu)
+static inline void kgsl_mmu_pagefault_resume(struct kgsl_mmu *mmu,
+	bool terminate)
 {
 	if (MMU_OP_VALID(mmu, mmu_pagefault_resume))
-		return mmu->mmu_ops->mmu_pagefault_resume(mmu);
+		return mmu->mmu_ops->mmu_pagefault_resume(mmu, terminate);
 }
 
 static inline void kgsl_mmu_clear_fsr(struct kgsl_mmu *mmu)
@@ -291,12 +344,7 @@ static inline void kgsl_mmu_clear_fsr(struct kgsl_mmu *mmu)
 
 static inline bool kgsl_mmu_is_perprocess(struct kgsl_mmu *mmu)
 {
-	return !test_bit(KGSL_MMU_GLOBAL_PAGETABLE, &mmu->features);
-}
-
-static inline bool kgsl_mmu_use_cpu_map(struct kgsl_mmu *mmu)
-{
-	return kgsl_mmu_is_perprocess(mmu);
+	return test_bit(KGSL_MMU_IOPGTABLE, &mmu->features);
 }
 
 static inline bool kgsl_mmu_is_secured(struct kgsl_mmu *mmu)
@@ -313,13 +361,10 @@ kgsl_mmu_pagetable_get_ttbr0(struct kgsl_pagetable *pagetable)
 	return 0;
 }
 
-static inline u32
-kgsl_mmu_pagetable_get_contextidr(struct kgsl_pagetable *pagetable)
+static inline void kgsl_mmu_send_tlb_hint(struct kgsl_mmu *mmu, bool hint)
 {
-	if (PT_OP_VALID(pagetable, get_contextidr))
-		return pagetable->pt_ops->get_contextidr(pagetable);
-
-	return 0;
+	if (MMU_OP_VALID(mmu, mmu_send_tlb_hint))
+		return mmu->mmu_ops->mmu_send_tlb_hint(mmu, hint);
 }
 
 /**
@@ -336,20 +381,55 @@ void kgsl_mmu_map_global(struct kgsl_device *device,
 /**
  * kgsl_mmu_pagetable_get_context_bank - Return the context bank number
  * @pagetable: A handle to a given pagetable
+ * @context : LPAC or User context
  *
  * This function will find the context number of the given pagetable
 
  * Return: The context bank number the pagetable is attached to or
  * negative error on failure.
  */
-int kgsl_mmu_pagetable_get_context_bank(struct kgsl_pagetable *pagetable);
+int kgsl_mmu_pagetable_get_context_bank(struct kgsl_pagetable *pagetable,
+			struct kgsl_context *context);
+
+
+/**
+ * kgsl_mmu_pagetable_get_asid - Return the ASID number
+ * @pagetable: A handle to a given pagetable
+ * @context: LPAC or GC context
+ *
+ * This function will find the ASID number of the given pagetable
+
+ * Return: The ASID number the pagetable is attached to or
+ * negative error on failure.
+ */
+int kgsl_mmu_pagetable_get_asid(struct kgsl_pagetable *pagetable,
+					struct kgsl_context *context);
+
+void kgsl_mmu_pagetable_init(struct kgsl_mmu *mmu,
+		struct kgsl_pagetable *pagetable, u32 name);
+
+void kgsl_mmu_pagetable_add(struct kgsl_mmu *mmu, struct kgsl_pagetable *pagetable);
 
 #if IS_ENABLED(CONFIG_ARM_SMMU)
-int kgsl_iommu_probe(struct kgsl_device *device);
+int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev);
 #else
-static inline int kgsl_iommu_probe(struct kgsl_device *device)
+static inline int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
 {
 	return -ENODEV;
 }
 #endif
+
+/**
+ * kgsl_mmu_map_sg - Map the given buffer to the IOMMU domain
+ * @domain: The IOMMU domain to perform the mapping
+ * @iova: The start address to map the buffer
+ * @sgt: The sg_table object describing the buffer
+ * @prot: IOMMU protection bits
+ *
+ * Creates a mapping at @iova for the buffer described by a scatterlist
+ * stored in the given sg_table object in the provided IOMMU domain.
+ */
+ssize_t kgsl_mmu_map_sg(struct iommu_domain *domain,
+				unsigned long iova, struct scatterlist *sg,
+				unsigned int nents, int prot);
 #endif /* __KGSL_MMU_H */

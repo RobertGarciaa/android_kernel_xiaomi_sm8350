@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #ifndef _F_GSI_H
@@ -8,7 +9,6 @@
 
 #include <linux/poll.h>
 #include <linux/cdev.h>
-#include <linux/ipa.h>
 #include <uapi/linux/usb/cdc.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/composite.h>
@@ -21,54 +21,32 @@
 #include <linux/ipc_logging.h>
 #include <linux/timer.h>
 
-#include "configfs.h"
+#define USB_CDC_RESET_FUNCTION	0x05
 
 #define GSI_RMNET_CTRL_NAME "rmnet_ctrl"
 #define GSI_MBIM_CTRL_NAME "android_mbim"
 #define GSI_DPL_CTRL_NAME "dpl_ctrl"
-#define GSI_GPS_CTRL_NAME "gps"
 #define GSI_CTRL_NAME_LEN (sizeof(GSI_MBIM_CTRL_NAME)+2)
 #define GSI_MAX_CTRL_PKT_SIZE 8192
 #define GSI_CTRL_DTR (1 << 0)
-#define GSI_MAX_MAC_ADDR_LEN 18
 
 #define GSI_NUM_IN_RNDIS_BUFFERS 50
 #define GSI_NUM_IN_RMNET_BUFFERS 50
-#define GSI_NUM_IN_DPL_BUFFERS 30
 #define GSI_NUM_IN_BUFFERS 15
 #define GSI_IN_BUFF_SIZE 2048
 #define GSI_IN_RMNET_BUFF_SIZE 31744
 #define GSI_IN_RNDIS_BUFF_SIZE 16384
-#define GSI_IN_DPL_BUFF_SIZE 16384
 #define GSI_NUM_OUT_BUFFERS 14
 #define GSI_OUT_AGGR_SIZE 24576
 
 #define GSI_IN_RNDIS_AGGR_SIZE 16384
-#define GSI_IN_MBIM_AGGR_SIZE 31744
+#define GSI_IN_MBIM_AGGR_SIZE 16384
 #define GSI_IN_RMNET_AGGR_SIZE 16384
-#define GSI_OUT_MBIM_AGGR_SIZE 16384
+#define GSI_IN_NCM_AGGR_SIZE 16384
 #define GSI_ECM_AGGR_SIZE 2048
 
-#ifdef CONFIG_USB_LOW_MEM_VARIANT
-# undef  GSI_IN_RNDIS_BUFF_SIZE
-# define GSI_IN_RNDIS_BUFF_SIZE GSI_IN_BUFF_SIZE
-# undef  GSI_IN_RNDIS_AGGR_SIZE
-# define GSI_IN_RNDIS_AGGR_SIZE 9216
-# undef  GSI_NUM_IN_RNDIS_BUFFERS
-# define GSI_NUM_IN_RNDIS_BUFFERS GSI_NUM_IN_BUFFERS
-
-# undef  GSI_IN_RMNET_BUFF_SIZE
-# define GSI_IN_RMNET_BUFF_SIZE GSI_IN_BUFF_SIZE
-# undef  GSI_NUM_IN_RMNET_BUFFERS
-# define GSI_NUM_IN_RMNET_BUFFERS GSI_NUM_IN_BUFFERS
-# undef  GSI_OUT_RMNET_BUF_LEN
-# define GSI_OUT_RMNET_BUF_LEN 16384
-
-# undef  GSI_NUM_IN_DPL_BUFFERS
-# define GSI_NUM_IN_DPL_BUFFERS 15
-#endif
-
 #define GSI_OUT_MBIM_BUF_LEN 16384
+#define GSI_OUT_NCM_BUF_LEN 16384
 #define GSI_OUT_RMNET_BUF_LEN 31744
 #define GSI_OUT_ECM_BUF_LEN 2048
 
@@ -88,9 +66,6 @@
 #define GSI_MBIM_DATA_EP_TYPE_HSUSB 0x2
 /* ID for Microsoft OS String */
 #define GSI_MBIM_OS_STRING_ID 0xEE
-
-static char compatible_id[256] = "ALTRCFG";
-static char sub_compatible_id[8];
 
 #define EVT_NONE			0
 #define EVT_UNINITIALIZED		1
@@ -225,7 +200,6 @@ struct gsi_ctrl_port {
 	atomic_t ctrl_online;
 
 	bool is_open;
-	bool is_suspended;
 
 	wait_queue_head_t read_wq;
 
@@ -244,10 +218,6 @@ struct gsi_ctrl_port {
 	unsigned int modem_to_host;
 	unsigned int cpkt_drop_cnt;
 	unsigned int get_encap_cnt;
-
-	struct device *dev;
-	struct work_struct uevent_work;
-	struct workqueue_struct *uevent_wq;
 };
 
 struct gsi_data_port {
@@ -284,6 +254,8 @@ struct gsi_data_port {
 	struct ipa_usb_xdci_chan_params ipa_in_channel_params;
 	struct ipa_usb_xdci_chan_params ipa_out_channel_params;
 	struct ipa_usb_xdci_connect_params ipa_conn_pms;
+
+	struct ipa_usb_ops *ipa_ops;
 };
 
 struct f_gsi {
@@ -294,17 +266,17 @@ struct f_gsi {
 	u32 vendorID;
 	u8 ethaddr[ETH_ADDR_STR_LEN];
 	const char *manufacturer;
-	char host_addr[GSI_MAX_MAC_ADDR_LEN];
-	char dev_addr[GSI_MAX_MAC_ADDR_LEN];
 	struct rndis_params *params;
 	atomic_t connected;
 	bool data_interface_up;
 	enum rndis_class_id rndis_id;
+	struct usb_request *ncm_notify_req;
+	u8 ncm_notify_state;
+	atomic_t ncm_notify_count;
 
 	/* function suspend status */
 	bool func_is_suspended;
 	bool func_wakeup_allowed;
-	bool func_wakeup_pending;
 
 	const struct usb_endpoint_descriptor *in_ep_desc_backup;
 	const struct usb_endpoint_descriptor *out_ep_desc_backup;
@@ -313,9 +285,6 @@ struct f_gsi {
 	struct gsi_ctrl_port c_port;
 	void *ipc_log_ctxt;
 	bool rmnet_dtr_status;
-	bool rmnet_use_tcm_mem;
-
-	bool rwake_inprogress;
 
 	/* To test remote wakeup using debugfs */
 	struct timer_list gsi_rw_timer;
@@ -345,11 +314,6 @@ static inline struct f_gsi *c_port_to_gsi(struct gsi_ctrl_port *d)
 struct gsi_opts {
 	struct usb_function_instance func_inst;
 	struct f_gsi *gsi;
-
-	/* os desc support */
-	struct config_group *interf_group;
-	char ext_compat_id[16];
-	struct usb_os_desc os_desc;
 };
 
 static inline struct gsi_opts *to_gsi_opts(struct config_item *item)
@@ -373,8 +337,9 @@ static enum ipa_usb_teth_prot name_to_prot_id(const char *name)
 		return IPA_USB_MBIM;
 	if (!strncasecmp(name, "dpl", strlen("dpl")))
 		return IPA_USB_DIAG;
-	if (!strncasecmp(name, "gps", strlen("gps")))
-		return IPA_USB_GPS;
+	if (!strncasecmp(name, "ncm", strlen("ncm")))
+		return IPA_USB_NCM;
+
 error:
 	return -EINVAL;
 }
@@ -383,7 +348,6 @@ error:
 
 #define LOG2_STATUS_INTERVAL_MSEC 5
 #define MAX_NOTIFY_SIZE sizeof(struct usb_cdc_notification)
-#define GPS_MAX_NOTIFY_SIZE 64
 
 /* rmnet device descriptors */
 
@@ -797,8 +761,7 @@ static struct usb_gadget_strings *rndis_gsi_strings[] = {
 };
 
 /* mbim device descriptors */
-#define MBIM_NTB_DEFAULT_IN_SIZE	GSI_IN_MBIM_AGGR_SIZE
-#define MBIM_NTB_DEFAULT_OUT_SIZE	GSI_OUT_MBIM_AGGR_SIZE
+#define MBIM_NTB_DEFAULT_IN_SIZE	(0x4000)
 
 static struct usb_cdc_ncm_ntb_parameters mbim_gsi_ntb_parameters = {
 	.wLength = cpu_to_le16(sizeof(mbim_gsi_ntb_parameters)),
@@ -808,7 +771,7 @@ static struct usb_cdc_ncm_ntb_parameters mbim_gsi_ntb_parameters = {
 	.wNdpInPayloadRemainder = cpu_to_le16(0),
 	.wNdpInAlignment = cpu_to_le16(4),
 
-	.dwNtbOutMaxSize = cpu_to_le32(MBIM_NTB_DEFAULT_OUT_SIZE),
+	.dwNtbOutMaxSize = cpu_to_le32(0x4000),
 	.wNdpOutDivisor = cpu_to_le16(4),
 	.wNdpOutPayloadRemainder = cpu_to_le16(0),
 	.wNdpOutAlignment = cpu_to_le16(4),
@@ -1097,6 +1060,50 @@ static struct usb_gadget_strings *mbim_gsi_strings[] = {
 	NULL,
 };
 
+/* Microsoft OS Descriptors */
+
+/*
+ * We specify our own bMS_VendorCode byte which Windows will use
+ * as the bRequest value in subsequent device get requests.
+ */
+#define MBIM_VENDOR_CODE	0xA5
+
+/* Microsoft Extended Configuration Descriptor Header Section */
+struct mbim_gsi_ext_config_desc_header {
+	__le32	dwLength;
+	__le16	bcdVersion;
+	__le16	wIndex;
+	__u8	bCount;
+	__u8	reserved[7];
+};
+
+/* Microsoft Extended Configuration Descriptor Function Section */
+struct mbim_gsi_ext_config_desc_function {
+	__u8	bFirstInterfaceNumber;
+	__u8	bInterfaceCount;
+	__u8	compatibleID[8];
+	__u8	subCompatibleID[8];
+	__u8	reserved[6];
+};
+
+/* Microsoft Extended Configuration Descriptor */
+static struct {
+	struct mbim_gsi_ext_config_desc_header	header;
+	struct mbim_gsi_ext_config_desc_function    function;
+} mbim_gsi_ext_config_desc = {
+	.header = {
+		.dwLength = cpu_to_le32(sizeof(mbim_gsi_ext_config_desc)),
+		.bcdVersion = cpu_to_le16(0x0100),
+		.wIndex = cpu_to_le16(4),
+		.bCount = 1,
+	},
+	.function = {
+		.bFirstInterfaceNumber = 0,
+		.bInterfaceCount = 1,
+		.compatibleID = { 'A', 'L', 'T', 'R', 'C', 'F', 'G' },
+		/* .subCompatibleID = DYNAMIC */
+	},
+};
 /* ecm device descriptors */
 #define ECM_QC_LOG2_STATUS_INTERVAL_MSEC	5
 #define ECM_QC_STATUS_BYTECOUNT			16 /* 8 byte header + data */
@@ -1353,6 +1360,318 @@ static struct usb_gadget_strings *ecm_gsi_strings[] = {
 	NULL,
 };
 
+#define NCM_STATUS_INTERVAL_MS 32
+#define NTB_DEFAULT_IN_SIZE    16384
+#define NTB_OUT_SIZE           16384
+
+/*
+ * Allocation for storing the NDP, 32 should suffice for a
+ * 16k packet. This allows a maximum of 32 * 507 Byte packets to
+ * be transmitted in a single 16kB skb, though when sending full size
+ * packets this limit will be plenty.
+ * Smaller packets are not likely to be trying to maximize the
+ * throughput and will be mostly sending smaller infrequent frames.
+ */
+#define FORMATS_SUPPORTED      (USB_CDC_NCM_NTB16_SUPPORTED)
+
+/* NCM descriptor */
+static struct usb_cdc_ncm_ntb_parameters ncm_ntb_parameters = {
+	.wLength = cpu_to_le16(sizeof(ncm_ntb_parameters)),
+	.bmNtbFormatsSupported = cpu_to_le16(FORMATS_SUPPORTED),
+	.dwNtbInMaxSize = cpu_to_le32(NTB_DEFAULT_IN_SIZE),
+	.wNdpInDivisor = cpu_to_le16(4),
+	.wNdpInPayloadRemainder = cpu_to_le16(0),
+	.wNdpInAlignment = cpu_to_le16(4),
+
+	.dwNtbOutMaxSize = cpu_to_le32(NTB_OUT_SIZE),
+	.wNdpOutDivisor = cpu_to_le16(4),
+	.wNdpOutPayloadRemainder = cpu_to_le16(0),
+	.wNdpOutAlignment = cpu_to_le16(4),
+};
+
+static struct usb_interface_assoc_descriptor ncm_iad_desc = {
+	.bLength =            sizeof(ncm_iad_desc),
+	.bDescriptorType =      USB_DT_INTERFACE_ASSOCIATION,
+
+	/*.bFirstInterface =   DYNAMIC, */
+	.bInterfaceCount =      2,      /* control    data */
+	.bFunctionClass =       USB_CLASS_COMM,
+	.bFunctionSubClass =    USB_CDC_SUBCLASS_NCM,
+	.bFunctionProtocol =    USB_CDC_PROTO_NONE,
+	/*.iFunction =         DYNAMIC */
+};
+
+/* Interface descriptor: */
+
+static struct usb_interface_descriptor ncm_control_intf = {
+	.bLength =            sizeof(ncm_control_intf),
+	.bDescriptorType =      USB_DT_INTERFACE,
+
+	/*.bInterfaceNumber = DYNAMIC */
+	.bNumEndpoints =        1,
+	.bInterfaceClass =      USB_CLASS_COMM,
+	.bInterfaceSubClass =   USB_CDC_SUBCLASS_NCM,
+	.bInterfaceProtocol =   USB_CDC_PROTO_NONE,
+	/*.iInterface = DYNAMIC */
+};
+
+static struct usb_cdc_header_desc ncm_header_desc = {
+	.bLength =            sizeof(ncm_header_desc),
+	.bDescriptorType =      USB_DT_CS_INTERFACE,
+	.bDescriptorSubType =   USB_CDC_HEADER_TYPE,
+
+	.bcdCDC =               cpu_to_le16(0x0110),
+};
+
+static struct usb_cdc_union_desc ncm_union_desc = {
+	.bLength =            sizeof(ncm_union_desc),
+	.bDescriptorType =      USB_DT_CS_INTERFACE,
+	.bDescriptorSubType =   USB_CDC_UNION_TYPE,
+	/*.bMasterInterface0 = DYNAMIC */
+	/*.bSlaveInterface0 =  DYNAMIC */
+};
+
+static struct usb_cdc_ether_desc ecm_desc = {
+	.bLength =            sizeof(ecm_desc),
+	.bDescriptorType =      USB_DT_CS_INTERFACE,
+	.bDescriptorSubType =   USB_CDC_ETHERNET_TYPE,
+
+	/* this descriptor actually adds value, surprise! */
+	/*.iMACAddress = DYNAMIC */
+	.bmEthernetStatistics = cpu_to_le32(0), /* no statistics */
+	.wMaxSegmentSize =      cpu_to_le16(ETH_FRAME_LEN),
+	.wNumberMCFilters =     cpu_to_le16(0),
+	.bNumberPowerFilters =  0,
+};
+
+#define NCAPS  (USB_CDC_NCM_NCAP_ETH_FILTER | USB_CDC_NCM_NCAP_CRC_MODE)
+
+static struct usb_cdc_ncm_desc ncm_desc = {
+	.bLength =            sizeof(ncm_desc),
+	.bDescriptorType =      USB_DT_CS_INTERFACE,
+	.bDescriptorSubType =   USB_CDC_NCM_TYPE,
+
+	.bcdNcmVersion =        cpu_to_le16(0x0100),
+	/* can process SetEthernetPacketFilter */
+	.bmNetworkCapabilities = NCAPS,
+};
+
+/* The default data interface has no endpoints */
+
+static struct usb_interface_descriptor ncm_data_nop_intf = {
+	.bLength =            sizeof(ncm_data_nop_intf),
+	.bDescriptorType =      USB_DT_INTERFACE,
+
+	.bInterfaceNumber =     1,
+	.bAlternateSetting =    0,
+	.bNumEndpoints =        0,
+	.bInterfaceClass =      USB_CLASS_CDC_DATA,
+	.bInterfaceSubClass =   0,
+	.bInterfaceProtocol =   USB_CDC_NCM_PROTO_NTB,
+	/*.iInterface = DYNAMIC */
+};
+
+/* The "real" data interface has two bulk endpoints */
+
+static struct usb_interface_descriptor ncm_data_intf = {
+	.bLength =          sizeof(ncm_data_intf),
+	.bDescriptorType =      USB_DT_INTERFACE,
+
+	.bInterfaceNumber =     1,
+	.bAlternateSetting =    1,
+	.bNumEndpoints =        2,
+	.bInterfaceClass =      USB_CLASS_CDC_DATA,
+	.bInterfaceSubClass =   0,
+	.bInterfaceProtocol =   USB_CDC_NCM_PROTO_NTB,
+	/*.iInterface = DYNAMIC */
+};
+
+/* full speed support: */
+
+static struct usb_endpoint_descriptor fs_ncm_notify_desc = {
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_IN,
+	.bmAttributes =         USB_ENDPOINT_XFER_INT,
+	.wMaxPacketSize =       cpu_to_le16(NCM_STATUS_BYTECOUNT),
+	.bInterval =            NCM_STATUS_INTERVAL_MS,
+};
+
+static struct usb_endpoint_descriptor fs_ncm_in_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_IN,
+	.bmAttributes =         USB_ENDPOINT_XFER_BULK,
+};
+
+static struct usb_endpoint_descriptor fs_ncm_out_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_OUT,
+	.bmAttributes =         USB_ENDPOINT_XFER_BULK,
+};
+
+static struct usb_descriptor_header *ncm_fs_function[] = {
+	(struct usb_descriptor_header *) &ncm_iad_desc,
+	/* CDC NCM control descriptors */
+	(struct usb_descriptor_header *) &ncm_control_intf,
+	(struct usb_descriptor_header *) &ncm_header_desc,
+	(struct usb_descriptor_header *) &ncm_union_desc,
+	(struct usb_descriptor_header *) &ecm_desc,
+	(struct usb_descriptor_header *) &ncm_desc,
+	(struct usb_descriptor_header *) &fs_ncm_notify_desc,
+	/* data interface, altsettings 0 and 1 */
+	(struct usb_descriptor_header *) &ncm_data_nop_intf,
+	(struct usb_descriptor_header *) &ncm_data_intf,
+	(struct usb_descriptor_header *) &fs_ncm_in_desc,
+	(struct usb_descriptor_header *) &fs_ncm_out_desc,
+	NULL,
+};
+
+/* high speed support: */
+
+static struct usb_endpoint_descriptor hs_ncm_notify_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_IN,
+	.bmAttributes =         USB_ENDPOINT_XFER_INT,
+	.wMaxPacketSize =       cpu_to_le16(NCM_STATUS_BYTECOUNT),
+	.bInterval =            USB_MS_TO_HS_INTERVAL(NCM_STATUS_INTERVAL_MS),
+};
+
+static struct usb_endpoint_descriptor hs_ncm_in_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_IN,
+	.bmAttributes =         USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize =       cpu_to_le16(512),
+};
+
+static struct usb_endpoint_descriptor hs_ncm_out_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_OUT,
+	.bmAttributes =         USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize =       cpu_to_le16(512),
+};
+
+static struct usb_descriptor_header *ncm_hs_function[] = {
+	(struct usb_descriptor_header *) &ncm_iad_desc,
+	/* CDC NCM control descriptors */
+	(struct usb_descriptor_header *) &ncm_control_intf,
+	(struct usb_descriptor_header *) &ncm_header_desc,
+	(struct usb_descriptor_header *) &ncm_union_desc,
+	(struct usb_descriptor_header *) &ecm_desc,
+	(struct usb_descriptor_header *) &ncm_desc,
+	(struct usb_descriptor_header *) &hs_ncm_notify_desc,
+	/* data interface, altsettings 0 and 1 */
+	(struct usb_descriptor_header *) &ncm_data_nop_intf,
+	(struct usb_descriptor_header *) &ncm_data_intf,
+	(struct usb_descriptor_header *) &hs_ncm_in_desc,
+	(struct usb_descriptor_header *) &hs_ncm_out_desc,
+	NULL,
+};
+
+
+/* SuperSpeed support */
+
+static struct usb_endpoint_descriptor ss_ncm_notify_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_IN,
+	.bmAttributes =         USB_ENDPOINT_XFER_INT,
+	.wMaxPacketSize =       cpu_to_le16(NCM_STATUS_BYTECOUNT),
+	.bInterval =            USB_MS_TO_HS_INTERVAL(NCM_STATUS_INTERVAL_MS)
+};
+
+static struct usb_ss_ep_comp_descriptor ss_ncm_notify_comp_desc = {
+	.bLength =          sizeof(ss_ncm_notify_comp_desc),
+	.bDescriptorType =      USB_DT_SS_ENDPOINT_COMP,
+
+	/* the following 3 values can be tweaked if necessary */
+	/*.bMaxBurst =         0, */
+	/*.bmAttributes =      0, */
+	.wBytesPerInterval =    cpu_to_le16(NCM_STATUS_BYTECOUNT),
+};
+
+static struct usb_endpoint_descriptor ss_ncm_in_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_IN,
+	.bmAttributes =         USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize =       cpu_to_le16(1024),
+};
+
+static struct usb_endpoint_descriptor ss_ncm_out_desc = {
+	.bLength =              USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType =      USB_DT_ENDPOINT,
+
+	.bEndpointAddress =     USB_DIR_OUT,
+	.bmAttributes =         USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize =       cpu_to_le16(1024),
+};
+
+static struct usb_ss_ep_comp_descriptor ss_ncm_bulk_comp_desc = {
+	.bLength =          sizeof(ss_ncm_bulk_comp_desc),
+	.bDescriptorType =      USB_DT_SS_ENDPOINT_COMP,
+
+	/* the following 2 values can be tweaked if necessary */
+	.bMaxBurst = 15,
+	/*.bmAttributes =      0, */
+};
+
+static struct usb_descriptor_header *ncm_ss_function[] = {
+	(struct usb_descriptor_header *) &ncm_iad_desc,
+	/* CDC NCM control descriptors */
+	(struct usb_descriptor_header *) &ncm_control_intf,
+	(struct usb_descriptor_header *) &ncm_header_desc,
+	(struct usb_descriptor_header *) &ncm_union_desc,
+	(struct usb_descriptor_header *) &ecm_desc,
+	(struct usb_descriptor_header *) &ncm_desc,
+	(struct usb_descriptor_header *) &ss_ncm_notify_desc,
+	(struct usb_descriptor_header *) &ss_ncm_notify_comp_desc,
+	/* data interface, altsettings 0 and 1 */
+	(struct usb_descriptor_header *) &ncm_data_nop_intf,
+	(struct usb_descriptor_header *) &ncm_data_intf,
+	(struct usb_descriptor_header *) &ss_ncm_in_desc,
+	(struct usb_descriptor_header *) &ss_ncm_bulk_comp_desc,
+	(struct usb_descriptor_header *) &ss_ncm_out_desc,
+	(struct usb_descriptor_header *) &ss_ncm_bulk_comp_desc,
+	NULL,
+};
+
+/* string descriptors: */
+
+#define STRING_CTRL_IDX		0
+#define STRING_MAC_IDX		1
+#define STRING_DATA_IDX		2
+#define STRING_IAD_IDX		3
+
+static struct usb_string ncm_string_defs[] = {
+	[STRING_CTRL_IDX].s = "CDC Network Control Model (NCM)",
+	[STRING_MAC_IDX].s = "",
+	[STRING_DATA_IDX].s = "CDC Network Data",
+	[STRING_IAD_IDX].s = "CDC NCM",
+	{  } /* end of list */
+};
+
+static struct usb_gadget_strings ncm_string_table = {
+	.language =             0x0409, /* en-us */
+	.strings =              ncm_string_defs,
+};
+
+static struct usb_gadget_strings *ncm_strings[] = {
+	&ncm_string_table,
+	NULL,
+};
+
 /* qdss device descriptor */
 
 static struct usb_interface_descriptor qdss_gsi_data_intf_desc = {
@@ -1429,93 +1748,6 @@ static struct usb_gadget_strings qdss_gsi_string_table = {
 
 static struct usb_gadget_strings *qdss_gsi_strings[] = {
 	&qdss_gsi_string_table,
-	NULL,
-};
-
-/* gps device descriptor */
-static struct usb_interface_descriptor gps_interface_desc = {
-	.bLength =		USB_DT_INTERFACE_SIZE,
-	.bDescriptorType =	USB_DT_INTERFACE,
-	.bNumEndpoints =	1,
-	.bInterfaceClass =	USB_CLASS_VENDOR_SPEC,
-	.bInterfaceSubClass =	USB_CLASS_VENDOR_SPEC,
-	.bInterfaceProtocol =	USB_CLASS_VENDOR_SPEC,
-	/* .iInterface = DYNAMIC */
-};
-
-/* Full speed support */
-static struct usb_endpoint_descriptor gps_fs_notify_desc = {
-	.bLength =		USB_DT_ENDPOINT_SIZE,
-	.bDescriptorType =	USB_DT_ENDPOINT,
-	.bEndpointAddress =	USB_DIR_IN,
-	.bmAttributes =		USB_ENDPOINT_XFER_INT,
-	.wMaxPacketSize =	cpu_to_le16(GPS_MAX_NOTIFY_SIZE),
-	.bInterval =		1 << LOG2_STATUS_INTERVAL_MSEC,
-};
-
-static struct usb_descriptor_header *gps_fs_function[] = {
-	(struct usb_descriptor_header *) &gps_interface_desc,
-	(struct usb_descriptor_header *) &gps_fs_notify_desc,
-	NULL,
-};
-
-/* High speed support */
-static struct usb_endpoint_descriptor gps_hs_notify_desc  = {
-	.bLength =		USB_DT_ENDPOINT_SIZE,
-	.bDescriptorType =	USB_DT_ENDPOINT,
-	.bEndpointAddress =	USB_DIR_IN,
-	.bmAttributes =		USB_ENDPOINT_XFER_INT,
-	.wMaxPacketSize =	cpu_to_le16(GPS_MAX_NOTIFY_SIZE),
-	.bInterval =		LOG2_STATUS_INTERVAL_MSEC + 4,
-};
-
-static struct usb_descriptor_header *gps_hs_function[] = {
-	(struct usb_descriptor_header *) &gps_interface_desc,
-	(struct usb_descriptor_header *) &gps_hs_notify_desc,
-	NULL,
-};
-
-/* Super speed support */
-static struct usb_endpoint_descriptor gps_ss_notify_desc  = {
-	.bLength =		USB_DT_ENDPOINT_SIZE,
-	.bDescriptorType =	USB_DT_ENDPOINT,
-	.bEndpointAddress =	USB_DIR_IN,
-	.bmAttributes =		USB_ENDPOINT_XFER_INT,
-	.wMaxPacketSize =	cpu_to_le16(GPS_MAX_NOTIFY_SIZE),
-	.bInterval =		LOG2_STATUS_INTERVAL_MSEC + 4,
-};
-
-static struct usb_ss_ep_comp_descriptor gps_ss_notify_comp_desc = {
-	.bLength =		sizeof(gps_ss_notify_comp_desc),
-	.bDescriptorType =	USB_DT_SS_ENDPOINT_COMP,
-
-	/* the following 3 values can be tweaked if necessary */
-	/* .bMaxBurst =		0, */
-	/* .bmAttributes =	0, */
-	.wBytesPerInterval =	cpu_to_le16(GPS_MAX_NOTIFY_SIZE),
-};
-
-static struct usb_descriptor_header *gps_ss_function[] = {
-	(struct usb_descriptor_header *) &gps_interface_desc,
-	(struct usb_descriptor_header *) &gps_ss_notify_desc,
-	(struct usb_descriptor_header *) &gps_ss_notify_comp_desc,
-	NULL,
-};
-
-/* String descriptors */
-
-static struct usb_string gps_string_defs[] = {
-	[0].s = "GPS",
-	{  } /* end of list */
-};
-
-static struct usb_gadget_strings gps_string_table = {
-	.language =		0x0409,	/* en-us */
-	.strings =		gps_string_defs,
-};
-
-static struct usb_gadget_strings *gps_strings[] = {
-	&gps_string_table,
 	NULL,
 };
 #endif

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2019-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/of.h>
@@ -26,6 +27,7 @@
 #include "ope_dev_intf.h"
 #include "ope_bus_wr.h"
 #include "cam_cdm_util.h"
+#include "cam_mem_mgr_api.h"
 
 static struct ope_bus_wr *wr_info;
 
@@ -193,6 +195,7 @@ static uint32_t *cam_ope_bus_wr_update(struct ope_hw *ope_hw_info,
 	struct ope_bus_wr_io_port_cdm_batch *io_port_cdm_batch;
 	struct ope_bus_wr_io_port_cdm_info *io_port_cdm;
 	struct cam_cdm_utils_ops *cdm_ops;
+	uint32_t write_len;
 
 
 	if (ctx_id < 0 || !prepare) {
@@ -321,12 +324,22 @@ static uint32_t *cam_ope_bus_wr_update(struct ope_hw *ope_hw_info,
 			header_size = cdm_ops->cdm_get_cmd_header_size(
 				CAM_CDM_CMD_REG_RANDOM);
 			idx = io_port_cdm->num_s_cmd_bufs[l];
+			if (idx >= MAX_WR_CLIENTS) {
+				CAM_ERR(CAM_OPE,
+					"s_cdm_info overflow: plane %d stripe %d idx %u >= MAX_WR_CLIENTS %d",
+					k, l, idx, MAX_WR_CLIENTS);
+				return NULL;
+			}
 			io_port_cdm->s_cdm_info[l][idx].len =
 				sizeof(temp) * (count + header_size);
 			io_port_cdm->s_cdm_info[l][idx].offset =
 				prepare->kmd_buf_offset;
 			io_port_cdm->s_cdm_info[l][idx].addr = kmd_buf;
 			io_port_cdm->num_s_cmd_bufs[l]++;
+			write_len = (count + header_size) * sizeof(uint32_t);
+			if (cam_ope_validate_kmd_space(ope_request->ope_kmd_buf.size,
+						prepare->kmd_buf_offset, write_len))
+				return NULL;
 
 			kmd_buf = cdm_ops->cdm_write_regrandom(
 				kmd_buf, count/2, temp_reg);
@@ -651,7 +664,7 @@ static int cam_ope_bus_wr_probe(struct ope_hw *ope_hw_info,
 		CAM_ERR(CAM_OPE, "Invalid ope_hw_info");
 		return -EINVAL;
 	}
-	wr_info = kzalloc(sizeof(struct ope_bus_wr), GFP_KERNEL);
+	wr_info = CAM_MEM_ZALLOC(sizeof(struct ope_bus_wr), GFP_KERNEL);
 	if (!wr_info) {
 		CAM_ERR(CAM_OPE, "Out of memory");
 		return -ENOMEM;

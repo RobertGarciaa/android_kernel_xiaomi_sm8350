@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/kernel.h>
+#include <linux/circ_buf.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/interrupt.h>
@@ -24,7 +26,8 @@
 #include <linux/clk.h>
 #include <linux/workqueue.h>
 #include <linux/power_supply.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/delay.h>
 
 #define EUD_ENABLE_CMD 1
 #define EUD_DISABLE_CMD 0
@@ -43,6 +46,8 @@
 #define EUD_REG_CHGR_INT_CLR	0x0084
 #define EUD_REG_CSR_EUD_EN	0x1014
 #define EUD_REG_SW_ATTACH_DET	0x1018
+#define EUD_REG_UTMI_DELAY_LSB	0x1030
+#define EUD_REG_UTMI_DELAY_MSB	0x1034
 
 #define EUD_INT_RX		BIT(0)
 #define EUD_INT_TX		BIT(1)
@@ -57,6 +62,10 @@
 #define EUD_CONSOLE		NULL
 #define UART_ID			0x90
 #define MAX_FIFO_SIZE		14
+#define EUD_UTMI_DELAY_MASK	0xff
+#define EUD_UTMI_DELAY_MIN	28
+
+#define PORT_EUD_UART		300
 
 #define EUD_TCSR_ENABLE_BIT	BIT(0)
 
@@ -65,7 +74,6 @@ struct eud_chip {
 	int				eud_irq;
 	unsigned int			extcon_id;
 	unsigned int			int_status;
-	unsigned int			int_mask;
 	bool				usb_attach;
 	bool				chgr_enable;
 	void __iomem			*eud_reg_base;
@@ -77,11 +85,16 @@ struct eud_chip {
 	bool				need_phy_clk_vote;
 	phys_addr_t			eud_mode_mgr2_phys_base;
 	struct clk			*eud_ahb2phy_clk;
+	struct clk			*eud_clkref_clk;
+	bool				eud_clkref_enabled;
+	bool				eud_enabled;
+	u16				utmi_switch_delay;
 };
 
 static const unsigned int eud_extcon_cable[] = {
 	EXTCON_USB,
 	EXTCON_CHG_USB_SDP,
+	EXTCON_JIG,
 	EXTCON_NONE,
 };
 
@@ -89,11 +102,35 @@ static int enable = EUD_DISABLE_CMD;
 static bool eud_ready;
 static struct platform_device *eud_private;
 
+static int msm_eud_clkref_en(struct eud_chip *chip, bool enable)
+{
+	int ret = 0;
+
+	if (chip->eud_clkref_enabled == enable)
+		return 0;
+
+	if (enable) {
+		/* Vote for EUD USB reference clk, needed to keep QREF enabled */
+		ret = clk_prepare_enable(chip->eud_clkref_clk);
+		if (ret) {
+			dev_err(chip->dev,
+				"Failed to enable eud_clkref_clk\n");
+			return ret;
+		}
+	} else {
+		clk_disable_unprepare(chip->eud_clkref_clk);
+	}
+
+	chip->eud_clkref_enabled = enable;
+
+	return 0;
+}
+
 static inline void msm_eud_enable_irqs(struct eud_chip *chip)
 {
 	/* Enable vbus, chgr & safe mode warning interrupts */
 	writel_relaxed(EUD_INT_VBUS | EUD_INT_CHGR | EUD_INT_SAFE_MODE,
-			chip->eud_reg_base + chip->int_mask);
+			chip->eud_reg_base + EUD_REG_INT1_EN_MASK);
 }
 
 static int msm_eud_hw_is_enabled(struct platform_device *pdev)
@@ -117,6 +154,20 @@ static int msm_eud_hw_is_enabled(struct platform_device *pdev)
 	return readl_relaxed(chip->eud_reg_base + EUD_REG_CSR_EUD_EN) & BIT(0);
 }
 
+static int set_eud_utmi_switch_delay(struct eud_chip *chip)
+{
+	u8 val;
+
+	if (chip->utmi_switch_delay) {
+		val = (chip->utmi_switch_delay >> 8) & EUD_UTMI_DELAY_MASK;
+		writew_relaxed(val, chip->eud_reg_base + EUD_REG_UTMI_DELAY_MSB);
+		val = chip->utmi_switch_delay & EUD_UTMI_DELAY_MASK;
+		writew_relaxed(val, chip->eud_reg_base + EUD_REG_UTMI_DELAY_LSB);
+	}
+
+	return 0;
+}
+
 static int check_eud_mode_mgr2(struct eud_chip *chip)
 {
 	u32 val;
@@ -130,6 +181,22 @@ static void enable_eud(struct platform_device *pdev)
 	struct eud_chip *priv = platform_get_drvdata(pdev);
 	int ret;
 
+	/* No need to notify USB and modify EUD CSR if already enabled */
+	if (priv->eud_enabled)
+		return;
+
+	/*
+	 * Set the default cable state to usb connect and charger
+	 * enable
+	 */
+	extcon_set_state_sync(priv->extcon, EXTCON_USB, true);
+	/* indicate that the eud enable is due to the module param */
+	extcon_set_state(priv->extcon, EXTCON_JIG, false);
+	/* perform spoof disconnect as recommended */
+	extcon_set_state_sync(priv->extcon, EXTCON_USB, false);
+
+	msm_eud_clkref_en(priv, true);
+	set_eud_utmi_switch_delay(priv);
 	/* write into CSR to enable EUD */
 	writel_relaxed(BIT(0), priv->eud_reg_base + EUD_REG_CSR_EUD_EN);
 
@@ -147,12 +214,11 @@ static void enable_eud(struct platform_device *pdev)
 	/* Ensure Register Writes Complete */
 	wmb();
 
-	/*
-	 * Set the default cable state to usb connect and charger
-	 * enable
-	 */
+	usleep_range(50, 100);
+	/* perform spoof connect as recommended */
 	extcon_set_state_sync(priv->extcon, EXTCON_USB, true);
 	extcon_set_state_sync(priv->extcon, EXTCON_CHG_USB_SDP, true);
+	priv->eud_enabled = true;
 
 	dev_dbg(&pdev->dev, "%s: EUD is Enabled\n", __func__);
 }
@@ -161,6 +227,15 @@ static void disable_eud(struct platform_device *pdev)
 {
 	struct eud_chip *priv = platform_get_drvdata(pdev);
 	int ret;
+
+	if (!priv->eud_enabled)
+		return;
+
+	/* indicate that the eud enable is due to the module param */
+	extcon_set_state(priv->extcon, EXTCON_JIG, false);
+
+	/* perform spoof disconnect as recommended */
+	extcon_set_state_sync(priv->extcon, EXTCON_USB, false);
 
 	/* write into CSR to disable EUD */
 	writel_relaxed(0, priv->eud_reg_base + EUD_REG_CSR_EUD_EN);
@@ -173,6 +248,13 @@ static void disable_eud(struct platform_device *pdev)
 			dev_err(&pdev->dev,
 			"qcom_scm_io_write failed with rc:%d\n", ret);
 	}
+
+	msm_eud_clkref_en(priv, false);
+
+	usleep_range(50, 100);
+	/* perform spoof connect as recommended */
+	extcon_set_state_sync(priv->extcon, EXTCON_USB, true);
+	priv->eud_enabled = false;
 
 	dev_dbg(&pdev->dev, "%s: EUD Disabled!\n", __func__);
 }
@@ -226,10 +308,11 @@ static void eud_event_notifier(struct work_struct *eud_work)
 					eud_work);
 	union power_supply_propval pval;
 
-	if (chip->int_status == EUD_INT_VBUS)
+	if (chip->int_status == EUD_INT_VBUS) {
+		extcon_set_state(chip->extcon, EXTCON_JIG, true);
 		extcon_set_state_sync(chip->extcon, chip->extcon_id,
 					chip->usb_attach);
-	else if (chip->int_status == EUD_INT_CHGR) {
+	} else if (chip->int_status == EUD_INT_CHGR) {
 		if (is_usb_psy_available(chip)) {
 			int ret;
 
@@ -336,7 +419,7 @@ static unsigned int eud_get_mctrl(struct uart_port *port)
 }
 
 static void eud_set_termios(struct uart_port *port, struct ktermios *new,
-				struct ktermios *old)
+				const struct ktermios *old)
 {
 	/* Nothing to do here, but to satisfy the serial core */
 }
@@ -344,7 +427,7 @@ static void eud_set_termios(struct uart_port *port, struct ktermios *new,
 static void eud_stop_tx(struct uart_port *port)
 {
 	/* Disable Tx interrupt */
-	writel_relaxed(~EUD_INT_TX, port->membase + EUD_REG_INT_STATUS_1);
+	writel_relaxed((__force u32)~EUD_INT_TX, port->membase + EUD_REG_INT_STATUS_1);
 	/* Ensure Register Writes Complete */
 	wmb();
 }
@@ -360,7 +443,7 @@ static void eud_start_tx(struct uart_port *port)
 static void eud_stop_rx(struct uart_port *port)
 {
 	/* Disable Rx interrupt */
-	writel_relaxed(~EUD_INT_RX, port->membase + EUD_REG_INT_STATUS_1);
+	writel_relaxed((__force u32)~EUD_INT_RX, port->membase + EUD_REG_INT_STATUS_1);
 	/* Ensure Register Writes Complete */
 	wmb();
 }
@@ -377,7 +460,7 @@ static int eud_startup(struct uart_port *port)
 static void eud_shutdown(struct uart_port *port)
 {
 	/* Disable both Tx & Rx interrupts */
-	writel_relaxed(~EUD_INT_TX | ~EUD_INT_RX,
+	writel_relaxed((__force u32)(~EUD_INT_TX | ~EUD_INT_RX),
 			port->membase + EUD_REG_INT_STATUS_1);
 	/* Ensure Register Writes Complete */
 	wmb();
@@ -403,7 +486,7 @@ static void eud_config_port(struct uart_port *port, int flags)
 {
 	/* set port type, clear Tx and Rx interrupts */
 	port->type = PORT_EUD_UART;
-	writel_relaxed(~EUD_INT_TX | ~EUD_INT_RX,
+	writel_relaxed((__force u32)(~EUD_INT_TX | ~EUD_INT_RX),
 			port->membase + EUD_REG_INT_STATUS_1);
 	/* Ensure Register Writes Complete */
 	wmb();
@@ -476,7 +559,7 @@ static void eud_uart_rx(struct eud_chip *chip)
 static void eud_uart_tx(struct eud_chip *chip)
 {
 	struct uart_port *port = &chip->port;
-	struct circ_buf *xmit = &port->state->xmit;
+	struct tty_port *tport = &port->state->port;
 	unsigned int len;
 	u32 reg;
 
@@ -488,15 +571,16 @@ static void eud_uart_tx(struct eud_chip *chip)
 	}
 	/* Write to Tx Len & Data registers */
 	spin_lock(&port->lock);
-	len = uart_circ_chars_pending(xmit);
+	len = kfifo_len(&tport->xmit_fifo);
 	if (len > 0) {
 		if (len > port->fifosize)
 			len = port->fifosize;
 		while (len--) {
-			writel_relaxed(xmit->buf[xmit->tail],
-			       port->membase + EUD_REG_COM_TX_DAT);
-			xmit->tail = (xmit->tail + 1) & (UART_XMIT_SIZE - 1);
-			port->icount.tx++;
+			unsigned char c;
+
+			if (!uart_fifo_get(port, &c))
+				break;
+			writel_relaxed(c, port->membase + EUD_REG_COM_TX_DAT);
 		}
 	}
 	spin_unlock(&port->lock);
@@ -507,7 +591,7 @@ static irqreturn_t handle_eud_irq(int irq, void *data)
 	struct eud_chip *chip = data;
 	u8 reg;
 	u32 int_mask_en1 = readl_relaxed(chip->eud_reg_base +
-					chip->int_mask);
+					EUD_REG_INT1_EN_MASK);
 
 	/* read status register and find out which interrupt triggered */
 	reg = readb_relaxed(chip->eud_reg_base + EUD_REG_INT_STATUS_1);
@@ -653,12 +737,26 @@ static int msm_eud_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	chip->eud_clkref_clk = devm_clk_get(&pdev->dev, "eud_clkref_clk");
+	if (IS_ERR(chip->eud_clkref_clk))
+		chip->eud_clkref_clk = NULL;
+
 	ret = devm_request_irq(&pdev->dev, chip->eud_irq, handle_eud_irq,
 				IRQF_TRIGGER_HIGH, "eud_irq", chip);
 	if (ret) {
 		dev_err(chip->dev, "request failed for eud irq\n");
 		goto error;
 	}
+
+	ret = of_property_read_u16(pdev->dev.of_node, "qcom,eud-utmi-delay",
+					&chip->utmi_switch_delay);
+	if (ret || (chip->utmi_switch_delay < EUD_UTMI_DELAY_MIN))
+		/*
+		 * Leave default POR value if not defined.  According to
+		 * EUD team, a zero value written to the UTMI SWITCH delay
+		 * register is not valid.  Requires a minimum value of 28.
+		 */
+		chip->utmi_switch_delay = 0;
 
 	device_init_wakeup(&pdev->dev, true);
 	enable_irq_wake(chip->eud_irq);
@@ -706,11 +804,6 @@ static int msm_eud_probe(struct platform_device *pdev)
 	if (chip->secure_eud_en && check_eud_mode_mgr2(chip))
 		enable = 1;
 
-	ret = of_property_read_u32(pdev->dev.of_node, "interrupt-mask",
-			&chip->int_mask);
-	if (ret)
-		chip->int_mask = EUD_REG_INT1_EN_MASK;
-
 	ret = uart_add_one_port(&eud_uart_driver, port);
 	if (ret) {
 		dev_err(chip->dev, "failed to add uart port!\n");
@@ -722,6 +815,15 @@ static int msm_eud_probe(struct platform_device *pdev)
 
 	/* Proceed enable other EUD elements if bootloader has enabled it */
 	if (msm_eud_hw_is_enabled(pdev)) {
+		/*
+		 * UEFI USB driver should have already enabled this clock, but
+		 * enable it here as well, so the clk driver can track the use
+		 * count if we disable EUD from the module param.
+		 */
+		msm_eud_clkref_en(chip, true);
+
+		set_eud_utmi_switch_delay(chip);
+
 		msm_eud_enable_irqs(chip);
 
 		/*
@@ -740,6 +842,7 @@ static int msm_eud_probe(struct platform_device *pdev)
 				"Failed to set EXTCON_CHG_USB_SDP (%d)\n", ret);
 
 		enable = EUD_ENABLE_CMD;
+		chip->eud_enabled = true;
 	}
 
 	return 0;
@@ -751,7 +854,7 @@ error:
 	return ret;
 }
 
-static int msm_eud_remove(struct platform_device *pdev)
+static void msm_eud_remove(struct platform_device *pdev)
 {
 	struct eud_chip *chip = platform_get_drvdata(pdev);
 	struct uart_port *port = &chip->port;
@@ -763,8 +866,6 @@ static int msm_eud_remove(struct platform_device *pdev)
 	device_init_wakeup(chip->dev, false);
 	if (chip->need_phy_clk_vote)
 		clk_disable_unprepare(chip->eud_ahb2phy_clk);
-
-	return 0;
 }
 
 static const struct of_device_id msm_eud_dt_match[] = {
@@ -818,4 +919,4 @@ static void __exit msm_eud_exit(void)
 module_exit(msm_eud_exit);
 
 MODULE_DESCRIPTION("QTI EUD driver");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

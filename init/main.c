@@ -13,6 +13,7 @@
 #define DEBUG		/* Enable initcall_debug */
 
 #include <linux/types.h>
+#include <linux/export.h>
 #include <linux/extable.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
@@ -25,14 +26,17 @@
 #include <linux/delay.h>
 #include <linux/ioport.h>
 #include <linux/init.h>
+#include <linux/k61-stop.h>
 #include <linux/initrd.h>
 #include <linux/memblock.h>
 #include <linux/acpi.h>
+#include <linux/bootconfig.h>
 #include <linux/console.h>
 #include <linux/nmi.h>
 #include <linux/percpu.h>
 #include <linux/kmod.h>
 #include <linux/kprobes.h>
+#include <linux/kmsan.h>
 #include <linux/vmalloc.h>
 #include <linux/kernel_stat.h>
 #include <linux/start_kernel.h>
@@ -41,13 +45,15 @@
 #include <linux/profile.h>
 #include <linux/kfence.h>
 #include <linux/rcupdate.h>
+#include <linux/srcu.h>
 #include <linux/moduleparam.h>
 #include <linux/kallsyms.h>
+#include <linux/buildid.h>
 #include <linux/writeback.h>
 #include <linux/cpu.h>
 #include <linux/cpuset.h>
+#include <linux/memcontrol.h>
 #include <linux/cgroup.h>
-#include <linux/efi.h>
 #include <linux/tick.h>
 #include <linux/sched/isolation.h>
 #include <linux/interrupt.h>
@@ -58,14 +64,13 @@
 #include <linux/rmap.h>
 #include <linux/mempolicy.h>
 #include <linux/key.h>
-#include <linux/buffer_head.h>
-#include <linux/page_ext.h>
 #include <linux/debug_locks.h>
 #include <linux/debugobjects.h>
 #include <linux/lockdep.h>
 #include <linux/kmemleak.h>
+#include <linux/padata.h>
 #include <linux/pid_namespace.h>
-#include <linux/device.h>
+#include <linux/device/driver.h>
 #include <linux/kthread.h>
 #include <linux/sched.h>
 #include <linux/sched/init.h>
@@ -74,19 +79,18 @@
 #include <linux/kgdb.h>
 #include <linux/ftrace.h>
 #include <linux/async.h>
-#include <linux/sfi.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/perf_event.h>
 #include <linux/ptrace.h>
 #include <linux/pti.h>
 #include <linux/blkdev.h>
-#include <linux/elevator.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 #include <linux/context_tracking.h>
 #include <linux/random.h>
+#include <linux/moduleloader.h>
 #include <linux/list.h>
 #include <linux/integrity.h>
 #include <linux/proc_ns.h>
@@ -94,6 +98,15 @@
 #include <linux/cache.h>
 #include <linux/rodata_test.h>
 #include <linux/jump_label.h>
+#include <linux/kcsan.h>
+#include <linux/init_syscalls.h>
+#include <linux/stackdepot.h>
+#include <linux/randomize_kstack.h>
+#include <linux/pidfs.h>
+#include <linux/ptdump.h>
+#include <linux/time_namespace.h>
+#include <linux/unaligned.h>
+#include <net/net_namespace.h>
 
 #include <asm/io.h>
 #include <asm/setup.h>
@@ -103,14 +116,9 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/initcall.h>
 
-#ifdef CONFIG_QGKI_MSM_BOOT_TIME_MARKER
-#include <soc/qcom/boot_stats.h>
-#endif
+#include <kunit/test.h>
 
 static int kernel_init(void *);
-
-extern void init_IRQ(void);
-extern void radix_tree_init(void);
 
 /*
  * Debug helper: via this flag we know that we are in 'early bootup code'
@@ -130,21 +138,32 @@ EXPORT_SYMBOL(system_state);
 #define MAX_INIT_ARGS CONFIG_INIT_ENV_ARG_LIMIT
 #define MAX_INIT_ENVS CONFIG_INIT_ENV_ARG_LIMIT
 
-extern void time_init(void);
 /* Default late time init is NULL. archs can override this later. */
 void (*__initdata late_time_init)(void);
 
 /* Untouched command line saved by arch-specific code. */
 char __initdata boot_command_line[COMMAND_LINE_SIZE];
 /* Untouched saved command line (eg. for /proc) */
-char *saved_command_line;
+char *saved_command_line __ro_after_init;
+unsigned int saved_command_line_len __ro_after_init;
 /* Command line for parameter parsing */
 static char *static_command_line;
-/* Command line for per-initcall parameter parsing */
-static char *initcall_command_line;
+/* Untouched extra command line */
+static char *extra_command_line;
+/* Extra init arguments */
+static char *extra_init_args;
+
+#ifdef CONFIG_BOOT_CONFIG
+/* Is bootconfig on command line? */
+static bool bootconfig_found;
+static size_t initargs_offs;
+#else
+# define bootconfig_found false
+# define initargs_offs 0
+#endif
 
 static char *execute_command;
-static char *ramdisk_execute_command;
+static char *ramdisk_execute_command = "/init";
 
 /*
  * Used to generate warnings if static_key manipulation functions are used
@@ -176,8 +195,6 @@ __setup("reset_devices", set_reset_devices);
 static const char *argv_init[MAX_INIT_ARGS+2] = { "init", NULL, };
 const char *envp_init[MAX_INIT_ENVS+2] = { "HOME=/", "TERM=linux", NULL, };
 static const char *panic_later, *panic_param;
-
-extern const struct obs_kernel_param __setup_start[], __setup_end[];
 
 static bool __init obsolete_checksetup(char *line)
 {
@@ -249,9 +266,204 @@ static int __init loglevel(char *str)
 
 early_param("loglevel", loglevel);
 
-/* Change NUL term back to "=", to make "param" the whole string. */
-static int __init repair_env_string(char *param, char *val,
+#ifdef CONFIG_BLK_DEV_INITRD
+static void * __init get_boot_config_from_initrd(size_t *_size)
+{
+	u32 size, csum;
+	char *data;
+	u8 *hdr;
+	int i;
+
+	if (!initrd_end || initrd_end < initrd_start ||
+	    initrd_end - initrd_start < BOOTCONFIG_MAGIC_LEN + 8)
+		return NULL;
+
+	data = (char *)initrd_end - BOOTCONFIG_MAGIC_LEN;
+	/*
+	 * Since Grub may align the size of initrd to 4, we must
+	 * check the preceding 3 bytes as well.
+	 */
+	for (i = 0; i < 4; i++) {
+		if (!memcmp(data, BOOTCONFIG_MAGIC, BOOTCONFIG_MAGIC_LEN))
+			goto found;
+		data--;
+	}
+	return NULL;
+
+found:
+	hdr = (u8 *)(data - 8);
+	if ((unsigned long)hdr < initrd_start)
+		return NULL;
+
+	size = get_unaligned_le32(hdr);
+	csum = get_unaligned_le32(hdr + 4);
+
+	if (size > XBC_DATA_MAX) {
+		pr_err("bootconfig size %u is greater than max size %d\n",
+			size, XBC_DATA_MAX);
+		return NULL;
+	}
+
+	if (size > ((unsigned long)hdr - initrd_start)) {
+		pr_err("bootconfig size %u is greater than initrd size %lu\n",
+			size, initrd_end - initrd_start);
+		return NULL;
+	}
+
+	data = ((void *)hdr) - size;
+
+	if (xbc_calc_checksum(data, size) != csum) {
+		pr_err("bootconfig checksum failed\n");
+		return NULL;
+	}
+
+	/* Remove bootconfig from initramfs/initrd */
+	initrd_end = (unsigned long)data;
+	if (_size)
+		*_size = size;
+
+	return data;
+}
+#else
+static void * __init get_boot_config_from_initrd(size_t *_size)
+{
+	return NULL;
+}
+#endif
+
+#ifdef CONFIG_BOOT_CONFIG
+
+/* Make an extra command line under given key word */
+static char * __init xbc_make_cmdline(const char *key)
+{
+	struct xbc_node *root;
+	char *new_cmdline;
+	int ret, len = 0;
+
+	root = xbc_find_node(key);
+	if (!root)
+		return NULL;
+
+	/* Count required buffer size */
+	len = xbc_snprint_cmdline(NULL, 0, root);
+	if (len <= 0)
+		return NULL;
+
+	new_cmdline = memblock_alloc(len + 1, SMP_CACHE_BYTES);
+	if (!new_cmdline) {
+		pr_err("Failed to allocate memory for extra kernel cmdline.\n");
+		return NULL;
+	}
+
+	ret = xbc_snprint_cmdline(new_cmdline, len + 1, root);
+	if (ret < 0 || ret > len) {
+		pr_err("Failed to print extra kernel cmdline.\n");
+		memblock_free(new_cmdline, len + 1);
+		return NULL;
+	}
+
+	return new_cmdline;
+}
+
+static int __init bootconfig_params(char *param, char *val,
 				    const char *unused, void *arg)
+{
+	if (strcmp(param, "bootconfig") == 0) {
+		bootconfig_found = true;
+	}
+	return 0;
+}
+
+static int __init warn_bootconfig(char *str)
+{
+	/* The 'bootconfig' has been handled by bootconfig_params(). */
+	return 0;
+}
+
+static void __init setup_boot_config(void)
+{
+	static char tmp_cmdline[COMMAND_LINE_SIZE] __initdata;
+	const char *msg, *data;
+	int pos, ret;
+	size_t size;
+	char *err;
+
+	/* Cut out the bootconfig data even if we have no bootconfig option */
+	data = get_boot_config_from_initrd(&size);
+	/* If there is no bootconfig in initrd, try embedded one. */
+	if (!data)
+		data = xbc_get_embedded_bootconfig(&size);
+
+	strscpy(tmp_cmdline, boot_command_line, COMMAND_LINE_SIZE);
+	err = parse_args("bootconfig", tmp_cmdline, NULL, 0, 0, 0, NULL,
+			 bootconfig_params);
+
+	if (IS_ERR(err) || !(bootconfig_found || IS_ENABLED(CONFIG_BOOT_CONFIG_FORCE)))
+		return;
+
+	/* parse_args() stops at the next param of '--' and returns an address */
+	if (err)
+		initargs_offs = err - tmp_cmdline;
+
+	if (!data) {
+		/* If user intended to use bootconfig, show an error level message */
+		if (bootconfig_found)
+			pr_err("'bootconfig' found on command line, but no bootconfig found\n");
+		else
+			pr_info("No bootconfig data provided, so skipping bootconfig");
+		return;
+	}
+
+	ret = xbc_init(data, size, &msg, &pos);
+	if (ret < 0) {
+		if (pos < 0)
+			pr_err("Failed to init bootconfig: %s.\n", msg);
+		else
+			pr_err("Failed to parse bootconfig: %s at %d.\n",
+				msg, pos);
+	} else {
+		xbc_get_info(&ret, NULL);
+		pr_info("Load bootconfig: %ld bytes %d nodes\n", (long)size, ret);
+		/* keys starting with "kernel." are passed via cmdline */
+		extra_command_line = xbc_make_cmdline("kernel");
+		/* Also, "init." keys are init arguments */
+		extra_init_args = xbc_make_cmdline("init");
+	}
+	return;
+}
+
+static void __init exit_boot_config(void)
+{
+	xbc_exit();
+}
+
+#else	/* !CONFIG_BOOT_CONFIG */
+
+static void __init setup_boot_config(void)
+{
+	/* Remove bootconfig data from initrd */
+	get_boot_config_from_initrd(NULL);
+}
+
+static int __init warn_bootconfig(char *str)
+{
+	pr_warn("WARNING: 'bootconfig' found on the kernel command line but CONFIG_BOOT_CONFIG is not set.\n");
+	return 0;
+}
+
+#define exit_boot_config()	do {} while (0)
+
+#endif	/* CONFIG_BOOT_CONFIG */
+
+early_param("bootconfig", warn_bootconfig);
+
+bool __init cmdline_has_extra_options(void)
+{
+	return extra_command_line || extra_init_args;
+}
+
+/* Change NUL term back to "=", to make "param" the whole string. */
+static void __init repair_env_string(char *param, char *val)
 {
 	if (val) {
 		/* param=val or param="val"? */
@@ -260,11 +472,9 @@ static int __init repair_env_string(char *param, char *val,
 		else if (val == param+strlen(param)+2) {
 			val[-2] = '=';
 			memmove(val-1, val, strlen(val)+1);
-			val--;
 		} else
 			BUG();
 	}
-	return 0;
 }
 
 /* Anything after -- gets handed straight to init. */
@@ -276,7 +486,7 @@ static int __init set_init_arg(char *param, char *val,
 	if (panic_later)
 		return 0;
 
-	repair_env_string(param, val, unused, NULL);
+	repair_env_string(param, val);
 
 	for (i = 0; argv_init[i]; i++) {
 		if (i == MAX_INIT_ARGS) {
@@ -296,14 +506,32 @@ static int __init set_init_arg(char *param, char *val,
 static int __init unknown_bootoption(char *param, char *val,
 				     const char *unused, void *arg)
 {
-	repair_env_string(param, val, unused, NULL);
+	size_t len = strlen(param);
+	/*
+	 * Well-known bootloader identifiers:
+	 * 1. LILO/Grub pass "BOOT_IMAGE=...";
+	 * 2. kexec/kdump (kexec-tools) pass "kexec".
+	 */
+	const char *bootloader[] = { "BOOT_IMAGE=", "kexec", NULL };
+
+	/* Handle params aliased to sysctls */
+	if (sysctl_is_alias(param))
+		return 0;
+
+	repair_env_string(param, val);
+
+	/* Handle bootloader identifier */
+	for (int i = 0; bootloader[i]; i++) {
+		if (strstarts(param, bootloader[i]))
+			return 0;
+	}
 
 	/* Handle obsolete-style parameters */
 	if (obsolete_checksetup(param))
 		return 0;
 
 	/* Unused module parameter. */
-	if (strchr(param, '.') && (!val || strchr(param, '.') < val))
+	if (strnchr(param, len, '.'))
 		return 0;
 
 	if (panic_later)
@@ -313,12 +541,12 @@ static int __init unknown_bootoption(char *param, char *val,
 		/* Environment option */
 		unsigned int i;
 		for (i = 0; envp_init[i]; i++) {
+			if (!strncmp(param, envp_init[i], len+1))
+				break;
 			if (i == MAX_INIT_ENVS) {
 				panic_later = "env";
 				panic_param = param;
 			}
-			if (!strncmp(param, envp_init[i], val - param))
-				break;
 		}
 		envp_init[i] = param;
 	} else {
@@ -346,7 +574,7 @@ static int __init init_setup(char *str)
 	 * the shell think it should execute a script with such name.
 	 * So we ignore all arguments entered _before_ init=... [MJ]
 	 */
-	for (i = 1; i < MAX_INIT_ARGS; i++)
+	for (i = 1; i <= MAX_INIT_ARGS; i++)
 		argv_init[i] = NULL;
 	return 1;
 }
@@ -358,14 +586,13 @@ static int __init rdinit_setup(char *str)
 
 	ramdisk_execute_command = str;
 	/* See "auto" comment in init_setup */
-	for (i = 1; i < MAX_INIT_ARGS; i++)
+	for (i = 1; i <= MAX_INIT_ARGS; i++)
 		argv_init[i] = NULL;
 	return 1;
 }
 __setup("rdinit=", rdinit_setup);
 
 #ifndef CONFIG_SMP
-static const unsigned int setup_max_cpus = NR_CPUS;
 static inline void setup_nr_cpu_ids(void) { }
 static inline void smp_prepare_cpus(unsigned int maxcpus) { }
 #endif
@@ -378,22 +605,58 @@ static inline void smp_prepare_cpus(unsigned int maxcpus) { }
  */
 static void __init setup_command_line(char *command_line)
 {
-	size_t len = strlen(boot_command_line) + 1;
+	size_t len, xlen = 0, ilen = 0;
 
-	saved_command_line = memblock_alloc(len, SMP_CACHE_BYTES);
-	if (!saved_command_line)
-		panic("%s: Failed to allocate %zu bytes\n", __func__, len);
+	if (extra_command_line)
+		xlen = strlen(extra_command_line);
+	if (extra_init_args) {
+		extra_init_args = strim(extra_init_args); /* remove trailing space */
+		ilen = strlen(extra_init_args) + 4; /* for " -- " */
+	}
 
-	initcall_command_line =	memblock_alloc(len, SMP_CACHE_BYTES);
-	if (!initcall_command_line)
-		panic("%s: Failed to allocate %zu bytes\n", __func__, len);
+	len = xlen + strlen(boot_command_line) + ilen + 1;
 
-	static_command_line = memblock_alloc(len, SMP_CACHE_BYTES);
-	if (!static_command_line)
-		panic("%s: Failed to allocate %zu bytes\n", __func__, len);
+	saved_command_line = memblock_alloc_or_panic(len, SMP_CACHE_BYTES);
 
-	strcpy(saved_command_line, boot_command_line);
-	strcpy(static_command_line, command_line);
+	len = xlen + strlen(command_line) + 1;
+
+	static_command_line = memblock_alloc_or_panic(len, SMP_CACHE_BYTES);
+
+	if (xlen) {
+		/*
+		 * We have to put extra_command_line before boot command
+		 * lines because there could be dashes (separator of init
+		 * command line) in the command lines.
+		 */
+		strcpy(saved_command_line, extra_command_line);
+		strcpy(static_command_line, extra_command_line);
+	}
+	strcpy(saved_command_line + xlen, boot_command_line);
+	strcpy(static_command_line + xlen, command_line);
+
+	if (ilen) {
+		/*
+		 * Append supplemental init boot args to saved_command_line
+		 * so that user can check what command line options passed
+		 * to init.
+		 * The order should always be
+		 * " -- "[bootconfig init-param][cmdline init-param]
+		 */
+		if (initargs_offs) {
+			len = xlen + initargs_offs;
+			strcpy(saved_command_line + len, extra_init_args);
+			len += ilen - 4;	/* strlen(extra_init_args) */
+			strcpy(saved_command_line + len,
+				boot_command_line + initargs_offs - 1);
+		} else {
+			len = strlen(saved_command_line);
+			strcpy(saved_command_line + len, " -- ");
+			len += 4;
+			strcpy(saved_command_line + len, extra_init_args);
+		}
+	}
+
+	saved_command_line_len = strlen(saved_command_line);
 }
 
 /*
@@ -407,7 +670,7 @@ static void __init setup_command_line(char *command_line)
 
 static __initdata DECLARE_COMPLETION(kthreadd_done);
 
-noinline void __ref rest_init(void)
+static noinline void __ref __noreturn rest_init(void)
 {
 	struct task_struct *tsk;
 	int pid;
@@ -418,7 +681,7 @@ noinline void __ref rest_init(void)
 	 * the init task will end up wanting to create kthreads, which, if
 	 * we schedule it before we create kthreadd, will OOPS.
 	 */
-	pid = kernel_thread(kernel_init, NULL, CLONE_FS);
+	pid = user_mode_thread(kernel_init, NULL, CLONE_FS);
 	/*
 	 * Pin init on the boot CPU. Task migration is not properly working
 	 * until sched_init_smp() has been run. It will set the allowed
@@ -426,11 +689,12 @@ noinline void __ref rest_init(void)
 	 */
 	rcu_read_lock();
 	tsk = find_task_by_pid_ns(pid, &init_pid_ns);
+	tsk->flags |= PF_NO_SETAFFINITY;
 	set_cpus_allowed_ptr(tsk, cpumask_of(smp_processor_id()));
 	rcu_read_unlock();
 
 	numa_default_policy();
-	pid = kernel_thread(kthreadd, NULL, CLONE_FS | CLONE_FILES);
+	pid = kernel_thread(kthreadd, NULL, NULL, CLONE_FS | CLONE_FILES);
 	rcu_read_lock();
 	kthreadd_task = find_task_by_pid_ns(pid, &init_pid_ns);
 	rcu_read_unlock();
@@ -462,10 +726,7 @@ static int __init do_early_param(char *param, char *val,
 	const struct obs_kernel_param *p;
 
 	for (p = __setup_start; p < __setup_end; p++) {
-		if ((p->early && parameq(param, p->str)) ||
-		    (strcmp(param, "console") == 0 &&
-		     strcmp(p->str, "earlycon") == 0)
-		) {
+		if (p->early && parameq(param, p->str)) {
 			if (p->setup_func(val) != 0)
 				pr_warn("Malformed early option '%s'\n", param);
 		}
@@ -490,7 +751,7 @@ void __init parse_early_param(void)
 		return;
 
 	/* All fall through to do_early_param. */
-	strlcpy(tmp_cmdline, boot_command_line, COMMAND_LINE_SIZE);
+	strscpy(tmp_cmdline, boot_command_line, COMMAND_LINE_SIZE);
 	parse_early_options(tmp_cmdline);
 	done = 1;
 }
@@ -498,6 +759,10 @@ void __init parse_early_param(void)
 void __init __weak arch_post_acpi_subsys_init(void) { }
 
 void __init __weak smp_setup_processor_id(void)
+{
+}
+
+void __init __weak smp_prepare_boot_cpu(void)
 {
 }
 
@@ -511,6 +776,8 @@ void __init __weak poking_init(void) { }
 
 void __init __weak pgtable_cache_init(void) { }
 
+void __init __weak trap_init(void) { }
+
 bool initcall_debug;
 core_param(initcall_debug, initcall_debug, bool, 0644);
 
@@ -522,66 +789,206 @@ static inline void initcall_debug_enable(void)
 }
 #endif
 
-/* Report memory auto-initialization states for this boot. */
-static void __init report_meminit(void)
-{
-	const char *stack;
+#ifdef CONFIG_RANDOMIZE_KSTACK_OFFSET
+DEFINE_STATIC_KEY_MAYBE_RO(CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT,
+			   randomize_kstack_offset);
 
-	if (IS_ENABLED(CONFIG_INIT_STACK_ALL_PATTERN))
-		stack = "all(pattern)";
-	else if (IS_ENABLED(CONFIG_INIT_STACK_ALL_ZERO))
-		stack = "all(zero)";
-	else if (IS_ENABLED(CONFIG_GCC_PLUGIN_STRUCTLEAK_BYREF_ALL))
-		stack = "byref_all(zero)";
-	else if (IS_ENABLED(CONFIG_GCC_PLUGIN_STRUCTLEAK_BYREF))
-		stack = "byref(zero)";
-	else if (IS_ENABLED(CONFIG_GCC_PLUGIN_STRUCTLEAK_USER))
-		stack = "__user(zero)";
+static int __init early_randomize_kstack_offset(char *buf)
+{
+	int ret;
+	bool bool_result;
+
+	ret = kstrtobool(buf, &bool_result);
+	if (ret)
+		return ret;
+
+	if (bool_result)
+		static_branch_enable(&randomize_kstack_offset);
 	else
-		stack = "off";
-
-	pr_info("mem auto-init: stack:%s, heap alloc:%s, heap free:%s\n",
-		stack, want_init_on_alloc(GFP_KERNEL) ? "on" : "off",
-		want_init_on_free() ? "on" : "off");
-	if (want_init_on_free())
-		pr_info("mem auto-init: clearing system memory may take some time...\n");
+		static_branch_disable(&randomize_kstack_offset);
+	return 0;
 }
+early_param("randomize_kstack_offset", early_randomize_kstack_offset);
+#endif
 
-/*
- * Set up kernel memory allocators
- */
-static void __init mm_init(void)
+static void __init print_unknown_bootoptions(void)
 {
+	char *unknown_options;
+	char *end;
+	const char *const *p;
+	size_t len;
+
+	if (panic_later || (!argv_init[1] && !envp_init[2]))
+		return;
+
 	/*
-	 * page_ext requires contiguous pages,
-	 * bigger than MAX_ORDER unless SPARSEMEM.
+	 * Determine how many options we have to print out, plus a space
+	 * before each
 	 */
-	page_ext_init_flatmem();
-	init_debug_pagealloc();
-	kfence_alloc_pool();
-	report_meminit();
-	mem_init();
-	/* page_owner must be initialized after buddy is ready */
-	page_ext_init_flatmem_late();
-	kmem_cache_init();
-	kmemleak_init();
-	pgtable_init();
-	debug_objects_mem_init();
-	vmalloc_init();
-	ioremap_huge_init();
-	/* Should be run before the first non-init thread is created */
-	init_espfix_bsp();
-	/* Should be run after espfix64 is set up. */
-	pti_init();
-	mm_cache_init();
+	len = 1; /* null terminator */
+	for (p = &argv_init[1]; *p; p++) {
+		len++;
+		len += strlen(*p);
+	}
+	for (p = &envp_init[2]; *p; p++) {
+		len++;
+		len += strlen(*p);
+	}
+
+	unknown_options = memblock_alloc(len, SMP_CACHE_BYTES);
+	if (!unknown_options) {
+		pr_err("%s: Failed to allocate %zu bytes\n",
+			__func__, len);
+		return;
+	}
+	end = unknown_options;
+
+	for (p = &argv_init[1]; *p; p++)
+		end += sprintf(end, " %s", *p);
+	for (p = &envp_init[2]; *p; p++)
+		end += sprintf(end, " %s", *p);
+
+	/* Start at unknown_options[1] to skip the initial space */
+	pr_notice("Unknown kernel command line parameters \"%s\", will be passed to user space.\n",
+		&unknown_options[1]);
+	memblock_free(unknown_options, len);
 }
 
-void __init __weak arch_call_rest_init(void)
+static void __init early_numa_node_init(void)
 {
-	rest_init();
+#ifdef CONFIG_USE_PERCPU_NUMA_NODE_ID
+#ifndef cpu_to_node
+	int cpu;
+
+	/* The early_cpu_to_node() should be ready here. */
+	for_each_possible_cpu(cpu)
+		set_cpu_numa_node(cpu, early_cpu_to_node(cpu));
+#endif
+#endif
 }
 
-asmlinkage __visible void __init start_kernel(void)
+#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
+static void __init setup_arch_task_struct_size(void)
+{
+	arch_task_struct_size = sizeof(struct task_struct);
+}
+
+static int __init task_struct_vendor_size_setup(char *str)
+{
+	u64 size;
+
+	if (!str)
+		return -EINVAL;
+
+	size = memparse(str, &str);
+
+	if (size < 0 || size > CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX)
+		return -EINVAL;
+
+	arch_task_struct_size = sizeof(struct task_struct) + size;
+
+	return 0;
+}
+early_param("android_arch_task_struct_size", task_struct_vendor_size_setup);
+#endif
+
+#define KERNEL_CMDLINE_PREFIX		"Kernel command line: "
+#define KERNEL_CMDLINE_PREFIX_LEN	(sizeof(KERNEL_CMDLINE_PREFIX) - 1)
+#define KERNEL_CMDLINE_CONTINUATION	" \\"
+#define KERNEL_CMDLINE_CONTINUATION_LEN	(sizeof(KERNEL_CMDLINE_CONTINUATION) - 1)
+
+#define MIN_CMDLINE_LOG_WRAP_IDEAL_LEN	(KERNEL_CMDLINE_PREFIX_LEN + \
+					 KERNEL_CMDLINE_CONTINUATION_LEN)
+#define CMDLINE_LOG_WRAP_IDEAL_LEN	(CONFIG_CMDLINE_LOG_WRAP_IDEAL_LEN > \
+					 MIN_CMDLINE_LOG_WRAP_IDEAL_LEN ? \
+					 CONFIG_CMDLINE_LOG_WRAP_IDEAL_LEN : \
+					 MIN_CMDLINE_LOG_WRAP_IDEAL_LEN)
+
+#define IDEAL_CMDLINE_LEN		(CMDLINE_LOG_WRAP_IDEAL_LEN - KERNEL_CMDLINE_PREFIX_LEN)
+#define IDEAL_CMDLINE_SPLIT_LEN		(IDEAL_CMDLINE_LEN - KERNEL_CMDLINE_CONTINUATION_LEN)
+
+/**
+ * print_kernel_cmdline() - Print the kernel cmdline with wrapping.
+ * @cmdline: The cmdline to print.
+ *
+ * Print the kernel command line, trying to wrap based on the Kconfig knob
+ * CONFIG_CMDLINE_LOG_WRAP_IDEAL_LEN.
+ *
+ * Wrapping is based on spaces, ignoring quotes. All lines are prefixed
+ * with "Kernel command line: " and lines that are not the last line have
+ * a " \" suffix added to them. The prefix and suffix count towards the
+ * line length for wrapping purposes. The ideal length will be exceeded
+ * if no appropriate place to wrap is found.
+ *
+ * Example output if CONFIG_CMDLINE_LOG_WRAP_IDEAL_LEN is 40:
+ *   Kernel command line: loglevel=7 \
+ *   Kernel command line: init=/sbin/init \
+ *   Kernel command line: root=PARTUUID=8c3efc1a-768b-6642-8d0c-89eb782f19f0/PARTNROFF=1 \
+ *   Kernel command line: rootwait ro \
+ *   Kernel command line: my_quoted_arg="The \
+ *   Kernel command line: quick brown fox \
+ *   Kernel command line: jumps over the \
+ *   Kernel command line: lazy dog."
+ */
+static void __init print_kernel_cmdline(const char *cmdline)
+{
+	size_t len;
+
+	/* Config option of 0 or anything longer than the max disables wrapping */
+	if (CONFIG_CMDLINE_LOG_WRAP_IDEAL_LEN == 0 ||
+	    IDEAL_CMDLINE_LEN >= COMMAND_LINE_SIZE - 1) {
+		pr_notice("%s%s\n", KERNEL_CMDLINE_PREFIX, cmdline);
+		return;
+	}
+
+	len = strlen(cmdline);
+	while (len > IDEAL_CMDLINE_LEN) {
+		const char *first_space;
+		const char *prev_cutoff;
+		const char *cutoff;
+		int to_print;
+		size_t used;
+
+		/* Find the last ' ' that wouldn't make the line too long */
+		prev_cutoff = NULL;
+		cutoff = cmdline;
+		while (true) {
+			cutoff = strchr(cutoff + 1, ' ');
+			if (!cutoff || cutoff - cmdline > IDEAL_CMDLINE_SPLIT_LEN)
+				break;
+			prev_cutoff = cutoff;
+		}
+		if (prev_cutoff)
+			cutoff = prev_cutoff;
+		else if (!cutoff)
+			break;
+
+		/* Find the beginning and end of the string of spaces */
+		first_space = cutoff;
+		while (first_space > cmdline && first_space[-1] == ' ')
+			first_space--;
+		to_print = first_space - cmdline;
+		while (*cutoff == ' ')
+			cutoff++;
+		used = cutoff - cmdline;
+
+		/* If the whole string is used, break and do the final printout */
+		if (len == used)
+			break;
+
+		if (to_print)
+			pr_notice("%s%.*s%s\n", KERNEL_CMDLINE_PREFIX,
+				  to_print, cmdline, KERNEL_CMDLINE_CONTINUATION);
+
+		len -= used;
+		cmdline += used;
+	}
+	if (len)
+		pr_notice("%s%s\n", KERNEL_CMDLINE_PREFIX, cmdline);
+}
+
+asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+void start_kernel(void)
 {
 	char *command_line;
 	char *after_dashes;
@@ -589,6 +996,7 @@ asmlinkage __visible void __init start_kernel(void)
 	set_task_stack_end_magic(&init_task);
 	smp_setup_processor_id();
 	debug_objects_early_init();
+	init_vmlinux_build_id();
 
 	cgroup_init_early();
 
@@ -602,25 +1010,33 @@ asmlinkage __visible void __init start_kernel(void)
 	boot_cpu_init();
 	page_address_init();
 	pr_notice("%s", linux_banner);
-	early_security_init();
+#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
+	setup_arch_task_struct_size();
+#endif
 	setup_arch(&command_line);
+	/* Static keys and static calls are needed by LSMs */
+	jump_label_init();
+	static_call_init();
+	early_security_init();
+	setup_boot_config();
 	setup_command_line(command_line);
 	setup_nr_cpu_ids();
 	setup_per_cpu_areas();
 	smp_prepare_boot_cpu();	/* arch-specific boot-cpu hooks */
+	early_numa_node_init();
 	boot_cpu_hotplug_init();
 
-	build_all_zonelists(NULL);
-	page_alloc_init();
-
-	pr_notice("Kernel command line: %s\n", boot_command_line);
+	print_kernel_cmdline(saved_command_line);
 	/* parameters may set static keys */
-	jump_label_init();
 	parse_early_param();
 	after_dashes = parse_args("Booting kernel",
 				  static_command_line, __start___param,
 				  __stop___param - __start___param,
 				  -1, -1, NULL, &unknown_bootoption);
+	print_unknown_bootoptions();
+	if (extra_init_args)
+		parse_args("Setting extra init args", extra_init_args,
+			   NULL, 0, -1, -1, NULL, set_init_arg);
 	if (!IS_ERR_OR_NULL(after_dashes))
 		parse_args("Setting init args", after_dashes, NULL, 0, -1, -1,
 			   NULL, set_init_arg);
@@ -630,13 +1046,14 @@ asmlinkage __visible void __init start_kernel(void)
 
 	/*
 	 * These use large bootmem allocations and must precede
-	 * kmem_cache_init()
+	 * initalization of page allocator
 	 */
 	setup_log_buf(0);
 	vfs_caches_init_early();
 	sort_main_extable();
 	trap_init();
-	mm_init();
+	mm_core_init();
+	maple_tree_init();
 	poking_init();
 	ftrace_init();
 
@@ -649,11 +1066,7 @@ asmlinkage __visible void __init start_kernel(void)
 	 * time - but meanwhile we still have a functioning scheduler.
 	 */
 	sched_init();
-	/*
-	 * Disable preemption - early bootup scheduling is extremely
-	 * fragile until we cpu_idle() for the first time.
-	 */
-	preempt_disable();
+
 	if (WARN(!irqs_disabled(),
 		 "Interrupts were enabled *very* early, fixing it\n"))
 		local_irq_disable();
@@ -673,6 +1086,7 @@ asmlinkage __visible void __init start_kernel(void)
 	workqueue_init_early();
 
 	rcu_init();
+	kvfree_rcu_init();
 
 	/* Trace events are available after this */
 	trace_init();
@@ -686,7 +1100,8 @@ asmlinkage __visible void __init start_kernel(void)
 	init_IRQ();
 	tick_init();
 	rcu_init_nohz();
-	init_timers();
+	timers_init();
+	srcu_init();
 	hrtimers_init();
 	softirq_init();
 	timekeeping_init();
@@ -749,44 +1164,55 @@ asmlinkage __visible void __init start_kernel(void)
 
 	pid_idr_init();
 	anon_vma_init();
-#ifdef CONFIG_X86
-	if (efi_enabled(EFI_RUNTIME_SERVICES))
-		efi_enter_virtual_mode();
-#endif
 	thread_stack_cache_init();
 	cred_init();
 	fork_init();
 	proc_caches_init();
 	uts_ns_init();
-	buffer_init();
+	time_ns_init();
 	key_init();
 	security_init();
 	dbg_late_init();
+	net_ns_init();
 	vfs_caches_init();
 	pagecache_init();
 	signals_init();
 	seq_file_init();
 	proc_root_init();
 	nsfs_init();
+	pidfs_init();
 	cpuset_init();
+	mem_cgroup_init();
 	cgroup_init();
 	taskstats_init_early();
 	delayacct_init();
 
 	acpi_subsystem_init();
 	arch_post_acpi_subsys_init();
-	sfi_init_late();
+	kcsan_init();
 
 	/* Do the rest non-__init'ed, we're now alive */
-	arch_call_rest_init();
+	rest_init();
 
+	/*
+	 * Avoid stack canaries in callers of boot_init_stack_canary for gcc-10
+	 * and older.
+	 */
+#if !__has_attribute(__no_stack_protector__)
 	prevent_tail_call_optimization();
+#endif
 }
 
 /* Call all constructor functions linked into the kernel. */
 static void __init do_ctors(void)
 {
-#ifdef CONFIG_CONSTRUCTORS
+/*
+ * For UML, the constructors have already been called by the
+ * normal setup code as it's just a normal ELF binary, so we
+ * cannot do it again - but we do need CONFIG_CONSTRUCTORS
+ * even on UML for modules.
+ */
+#if defined(CONFIG_CONSTRUCTORS) && !defined(CONFIG_UML)
 	ctor_fn_t *fn = (ctor_fn_t *) __ctors_start;
 
 	for (; fn < (ctor_fn_t *) __ctors_end; fn++)
@@ -812,16 +1238,10 @@ static int __init initcall_blacklist(char *str)
 		str_entry = strsep(&str, ",");
 		if (str_entry) {
 			pr_debug("blacklisting initcall %s\n", str_entry);
-			entry = memblock_alloc(sizeof(*entry),
+			entry = memblock_alloc_or_panic(sizeof(*entry),
 					       SMP_CACHE_BYTES);
-			if (!entry)
-				panic("%s: Failed to allocate %zu bytes\n",
-				      __func__, sizeof(*entry));
-			entry->buf = memblock_alloc(strlen(str_entry) + 1,
+			entry->buf = memblock_alloc_or_panic(strlen(str_entry) + 1,
 						    SMP_CACHE_BYTES);
-			if (!entry->buf)
-				panic("%s: Failed to allocate %zu bytes\n",
-				      __func__, strlen(str_entry) + 1);
 			strcpy(entry->buf, str_entry);
 			list_add(&entry->next, &blacklisted_initcalls);
 		}
@@ -874,7 +1294,7 @@ __setup("initcall_blacklist=", initcall_blacklist);
 static __init_or_module void
 trace_initcall_start_cb(void *data, initcall_t fn)
 {
-	ktime_t *calltime = (ktime_t *)data;
+	ktime_t *calltime = data;
 
 	printk(KERN_DEBUG "calling  %pS @ %i\n", fn, task_pid_nr(current));
 	*calltime = ktime_get();
@@ -883,15 +1303,17 @@ trace_initcall_start_cb(void *data, initcall_t fn)
 static __init_or_module void
 trace_initcall_finish_cb(void *data, initcall_t fn, int ret)
 {
-	ktime_t *calltime = (ktime_t *)data;
-	ktime_t delta, rettime;
-	unsigned long long duration;
+	ktime_t rettime, *calltime = data;
 
 	rettime = ktime_get();
-	delta = ktime_sub(rettime, *calltime);
-	duration = (unsigned long long) ktime_to_ns(delta) >> 10;
 	printk(KERN_DEBUG "initcall %pS returned %d after %lld usecs\n",
-		 fn, ret, duration);
+		 fn, ret, (unsigned long long)ktime_us_delta(rettime, *calltime));
+}
+
+static __init_or_module void
+trace_initcall_level_cb(void *data, const char *level)
+{
+	printk(KERN_DEBUG "entering initcall level: %s\n", level);
 }
 
 static ktime_t initcall_calltime;
@@ -905,10 +1327,12 @@ static void __init initcall_debug_enable(void)
 					    &initcall_calltime);
 	ret |= register_trace_initcall_finish(trace_initcall_finish_cb,
 					      &initcall_calltime);
+	ret |= register_trace_initcall_level(trace_initcall_level_cb, NULL);
 	WARN(ret, "Failed to register initcall tracepoints\n");
 }
 # define do_trace_initcall_start	trace_initcall_start
 # define do_trace_initcall_finish	trace_initcall_finish
+# define do_trace_initcall_level	trace_initcall_level
 #else
 static inline void do_trace_initcall_start(initcall_t fn)
 {
@@ -921,6 +1345,12 @@ static inline void do_trace_initcall_finish(initcall_t fn, int ret)
 	if (!initcall_debug)
 		return;
 	trace_initcall_finish_cb(&initcall_calltime, fn, ret);
+}
+static inline void do_trace_initcall_level(const char *level)
+{
+	if (!initcall_debug)
+		return;
+	trace_initcall_level_cb(NULL, level);
 }
 #endif /* !TRACEPOINTS_ENABLED */
 
@@ -954,17 +1384,6 @@ int __init_or_module do_one_initcall(initcall_t fn)
 }
 
 
-extern initcall_entry_t __initcall_start[];
-extern initcall_entry_t __initcall0_start[];
-extern initcall_entry_t __initcall1_start[];
-extern initcall_entry_t __initcall2_start[];
-extern initcall_entry_t __initcall3_start[];
-extern initcall_entry_t __initcall4_start[];
-extern initcall_entry_t __initcall5_start[];
-extern initcall_entry_t __initcall6_start[];
-extern initcall_entry_t __initcall7_start[];
-extern initcall_entry_t __initcall_end[];
-
 static initcall_entry_t *initcall_levels[] __initdata = {
 	__initcall0_start,
 	__initcall1_start,
@@ -989,18 +1408,23 @@ static const char *initcall_level_names[] __initdata = {
 	"late",
 };
 
-static void __init do_initcall_level(int level)
+static int __init ignore_unknown_bootoption(char *param, char *val,
+			       const char *unused, void *arg)
+{
+	return 0;
+}
+
+static void __init do_initcall_level(int level, char *command_line)
 {
 	initcall_entry_t *fn;
 
-	strcpy(initcall_command_line, saved_command_line);
 	parse_args(initcall_level_names[level],
-		   initcall_command_line, __start___param,
+		   command_line, __start___param,
 		   __stop___param - __start___param,
 		   level, level,
-		   NULL, &repair_env_string);
+		   NULL, ignore_unknown_bootoption);
 
-	trace_initcall_level(initcall_level_names[level]);
+	do_trace_initcall_level(initcall_level_names[level]);
 	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++)
 		do_one_initcall(initcall_from_entry(fn));
 }
@@ -1008,9 +1432,20 @@ static void __init do_initcall_level(int level)
 static void __init do_initcalls(void)
 {
 	int level;
+	size_t len = saved_command_line_len + 1;
+	char *command_line;
 
-	for (level = 0; level < ARRAY_SIZE(initcall_levels) - 1; level++)
-		do_initcall_level(level);
+	command_line = kzalloc(len, GFP_KERNEL);
+	if (!command_line)
+		panic("%s: Failed to allocate %zu bytes\n", __func__, len);
+
+	for (level = 0; level < ARRAY_SIZE(initcall_levels) - 1; level++) {
+		/* Parser modifies command_line, restore it each time */
+		strcpy(command_line, saved_command_line);
+		do_initcall_level(level, command_line);
+	}
+
+	kfree(command_line);
 }
 
 /*
@@ -1026,7 +1461,6 @@ static void __init do_basic_setup(void)
 	driver_init();
 	init_irq_proc();
 	do_ctors();
-	usermodehelper_enable();
 	do_initcalls();
 }
 
@@ -1034,18 +1468,24 @@ static void __init do_pre_smp_initcalls(void)
 {
 	initcall_entry_t *fn;
 
-	trace_initcall_level("early");
+	do_trace_initcall_level("early");
 	for (fn = __initcall_start; fn < __initcall0_start; fn++)
 		do_one_initcall(initcall_from_entry(fn));
 }
 
 static int run_init_process(const char *init_filename)
 {
+	const char *const *p;
+
 	argv_init[0] = init_filename;
 	pr_info("Run %s as init process\n", init_filename);
-	return do_execve(getname_kernel(init_filename),
-		(const char __user *const __user *)argv_init,
-		(const char __user *const __user *)envp_init);
+	pr_debug("  with arguments:\n");
+	for (p = argv_init; *p; p++)
+		pr_debug("    %s\n", *p);
+	pr_debug("  with environment:\n");
+	for (p = envp_init; *p; p++)
+		pr_debug("    %s\n", *p);
+	return kernel_execve(init_filename, argv_init, envp_init);
 }
 
 static int try_to_run_init_process(const char *init_filename)
@@ -1066,52 +1506,591 @@ static noinline void __init kernel_init_freeable(void);
 
 #if defined(CONFIG_STRICT_KERNEL_RWX) || defined(CONFIG_STRICT_MODULE_RWX)
 bool rodata_enabled __ro_after_init = true;
-static int __init set_debug_rodata(char *str)
-{
-	if (strtobool(str, &rodata_enabled))
-		pr_warn("Invalid option string for rodata: '%s'\n", str);
-	return 1;
-}
-__setup("rodata=", set_debug_rodata);
+
+#ifndef arch_parse_debug_rodata
+static inline bool arch_parse_debug_rodata(char *str) { return false; }
 #endif
 
-#ifdef CONFIG_STRICT_KERNEL_RWX
+static int __init set_debug_rodata(char *str)
+{
+	if (arch_parse_debug_rodata(str))
+		return 0;
+
+	if (str && !strcmp(str, "on"))
+		rodata_enabled = true;
+	else if (str && !strcmp(str, "off"))
+		rodata_enabled = false;
+	else
+		pr_warn("Invalid option string for rodata: '%s'\n", str);
+	return 0;
+}
+early_param("rodata", set_debug_rodata);
+#endif
+
 static void mark_readonly(void)
 {
-	if (rodata_enabled) {
+	if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) && rodata_enabled) {
 		/*
 		 * load_module() results in W+X mappings, which are cleaned
-		 * up with call_rcu().  Let's make sure that queued work is
+		 * up with init_free_wq. Let's make sure that queued work is
 		 * flushed so that we don't hit false positives looking for
 		 * insecure pages which are W+X.
 		 */
-		rcu_barrier();
+		flush_module_init_free_work();
+		jump_label_init_ro();
 		mark_rodata_ro();
+		debug_checkwx();
 		rodata_test();
-	} else
+	} else if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX)) {
 		pr_info("Kernel memory protection disabled.\n");
+	} else if (IS_ENABLED(CONFIG_ARCH_HAS_STRICT_KERNEL_RWX)) {
+		pr_warn("Kernel memory protection not selected by kernel config.\n");
+	} else {
+		pr_warn("This architecture does not have kernel memory protection.\n");
+	}
 }
-#else
-static inline void mark_readonly(void)
-{
-	pr_warn("This architecture does not have kernel memory protection.\n");
-}
-#endif
 
 void __weak free_initmem(void)
 {
 	free_initmem_default(POISON_FREE_INITMEM);
 }
 
+/*
+ * Bring-up aid: "k61.stop" on the cmdline panics once all initcalls have
+ * run, before any userspace starts. The panic dumps the log to ramoops and
+ * (with reboot=warm) warm-resets, so a test kernel booted once with
+ * fastboot boot on the stable slot leaves its log for the next boot
+ * without Android ever touching that slot's partitions.
+ */
+static bool bringup_stop;
+
+/*
+ * "k61.stop=init" instead lets first-stage init run and panics when PID 1
+ * executes /system/bin/init, i.e. once the first-stage mounts are done and
+ * before second stage. "k61.stop=init2" lets second stage run too. In both
+ * modes writable block mounts, storage write opens and reboots from
+ * userspace trip the guard (see linux/k61-stop.h), and so does still
+ * running after the timeout, so a hang still ends in a warm reset.
+ */
+bool k61_stop_init;
+bool k61_stop_exec;
+bool k61_stop_data_ro;
+bool k61_stop_data_rw;
+bool k61_stop_data_ckpt;
+bool k61_stop_data_closed;
+static bool k61_stop_data_mounted;
+static unsigned int k61_stop_timeout_s;
+
+static void k61_stop_timeout(struct timer_list *t)
+{
+	panic("k61.stop: timeout after %us", k61_stop_timeout_s);
+}
+static DEFINE_TIMER(k61_stop_timer, k61_stop_timeout);
+
+static int __init bringup_stop_setup(char *str)
+{
+	if (!strcmp(str, "=init")) {
+		k61_stop_init = true;
+		k61_stop_exec = true;
+		k61_stop_timeout_s = 60;
+	} else if (!strcmp(str, "=init2")) {
+		k61_stop_init = true;
+		k61_stop_timeout_s = 120;
+	} else {
+		bringup_stop = true;
+	}
+	return 1;
+}
+__setup("k61.stop", bringup_stop_setup);
+
+static int __init k61_stop_data_setup(char *str)
+{
+	if (!strcmp(str, "ckpt")) {
+		k61_stop_data_ckpt = true;
+		k61_stop_data_rw = true;
+	} else if (!strcmp(str, "rw")) {
+		k61_stop_data_rw = true;
+	} else if (strcmp(str, "ro")) {
+		return 0;
+	}
+	k61_stop_data_ro = true;
+	return 1;
+}
+__setup("k61.data=", k61_stop_data_setup);
+
+/* 0: the default, 30s (300s with k61.data=ckpt) */
+static unsigned int k61_stop_data_hold_s;
+
+/*
+ * "k61.ckpt_stop=none" (k61.data=ckpt): don't stop at sys.boot_completed=1,
+ * so the booted system can be used with /data still writable under the
+ * checkpoint; k61.data_hold then ends the run. The commit stop and the
+ * other guards stay. The default, "booted", stops at boot completed.
+ */
+static bool k61_stop_ckpt_booted = true;
+
+static int __init k61_stop_ckpt_stop_setup(char *str)
+{
+	if (!strcmp(str, "none"))
+		k61_stop_ckpt_booted = false;
+	else if (strcmp(str, "booted"))
+		return 0;
+	return 1;
+}
+__setup("k61.ckpt_stop=", k61_stop_ckpt_stop_setup);
+
+static int __init k61_stop_data_hold_setup(char *str)
+{
+	return !kstrtouint(str, 0, &k61_stop_data_hold_s);
+}
+__setup("k61.data_hold=", k61_stop_data_hold_setup);
+
+/* "k61.guard_f=0" turns guard F (no deletes on /data) off */
+static bool k61_stop_guard_f = true;
+
+static int __init k61_stop_guard_f_setup(char *str)
+{
+	return !kstrtobool(str, &k61_stop_guard_f);
+}
+__setup("k61.guard_f=", k61_stop_guard_f_setup);
+
+/*
+ * "k61.efs_rw" lets rmt_storage open the modem EFS partitions (modemst1,
+ * modemst2, fsc, fsg_a/fsg_b) for writing and lets writes to modemst1, modemst2
+ * and fsc through the bio barrier, so the modem can run with its EFS.
+ * fsg (the golden copy) stays refused. These writes are not rolled back.
+ */
+bool k61_stop_efs_rw;
+
+static int __init k61_stop_efs_rw_setup(char *str)
+{
+	k61_stop_efs_rw = true;
+	return 1;
+}
+__setup("k61.efs_rw", k61_stop_efs_rw_setup);
+
+bool k61_stop_efs_volume(const char *volname, bool write)
+{
+	if (!k61_stop_efs_rw)
+		return false;
+	if (!strcmp(volname, "modemst1") || !strcmp(volname, "modemst2") ||
+	    !strcmp(volname, "fsc"))
+		return true;
+	/* fsg_a/fsg_b on A/B: open, never written */
+	return !write && !strncmp(volname, "fsg", 3);
+}
+
+static char k61_stop_probe_paths[256] =
+	"/data/misc/vold/user_keys/de/0/encrypted_key,"
+	"/data/misc/vold/user_keys/de/0/keymaster_key_blob,"
+	"/data/misc/vold/user_keys/de/0/secdiscardable";
+
+static int __init k61_stop_probe_setup(char *str)
+{
+	strscpy(k61_stop_probe_paths, str, sizeof(k61_stop_probe_paths));
+	return 1;
+}
+__setup("k61.data_probe=", k61_stop_probe_setup);
+
+#define K61_STOP_PROBE_MAX	(8 << 20)
+
+static void k61_stop_probe_file(const char *path, void *buf)
+{
+	u8 digest[SHA256_DIGEST_SIZE];
+	struct sha256_ctx sctx;
+	struct file *file;
+	loff_t pos = 0;
+	ssize_t n = 0;
+
+	file = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
+	if (IS_ERR(file)) {
+		pr_info("k61.stop: probe %s: open -> %ld\n", path,
+			PTR_ERR(file));
+		return;
+	}
+	sha256_init(&sctx);
+	while (pos < K61_STOP_PROBE_MAX) {
+		n = kernel_read(file, buf, PAGE_SIZE * 16, &pos);
+		if (n <= 0)
+			break;
+		sha256_update(&sctx, buf, n);
+	}
+	sha256_final(&sctx, digest);
+	fput(file);
+	if (n < 0)
+		pr_info("k61.stop: probe %s: read error %zd after %lld bytes\n",
+			path, n, pos);
+	else
+		pr_info("k61.stop: probe %s: %lld bytes, sha256 %*phN\n", path,
+			pos, SHA256_DIGEST_SIZE, digest);
+}
+
+/*
+ * Called from FS_IOC_ADD_ENCRYPTION_KEY after vold added the first
+ * hw-wrapped key, in vold's context (its root and SELinux domain): read
+ * the probe files by their plaintext names, which needs the right
+ * filenames key, and hash their contents, which needs the right contents
+ * key and DUNs on ICE. k61.data=ro only, so nothing can write meanwhile.
+ */
+void k61_stop_data_probe(void)
+{
+	static atomic_t done = ATOMIC_INIT(0);
+	char *paths, *p, *path;
+	void *buf;
+
+	if (!k61_stop_data_ro || atomic_xchg(&done, 1))
+		return;
+	paths = kstrdup(k61_stop_probe_paths, GFP_KERNEL);
+	buf = kmalloc(PAGE_SIZE * 16, GFP_KERNEL);
+	if (paths && buf) {
+		p = paths;
+		while ((path = strsep(&p, ",")))
+			if (*path)
+				k61_stop_probe_file(path, buf);
+	}
+	kfree(buf);
+	kfree(paths);
+}
+
+static void k61_stop_data_hold(struct timer_list *t)
+{
+	/* through a worker, which can sync first in k61.data=rw */
+	k61_stop_guard_trip_async("%us after the /data mount",
+				  k61_stop_data_hold_s);
+}
+static DEFINE_TIMER(k61_stop_data_timer, k61_stop_data_hold);
+
+static struct super_block *k61_stop_data_sb;
+
+/*
+ * k61.data=rw (guard F): nothing on /data may be deleted or replaced, so
+ * every file that was there before the run is still there after it.
+ * Creating and writing files stays allowed. Called by vfs_unlink(),
+ * vfs_rmdir() and by vfs_rename() when it replaces or exchanges a target;
+ * @from is the rename source, if any. The log shows what the boot would
+ * have removed.
+ */
+int k61_stop_data_delete_check(const char *op, struct dentry *dentry,
+			       struct dentry *from)
+{
+	struct super_block *sb = READ_ONCE(k61_stop_data_sb);
+
+	if (!k61_stop_data_rw || !k61_stop_guard_f || !sb || dentry->d_sb != sb)
+		return 0;
+	if (from)
+		pr_info("k61.stop: denying %s of %pd2 (from %pd2) by %s[%d]\n",
+			op, dentry, from, current->comm, task_pid_nr(current));
+	else
+		pr_info("k61.stop: denying %s of %pd2 by %s[%d]\n", op, dentry,
+			current->comm, task_pid_nr(current));
+	return -EPERM;
+}
+
+/*
+ * Called by do_new_mount() for every block filesystem mount under the
+ * guards: logs the result and starts the k61.data_hold timer once /data is
+ * mounted, so the run ends shortly after vold has installed its keys.
+ */
+void k61_stop_block_mounted(const struct path *path, struct super_block *sb,
+			    const char *source, const char *fstype, int err)
+{
+	char buf[64];
+	char *mnt = d_path(path, buf, sizeof(buf));
+
+	if (IS_ERR(mnt))
+		mnt = "?";
+	pr_info("k61.stop: mount of %s on %s (%s) -> %d\n",
+		source ?: "(null)", mnt, fstype, err);
+	if (!err && !strcmp(mnt, "/data") &&
+	    !timer_pending(&k61_stop_data_timer)) {
+		/*
+		 * k61.data=ckpt: everything 6.1 writes from here on must be
+		 * covered by the checkpoint. If f2fs did not disable it, stop
+		 * now, without syncing.
+		 */
+		if (k61_stop_data_ckpt) {
+			if (!sb || !f2fs_k61_checkpoint_disabled(sb))
+				k61_stop_guard_trip("/data is mounted with the f2fs checkpoint enabled");
+			pr_info("k61.stop: /data checkpoint disabled, writes are rolled back unless committed\n");
+			/* the init2 timeout must not end the system run */
+			mod_timer(&k61_stop_timer,
+				  jiffies + (k61_stop_data_hold_s + 30) * HZ);
+		}
+		WRITE_ONCE(k61_stop_data_sb, sb);
+		WRITE_ONCE(k61_stop_data_mounted, true);
+		pr_info("k61.stop: /data mounted, stopping in %us\n",
+			k61_stop_data_hold_s);
+		mod_timer(&k61_stop_data_timer,
+			  jiffies + k61_stop_data_hold_s * HZ);
+	}
+}
+
+/*
+ * k61.data=ckpt: every read-write f2fs mount (/data is the only f2fs) must
+ * be a checkpoint=disable mount, i.e. fs_mgr found the checkpoint that 5.4
+ * started with vdc. A plain rw mount would make 6.1's writes permanent, and
+ * f2fs_fill_super() would even commit a checkpoint left disabled by an
+ * earlier boot. Checked before the mount, so nothing is written yet. The
+ * last "checkpoint=" option is the one f2fs uses.
+ */
+void k61_stop_ckpt_mount_check(const struct path *path, const char *source,
+			       const char *fstype, const void *data)
+{
+	const char *opt = NULL, *p = data, *end;
+
+	if (!k61_stop_data_ckpt || strcmp(fstype, "f2fs"))
+		return;
+	/* the legacy mount data is a page; the options end at the NUL */
+	end = p ? p + strnlen(p, PAGE_SIZE - 1) : NULL;
+	while (p && (p = strnstr(p, "checkpoint=", end - p))) {
+		opt = p;
+		p += strlen("checkpoint=");
+	}
+	if (!opt || strncmp(opt, "checkpoint=disable", 18))
+		k61_stop_guard_trip("refusing rw f2fs mount of %s on %pd without checkpoint=disable (no checkpoint started on 5.4?)",
+				    source ?: "(null)", path->dentry);
+	p = strnchr(opt, end - opt, ',');
+	pr_info("k61.stop: rw f2fs mount of %s on %pd with %.*s\n",
+		source ?: "(null)", path->dentry,
+		(int)((p ?: end) - opt), opt);
+}
+
+/*
+ * k61.data=ckpt: called by f2fs_remount() when a remount would enable the
+ * checkpoint again (vold's commitChanges remounts /data with
+ * checkpoint=enable; any remount without checkpoint=disable, including an
+ * emergency read-only remount, has the same effect). f2fs refuses it with
+ * -EPERM and the run stops; the caller holds s_umount, so the trip runs
+ * from the workqueue.
+ */
+void k61_stop_ckpt_refuse_enable(const char *id)
+{
+	pr_emerg("k61.stop: refusing to enable the checkpoint on %s (commit) by %s[%d]\n",
+		 id, current->comm, task_pid_nr(current));
+	k61_stop_guard_trip_async("refused a checkpoint commit (remount of %s by %s)",
+				  id, current->comm);
+}
+
+/*
+ * k61.data=ckpt: the QTI boot HAL (gpt-utils) opens the whole UFS LUN
+ * read-write even to read the slot attributes (vold's needsCheckpoint,
+ * update_verifier, update_engine), so write opens of whole LUNs are
+ * allowed. Writes to them are not: k61_stop_ckpt_whole_disk_write() stops
+ * the run, and the bio barrier still refuses anything else.
+ */
+bool k61_stop_ckpt_whole_disk(struct block_device *bdev)
+{
+	return k61_stop_data_ckpt && !bdev_is_partition(bdev) &&
+	       !strncmp(bdev->bd_disk->disk_name, "sd", 2);
+}
+
+/*
+ * k61.data=ckpt: called by blkdev_write_iter(). The first write to a whole
+ * UFS LUN is the boot HAL marking the slot successful (gpt-utils rewrites
+ * both GPTs), which is the first step of vold's cp_commitChanges();
+ * system_server calls it from finishBooting() after the boot animation,
+ * right before it sets sys.boot_completed. Failing it would make
+ * system_server reboot ("Checkpoint commit failed"), so the writer is held
+ * here instead: the lock screen stays up for the hold, then the panic ends
+ * the run. Returns if this is not a whole LUN.
+ */
+void k61_stop_ckpt_whole_disk_write(struct block_device *bdev)
+{
+	if (!k61_stop_ckpt_whole_disk(bdev))
+		return;
+	if (!READ_ONCE(k61_stop_data_mounted))
+		k61_stop_guard_trip("refusing a write to %pg by %s[%d] before /data is mounted",
+				    bdev, current->comm, task_pid_nr(current));
+	k61_stop_guard_trip("stopping at the write to %pg by %s[%d] (boot HAL marking the slot successful: checkpoint commit, boot completed)",
+			    bdev, current->comm, task_pid_nr(current));
+}
+
+/*
+ * k61.data=ckpt: init writes "Boot completed" to /dev/kmsg on
+ * sys.boot_completed=1 (init.qcom.rc, init.qti.kernel.rc) and logs its
+ * action triggers. Either ends the run. Only reached if the commit did not
+ * stop it first, e.g. with persist.vold.dont_commit_checkpoint=1. Called
+ * from devkmsg_write() for PID 1 with the start of the line; init must not
+ * block, so the trip runs from the workqueue.
+ */
+void k61_stop_ckpt_kmsg(const char *line, size_t len)
+{
+	static bool seen;
+
+	if (!k61_stop_data_ckpt || !READ_ONCE(k61_stop_data_mounted))
+		return;
+	if ((strnstr(line, "Boot completed", len) ||
+	     strnstr(line, "sys.boot_completed=1", len)) && !xchg(&seen, true)) {
+		pr_emerg("k61.stop: sys.boot_completed=1 (init: %.*s)%s\n",
+			 (int)strcspn(line, "\n"), line,
+			 k61_stop_ckpt_booted ? "" : ", running on (k61.ckpt_stop=none)");
+		if (k61_stop_ckpt_booted)
+			k61_stop_guard_trip_async("sys.boot_completed=1");
+	}
+}
+
+/*
+ * "k61.hold=<s>" keeps the kernel running for that many seconds at the
+ * k61.stop point before panicking, e.g. to read the log over the USB
+ * serial console (console=ttyGS0).
+ */
+static unsigned int bringup_hold;
+
+static int __init bringup_hold_setup(char *str)
+{
+	return !kstrtouint(str, 0, &bringup_hold);
+}
+__setup("k61.hold=", bringup_hold_setup);
+
+/*
+ * k61.data=rw: only the /data mount may be read-write, and only until the
+ * write window is closed by a trip.
+ */
+bool k61_stop_rw_mount_allowed(const struct path *path)
+{
+	char buf[64];
+	char *mnt;
+
+	if (!k61_stop_data_rw || READ_ONCE(k61_stop_data_closed))
+		return false;
+	mnt = d_path(path, buf, sizeof(buf));
+	return !IS_ERR(mnt) && !strcmp(mnt, "/data");
+}
+
+/*
+ * k61.data=rw: stop before zygote (whose PackageManager scan rewrites the
+ * package state), so 6.1 only writes what init, vold, apexd and odsign do
+ * while setting up /data. Android 17 also has zygote_next (a native-app
+ * zygote that is not app_process).
+ */
+void k61_stop_exec_check(const char *filename)
+{
+	/* k61.data=ckpt runs the whole system */
+	if (!k61_stop_data_rw || k61_stop_data_ckpt ||
+	    !READ_ONCE(k61_stop_data_mounted))
+		return;
+	if (!strncmp(filename, "/system/bin/app_process", 23) ||
+	    !strcmp(filename, "/system/bin/zygote_next"))
+		k61_stop_guard_trip("stopping at the exec of %s by %s[%d]",
+				    filename, current->comm,
+				    task_pid_nr(current));
+}
+
+/* Called by the k61.stop=init/init2 guards; keeps running k61.hold seconds */
+void k61_stop_guard_trip(const char *fmt, ...)
+{
+	struct va_format vaf;
+	va_list args;
+
+	va_start(args, fmt);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	pr_emerg("k61.stop: %pV\n", &vaf);
+	va_end(args);
+
+	/*
+	 * k61.data=rw: write back what /data has so far (a consistent f2fs
+	 * checkpoint), then refuse all further userdata writes, so the hold
+	 * and the panic leave /data as if it had been synced and powered off.
+	 * k61.data=ckpt does not sync: the checkpoint drops all of it anyway.
+	 */
+	if (k61_stop_data_ckpt && !READ_ONCE(k61_stop_data_closed)) {
+		WRITE_ONCE(k61_stop_data_closed, true);
+		pr_emerg("k61.stop: userdata writes closed (no sync, checkpoint)\n");
+	} else if (k61_stop_data_rw && !READ_ONCE(k61_stop_data_closed)) {
+		pr_emerg("k61.stop: syncing\n");
+		ksys_sync();
+		WRITE_ONCE(k61_stop_data_closed, true);
+		pr_emerg("k61.stop: sync done, userdata writes closed\n");
+	}
+
+	if (bringup_hold) {
+		/* the init/init2 timeout must not cut the hold short */
+		if (timer_pending(&k61_stop_timer))
+			mod_timer(&k61_stop_timer,
+				  jiffies + (bringup_hold + 10) * HZ);
+		pr_emerg("k61.stop: holding for %us\n", bringup_hold);
+		ssleep(bringup_hold);
+	}
+	panic("k61.stop: guard tripped");
+}
+
+static char k61_stop_async_reason[128];
+static atomic_t k61_stop_async_tripped = ATOMIC_INIT(0);
+
+static void k61_stop_async_trip_fn(struct work_struct *work)
+{
+	k61_stop_guard_trip("%s", k61_stop_async_reason);
+}
+static DECLARE_WORK(k61_stop_async_trip_work, k61_stop_async_trip_fn);
+
+/*
+ * The same for callers that must not sleep or block, e.g. the block layer:
+ * the caller refuses the operation itself and the trip (hold, then panic)
+ * runs from a workqueue. Only the first call counts.
+ */
+void k61_stop_guard_trip_async(const char *fmt, ...)
+{
+	va_list args;
+
+	if (atomic_xchg(&k61_stop_async_tripped, 1))
+		return;
+	va_start(args, fmt);
+	vsnprintf(k61_stop_async_reason, sizeof(k61_stop_async_reason), fmt,
+		  args);
+	va_end(args);
+	queue_work(system_long_wq, &k61_stop_async_trip_work);
+}
+
 static int __ref kernel_init(void *unused)
 {
 	int ret;
 
+	/*
+	 * Wait until kthreadd is all set-up.
+	 */
+	wait_for_completion(&kthreadd_done);
+
 	kernel_init_freeable();
 	/* need to finish all async __init code before freeing the memory */
 	async_synchronize_full();
+
+	if (bringup_stop) {
+		/* let deferred probes settle so their results are in the log */
+		wait_for_device_probe();
+		driver_probe_state_dump();
+		if (bringup_hold) {
+			pr_info("k61.stop: holding for %us\n", bringup_hold);
+			ssleep(bringup_hold);
+		}
+		panic("k61.stop: stopping after initcalls");
+	}
+
+	if (k61_stop_init) {
+		wait_for_device_probe();
+		driver_probe_state_dump();
+		if (!k61_stop_data_hold_s)
+			k61_stop_data_hold_s = k61_stop_data_ckpt ? 300 : 30;
+		mod_timer(&k61_stop_timer, jiffies + k61_stop_timeout_s * HZ);
+		pr_info("k61.stop: %s mode, guards on, timeout %us%s%s\n",
+			k61_stop_exec ? "init" : "init2", k61_stop_timeout_s,
+			k61_stop_data_ckpt ? ", data under checkpoint" :
+			k61_stop_data_rw ? ", data read-write" :
+			k61_stop_data_ro ? ", data read-only" : "",
+			k61_stop_data_rw && !k61_stop_guard_f ? ", guard F off" : "");
+		if (k61_stop_data_ckpt && !k61_stop_ckpt_booted)
+			pr_info("k61.stop: no stop at boot completed, data_hold %us\n",
+				k61_stop_data_hold_s);
+	} else {
+		k61_stop_data_ro = false;
+		k61_stop_data_ckpt = false;
+	}
+
+	system_state = SYSTEM_FREEING_INITMEM;
 	kprobe_free_init_mem();
 	ftrace_free_init_mem();
+	kgdb_free_init_mem();
+	exit_boot_config();
 	free_initmem();
 	mark_readonly();
 
@@ -1126,9 +2105,7 @@ static int __ref kernel_init(void *unused)
 
 	rcu_end_inkernel_boot();
 
-#ifdef CONFIG_QGKI_MSM_BOOT_TIME_MARKER
-	place_marker("M - DRIVER Kernel Boot Done");
-#endif
+	do_sysctl_args();
 
 	if (ramdisk_execute_command) {
 		ret = run_init_process(ramdisk_execute_command);
@@ -1151,6 +2128,16 @@ static int __ref kernel_init(void *unused)
 		panic("Requested init %s failed (error %d).",
 		      execute_command, ret);
 	}
+
+	if (CONFIG_DEFAULT_INIT[0] != '\0') {
+		ret = run_init_process(CONFIG_DEFAULT_INIT);
+		if (ret)
+			pr_err("Default init %s failed (error %d)\n",
+			       CONFIG_DEFAULT_INIT, ret);
+		else
+			return 0;
+	}
+
 	if (!try_to_run_init_process("/sbin/init") ||
 	    !try_to_run_init_process("/etc/init") ||
 	    !try_to_run_init_process("/bin/init") ||
@@ -1161,13 +2148,23 @@ static int __ref kernel_init(void *unused)
 	      "See Linux Documentation/admin-guide/init.rst for guidance.");
 }
 
+/* Open /dev/console, for stdin/stdout/stderr, this should never fail */
+void __init console_on_rootfs(void)
+{
+	struct file *file = filp_open("/dev/console", O_RDWR, 0);
+
+	if (IS_ERR(file)) {
+		pr_err("Warning: unable to open an initial console.\n");
+		return;
+	}
+	init_dup(file);
+	init_dup(file);
+	init_dup(file);
+	fput(file);
+}
+
 static noinline void __init kernel_init_freeable(void)
 {
-	/*
-	 * Wait until kthreadd is all set-up.
-	 */
-	wait_for_completion(&kthreadd_done);
-
 	/* Now the scheduler is fully set up and can do blocking allocations */
 	gfp_allowed_mask = __GFP_BITS_MASK;
 
@@ -1176,7 +2173,7 @@ static noinline void __init kernel_init_freeable(void)
 	 */
 	set_mems_allowed(node_states[N_MEMORY]);
 
-	cad_pid = get_pid(task_pid(current));
+	rcu_assign_pointer(cad_pid, get_pid(task_pid(current)));
 
 	smp_prepare_cpus(setup_max_cpus);
 
@@ -1190,28 +2187,27 @@ static noinline void __init kernel_init_freeable(void)
 	smp_init();
 	sched_init_smp();
 
+	workqueue_init_topology();
+	async_init();
+	padata_init();
 	page_alloc_init_late();
-	/* Initialize page ext after all struct pages are initialized. */
-	page_ext_init();
 
 	do_basic_setup();
 
-	/* Open the /dev/console on the rootfs, this should never fail */
-	if (ksys_open((const char __user *) "/dev/console", O_RDWR, 0) < 0)
-		pr_err("Warning: unable to open an initial console.\n");
+	kunit_run_all_tests();
 
-	(void) ksys_dup(0);
-	(void) ksys_dup(0);
+	wait_for_initramfs();
+	console_on_rootfs();
+
 	/*
 	 * check if there is an early userspace init.  If yes, let it do all
 	 * the work
 	 */
-
-	if (!ramdisk_execute_command)
-		ramdisk_execute_command = "/init";
-
-	if (ksys_access((const char __user *)
-			ramdisk_execute_command, 0) != 0) {
+	int ramdisk_command_access;
+	ramdisk_command_access = init_eaccess(ramdisk_execute_command);
+	if (ramdisk_command_access != 0) {
+		pr_warn("check access for rdinit=%s failed: %i, ignoring\n",
+			ramdisk_execute_command, ramdisk_command_access);
 		ramdisk_execute_command = NULL;
 		prepare_namespace();
 	}

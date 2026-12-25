@@ -1,34 +1,39 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2013-2014, 2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt) "devfreq-icc: " fmt
 
-#include <linux/kernel.h>
-#include <linux/module.h>
-#include <linux/init.h>
-#include <linux/io.h>
 #include <linux/delay.h>
-#include <linux/ktime.h>
-#include <linux/time.h>
-#include <linux/err.h>
-#include <linux/errno.h>
-#include <linux/mutex.h>
-#include <linux/interrupt.h>
 #include <linux/devfreq.h>
-#include <linux/slab.h>
+#include <linux/errno.h>
+#include <linux/err.h>
+#include <linux/init.h>
+#include <linux/interconnect.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_fdt.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
-#include <trace/events/power.h>
+#include <linux/of_fdt.h>
+#include <linux/pm_opp.h>
 #include <linux/platform_device.h>
-#include <linux/interconnect.h>
+#include <linux/slab.h>
+#include <linux/time.h>
+
 #include <soc/qcom/devfreq_icc.h>
+#include <soc/qcom/of_common.h>
+
+#include <trace/events/power.h>
 
 /* Has to be UL to avoid errors in 32 bit. Use cautiously to avoid overflows.*/
-#define MBYTE (1UL << 20)
+#define MBYTE			(1UL << 20)
 #define HZ_TO_MBPS(hz, w)	(mult_frac(w, hz, MBYTE))
 #define MBPS_TO_HZ(mbps, w)	(mult_frac(mbps, MBYTE, w))
 #define MBPS_TO_ICC(mbps)	(mult_frac(mbps, MBYTE, 1000))
@@ -150,7 +155,7 @@ static int populate_l3_opp_table(struct device *dev)
 		return -EINVAL;
 	}
 
-	ftbl_base = devm_ioremap(dev, res.start, resource_size(&res));
+	ftbl_base = ioremap(res.start, resource_size(&res));
 	if (!ftbl_base) {
 		dev_err(dev, "Unable to map ftbl-base!\n");
 		return -ENOMEM;
@@ -177,7 +182,7 @@ static int populate_l3_opp_table(struct device *dev)
 		prev_freq = freq;
 	}
 
-	devm_iounmap(dev, ftbl_base);
+	iounmap(ftbl_base);
 	use_cached_l3_freqs = true;
 
 	return 0;
@@ -216,7 +221,6 @@ int devfreq_add_icc(struct device *dev)
 	struct devfreq_dev_profile *p;
 	const char *gov_name;
 	int ret;
-	struct opp_table *opp_table;
 	u32 version;
 
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
@@ -237,10 +241,10 @@ int devfreq_add_icc(struct device *dev)
 
 	if (of_device_is_compatible(dev->of_node, "qcom,devfreq-icc-ddr")) {
 		version = (1 << of_fdt_get_ddrtype());
-		opp_table = dev_pm_opp_set_supported_hw(dev, &version, 1);
-		if (IS_ERR(opp_table)) {
+		ret = devm_pm_opp_set_supported_hw(dev, &version, 1);
+		if (ret) {
 			dev_err(dev, "Failed to set supported hardware\n");
-			return PTR_ERR(opp_table);
+			return ret;
 		}
 	}
 
@@ -265,15 +269,17 @@ int devfreq_add_icc(struct device *dev)
 	} else {
 		ret = dev_pm_opp_of_add_table(dev);
 	}
-	if (ret < 0)
+	if (ret < 0) {
 		dev_err(dev, "Couldn't parse OPP table:%d\n", ret);
+		return ret;
+	}
 
 	d->icc_path = of_icc_get(dev, NULL);
 	if (IS_ERR(d->icc_path)) {
 		ret = PTR_ERR(d->icc_path);
 		if (ret != -EPROBE_DEFER)
 			dev_err(dev, "Unable to register icc path: %d\n", ret);
-		return ret;
+		goto err_opp;
 	}
 
 	if (of_property_read_bool(dev->of_node, PROP_ACTIVE))
@@ -284,11 +290,20 @@ int devfreq_add_icc(struct device *dev)
 
 	d->df = devfreq_add_device(dev, p, gov_name, NULL);
 	if (IS_ERR(d->df)) {
+		ret = PTR_ERR(d->df);
 		icc_put(d->icc_path);
-		return PTR_ERR(d->df);
+		goto err_opp;
 	}
 
 	return 0;
+
+err_opp:
+	/* OPPs left behind make the retry after a deferred probe fail. */
+	if (d->spec->type == L3_HZ_DEV || d->spec->type == L3_MBPS_DEV)
+		dev_pm_opp_remove_all_dynamic(dev);
+	else
+		dev_pm_opp_of_remove_table(dev);
+	return ret;
 }
 
 int devfreq_remove_icc(struct device *dev)
@@ -319,9 +334,9 @@ static int devfreq_icc_probe(struct platform_device *pdev)
 	return devfreq_add_icc(&pdev->dev);
 }
 
-static int devfreq_icc_remove(struct platform_device *pdev)
+static void devfreq_icc_remove(struct platform_device *pdev)
 {
-	return devfreq_remove_icc(&pdev->dev);
+	devfreq_remove_icc(&pdev->dev);
 }
 
 static const struct devfreq_icc_spec spec[] = {
@@ -348,23 +363,7 @@ static struct platform_driver devfreq_icc_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
-
-static int __init devfreq_icc_init(void)
-{
-	int ret;
-
-	ret = platform_driver_register(&devfreq_icc_driver);
-	if (ret)
-		pr_err("devfreq_icc register failed %d\n", ret);
-	return ret;
-}
-late_initcall(devfreq_icc_init);
-
-static __exit void devfreq_icc_exit(void)
-{
-	platform_driver_unregister(&devfreq_icc_driver);
-}
-module_exit(devfreq_icc_exit);
+module_platform_driver(devfreq_icc_driver);
 
 MODULE_DESCRIPTION("Device DDR bandwidth voting driver MSM SoCs");
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

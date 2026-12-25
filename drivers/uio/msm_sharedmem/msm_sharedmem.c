@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2015-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2015-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023,2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define DRIVER_NAME "msm_sharedmem"
@@ -12,6 +13,8 @@
 #include <linux/err.h>
 #include <linux/of.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/of_reserved_mem.h>
 
 #include <soc/qcom/secure_buffer.h>
 
@@ -71,33 +74,43 @@ static int sharedmem_mmap(struct uio_info *info, struct vm_area_struct *vma)
 static void setup_shared_ram_perms(u32 client_id, phys_addr_t addr, u32 size,
 				   bool vm_nav_path)
 {
-	int ret;
-	u32 source_vmlist[1] = {VMID_HLOS};
+	struct qcom_scm_vmperm *dest_vmids;
+	u64 source_vmlist = BIT(VMID_HLOS);
+	int ret, nr;
 
 	if (client_id != MPSS_RMTS_CLIENT_ID)
 		return;
 
 	if (vm_nav_path) {
-		int dest_vmids[3] = {VMID_HLOS, VMID_MSS_MSA, VMID_NAV};
-		int dest_perms[3] = {PERM_READ|PERM_WRITE,
-				     PERM_READ|PERM_WRITE,
-					PERM_READ|PERM_WRITE};
+		nr = 3;
+		dest_vmids = kcalloc(nr, sizeof(struct qcom_scm_vmperm), GFP_KERNEL);
+		if (!dest_vmids) {
+			pr_err("failed to alloc memory when vm_nav_path=true\n");
+			return;
+		}
 
-		ret = hyp_assign_phys(addr, size, source_vmlist, 1, dest_vmids,
-					dest_perms, 3);
+		*dest_vmids = (struct qcom_scm_vmperm){VMID_HLOS, PERM_READ|PERM_WRITE};
+		*(dest_vmids + 1) = (struct qcom_scm_vmperm){VMID_MSS_MSA, PERM_READ|PERM_WRITE};
+		*(dest_vmids + 2) = (struct qcom_scm_vmperm){VMID_NAV, PERM_READ|PERM_WRITE};
 	} else {
-		int dest_vmids[2] = {VMID_HLOS, VMID_MSS_MSA};
-		int dest_perms[2] = {PERM_READ|PERM_WRITE,
-				     PERM_READ|PERM_WRITE};
-
-		ret = hyp_assign_phys(addr, size, source_vmlist, 1, dest_vmids,
-					dest_perms, 2);
+		nr = 2;
+		dest_vmids = kcalloc(nr, sizeof(struct qcom_scm_vmperm), GFP_KERNEL);
+		if (!dest_vmids) {
+			pr_err("failed to alloc memory when vm_nav_path=false\n");
+			return;
+		}
+		*dest_vmids = (struct qcom_scm_vmperm){VMID_HLOS, PERM_READ|PERM_WRITE};
+		*(dest_vmids + 1) = (struct qcom_scm_vmperm){VMID_MSS_MSA, PERM_READ|PERM_WRITE};
 	}
+
+	ret = qcom_scm_assign_mem(addr, size, &source_vmlist,
+					dest_vmids, nr);
+	kfree(dest_vmids);
 	if (ret != 0) {
 		if (ret == -EINVAL)
-			pr_warn("hyp_assign_phys is not supported!\n");
+			pr_warn("qcom_scm_assign_mem is not supported!\n");
 		else
-			pr_err("hyp_assign_phys failed IPA=0x016%pa size=%u err=%d\n",
+			pr_err("qcom_scm_assign_mem failed IPA=0x016%pa size=%u err=%d\n",
 				&addr, size, ret);
 	}
 }
@@ -107,6 +120,8 @@ static int msm_sharedmem_probe(struct platform_device *pdev)
 	int ret = 0;
 	struct uio_info *info = NULL;
 	struct resource *clnt_res = NULL;
+	struct device_node *mem_node;
+	struct reserved_mem *rmem;
 	u32 client_id = ((u32)~0U);
 	u32 shared_mem_size = 0;
 	u32 shared_mem_tot_sz = 0;
@@ -147,6 +162,30 @@ static int msm_sharedmem_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
+	/*
+	 * Use the reserved memory if it is defined for this device else
+	 * allocate from normal CMA poll.
+	 */
+	mem_node = of_parse_phandle(pdev->dev.of_node, "memory-region", 0);
+	if (mem_node) {
+		rmem = of_reserved_mem_lookup(mem_node);
+		of_node_put(mem_node);
+
+		if (!rmem) {
+			pr_err("failed to acquire memory region\n");
+			return -EINVAL;
+		}
+
+		ret = of_reserved_mem_device_init(&pdev->dev);
+		if (ret) {
+			pr_err("failed to init. memory region to dev:%d\n", ret);
+			return ret;
+		}
+
+		shared_mem_pyhsical = rmem->base;
+		pr_info("Allocated memory from shared DMA poll\n");
+	}
+
 	if (shared_mem_pyhsical == 0) {
 		is_addr_dynamic = true;
 
@@ -166,8 +205,10 @@ static int msm_sharedmem_probe(struct platform_device *pdev)
 
 		shared_mem = dma_alloc_coherent(&pdev->dev, shared_mem_tot_sz,
 					&shared_mem_pyhsical, GFP_KERNEL);
-		if (shared_mem == NULL)
+		if (shared_mem == NULL) {
+			pr_err("failed to alloc memory %d\n", shared_mem_tot_sz);
 			return -ENOMEM;
+		}
 		if (guard_memory)
 			shared_mem_pyhsical += SZ_4K;
 	}
@@ -203,13 +244,11 @@ out:
 	return ret;
 }
 
-static int msm_sharedmem_remove(struct platform_device *pdev)
+static void msm_sharedmem_remove(struct platform_device *pdev)
 {
 	struct uio_info *info = dev_get_drvdata(&pdev->dev);
 
 	uio_unregister_device(info);
-
-	return 0;
 }
 
 static const struct of_device_id msm_sharedmem_of_match[] = {
@@ -248,4 +287,4 @@ static void __exit msm_sharedmem_exit(void)
 module_init(msm_sharedmem_init);
 module_exit(msm_sharedmem_exit);
 
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");

@@ -12,8 +12,6 @@ struct sk_buff;
 
 #define QRTR_DEL_PROC_MAGIC	0xe111
 
-#define MAX_NON_WAKE_SVC_LEN    5
-
 /**
  * struct qrtr_endpoint - endpoint handle
  * @xmit: Callback for outgoing packets
@@ -41,17 +39,19 @@ struct qrtr_array {
 };
 
 int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int net_id,
-			   bool rt, struct qrtr_array *svc_arr);
+			   bool rt, struct qrtr_array *no_wake);
 
 void qrtr_endpoint_unregister(struct qrtr_endpoint *ep);
 
 int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len);
 
-void qrtr_ns_init(void);
+int qrtr_ns_init(void);
 
 void qrtr_ns_remove(void);
 
 int qrtr_peek_pkt_size(const void *data);
 
-unsigned int qrtr_get_service_id(unsigned int node_id, unsigned int port_id);
+int qrtr_get_service_id(unsigned int node_id, unsigned int port_id);
+
+void qrtr_print_wakeup_reason(const void *data);
 #endif

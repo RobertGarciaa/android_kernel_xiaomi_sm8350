@@ -5,6 +5,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/of_platform.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/of_device.h>
@@ -23,7 +24,7 @@
 #include <soc/snd_event.h>
 #include <ipc/apr.h>
 #include "adsp_err.h"
-#define DEBUG
+
 #define TIMEOUT_MS 1000
 /*
  * AVS bring up in the modem is optimized for the new
@@ -480,7 +481,7 @@ static int32_t aprv2_core_fn_q(struct apr_client_data *data, void *priv)
 		if (data->payload_size != ((sizeof(struct avcs_load_unload_modules_sec_payload)
 			* rsp_payload->num_modules) + sizeof(uint32_t))) {
 			pr_err("%s: payload size greater than expected size %d\n",
-				__func__,data->payload_size);
+				 __func__, data->payload_size);
 			return -EINVAL;
 		}
 		memcpy(rsp_payload, data->payload, data->payload_size);
@@ -1225,7 +1226,7 @@ int q6core_create_lpass_npa_client(uint32_t node_id, char *client_name,
 	cmd_ptr->hdr.token = 0;
 	cmd_ptr->hdr.opcode = AVCS_CMD_CREATE_LPASS_NPA_CLIENT;
 	cmd_ptr->node_id = AVCS_SLEEP_ISLAND_CORE_DRIVER_NODE_ID;
-	strlcpy(cmd_ptr->client_name, client_name,
+	strscpy(cmd_ptr->client_name, client_name,
 			sizeof(cmd_ptr->client_name));
 
 	pr_debug("%s: create lpass npa client opcode[0x%x] node id[0x%x]\n",
@@ -2060,7 +2061,7 @@ static int q6core_is_avs_up(int32_t *avs_state)
 	if (!adsp_ready) {
 		pr_err_ratelimited("%s: Timeout. ADSP Audio is not ready\n",
 				   __func__);
-		ret = -ETIMEDOUT;
+		ret = -EPROBE_DEFER;
 	}
 
 	return ret;
@@ -2130,11 +2131,10 @@ err:
 	return rc;
 }
 
-static int q6core_remove(struct platform_device *pdev)
+static void q6core_remove(struct platform_device *pdev)
 {
 	snd_event_client_deregister(&pdev->dev);
 	of_platform_depopulate(&pdev->dev);
-	return 0;
 }
 
 static const struct of_device_id q6core_of_match[]  = {

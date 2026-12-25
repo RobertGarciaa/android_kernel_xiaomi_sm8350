@@ -38,6 +38,8 @@
 #define WAN_IOCTL_GET_WAN_MTU                20
 #define WAN_IOCTL_NOTIFY_NAT_MOVE_RES        21
 #define WAN_IOCTL_NOTIFY_DUAL_BACKHAUL_INFO   22
+/* 6.1 addition, numbered after the 5.4 ioctls */
+#define WAN_IOCTL_SET_DATA_QUOTA_WARNING     23
 
 /* User space may not have this defined. */
 #ifndef IFNAMSIZ
@@ -76,6 +78,31 @@ struct wan_ioctl_set_data_quota {
 	char     interface_name[IFNAMSIZ];
 	uint64_t quota_mbytes;
 	uint8_t  set_quota;
+};
+
+/**
+ * struct wan_ioctl_set_data_quota_warning - structure used for
+ *                                   WAN_IOCTL_SET_DATA_QUOTA_WARNING IOCTL.
+ *
+ * @interface_name:  Name of the interface on which to set the quota or
+ *                   warning.
+ * @quota_mbytes:    Quota (in Mbytes) for the above interface.
+ * @set_quota:       Indicate whether to set the quota (use 1) or
+ *                   unset the quota.
+ * @set_warning:     Indicate whether to set the warning (use 1) or
+ *                   unset the warning.
+ * @warning_mbytes:  Warning (in Mbytes) for the above interface.
+ *
+ * The structure to be used by the user space in order to request
+ * a quota to be set on a specific interface (by specifying its name).
+ */
+struct wan_ioctl_set_data_quota_warning {
+	char     interface_name[IFNAMSIZ];
+	uint64_t quota_mbytes;
+	uint8_t  set_quota;
+	uint8_t  set_warning;
+	uint16_t padding2;
+	uint64_t warning_mbytes;
 };
 
 struct wan_ioctl_set_tether_client_pipe {
@@ -283,4 +310,8 @@ struct wan_ioctl_query_per_client_stats {
 #define WAN_IOC_NOTIFY_NAT_MOVE_RES _IOWR(WAN_IOC_MAGIC, \
 	WAN_IOCTL_NOTIFY_NAT_MOVE_RES, \
 	bool)
+#define WAN_IOC_SET_DATA_QUOTA_WARNING _IOWR(WAN_IOC_MAGIC, \
+		WAN_IOCTL_SET_DATA_QUOTA_WARNING, \
+		struct wan_ioctl_set_data_quota_warning)
+
 #endif /* _RMNET_IPA_FD_IOCTL_H */

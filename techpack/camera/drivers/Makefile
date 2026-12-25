@@ -159,11 +159,12 @@ camera-$(CONFIG_SPECTRA_SENSOR) += \
 	cam_sensor_module/cam_eeprom/cam_eeprom_dev.o \
 	cam_sensor_module/cam_eeprom/cam_eeprom_core.o  \
 	cam_sensor_module/cam_eeprom/cam_eeprom_soc.o \
+	cam_sensor_module/cam_flash/cam_flash_dev.o \
+	cam_sensor_module/cam_flash/cam_flash_core.o \
+	cam_sensor_module/cam_flash/cam_flash_soc.o \
 	cam_sensor_module/cam_ois/cam_ois_dev.o \
 	cam_sensor_module/cam_ois/cam_ois_core.o \
 	cam_sensor_module/cam_ois/cam_ois_soc.o \
-	cam_sensor_module/cam_ois/Sem1215.o \
-	cam_sensor_module/cam_ois/Lc898128.o \
 	cam_sensor_module/cam_sensor/cam_sensor_dev.o \
 	cam_sensor_module/cam_sensor/cam_sensor_core.o \
 	cam_sensor_module/cam_sensor/cam_sensor_soc.o \

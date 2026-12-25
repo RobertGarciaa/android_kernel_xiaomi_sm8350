@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2015-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _SDE_HW_PINGPONG_H
@@ -9,11 +10,15 @@
 #include "sde_hw_catalog.h"
 #include "sde_hw_mdss.h"
 #include "sde_hw_util.h"
-#include "sde_hw_blk.h"
 #include <drm/msm_drm_pp.h>
 
 struct sde_hw_pingpong;
 struct sde_hw_merge_3d;
+
+#define DITHER_DEPTH_MAP_INDEX 9
+static u32 dither_depth_map[DITHER_DEPTH_MAP_INDEX] = {
+	0, 0, 0, 0, 0, 1, 2, 3, 3
+};
 
 struct sde_hw_dsc_cfg {
 	u8 enable;
@@ -102,12 +107,6 @@ struct sde_hw_pingpong_ops {
 	void (*disable_dsc)(struct sde_hw_pingpong *pp);
 
 	/**
-	 * Get DSC status
-	 * @Return: register value of DSC config
-	 */
-	u32 (*get_dsc_status)(struct sde_hw_pingpong *pp);
-
-	/**
 	 * Program the dither hw block
 	 */
 	int (*setup_dither)(struct sde_hw_pingpong *pp, void *cfg, size_t len);
@@ -132,6 +131,11 @@ struct sde_hw_pingpong_ops {
 	 * get PP features supported by this instance
 	 */
 	unsigned long (*get_hw_caps)(struct sde_hw_pingpong *pp);
+
+	/**
+	 * set_ppb_fifo_size - set ppb latency buffer size to a fixed value
+	 */
+	void (*set_ppb_fifo_size)(struct sde_hw_pingpong *pp, u32 pixels);
 };
 
 struct sde_hw_merge_3d_ops {
@@ -148,7 +152,6 @@ struct sde_hw_merge_3d_ops {
 };
 
 struct sde_hw_merge_3d {
-	struct sde_hw_blk base;
 	struct sde_hw_blk_reg_map hw;
 
 	/* merge_3d */
@@ -160,12 +163,14 @@ struct sde_hw_merge_3d {
 };
 
 struct sde_hw_pingpong {
-	struct sde_hw_blk base;
 	struct sde_hw_blk_reg_map hw;
 
 	/* pingpong */
 	enum sde_pingpong idx;
 	const struct sde_pingpong_cfg *caps;
+
+	/* associated dcwb idx */
+	enum sde_dcwb dcwb_idx;
 
 	/* associated 3d_merge */
 	struct sde_hw_merge_3d *merge_3d;
@@ -175,13 +180,13 @@ struct sde_hw_pingpong {
 };
 
 /**
- * sde_hw_pingpong - convert base object sde_hw_base to container
- * @hw: Pointer to base hardware block
+ * to_sde_hw_pingpong - convert base hw object to sde_hw_pingpong container
+ * @hw: Pointer to hardware block register map object
  * return: Pointer to hardware block container
  */
-static inline struct sde_hw_pingpong *to_sde_hw_pingpong(struct sde_hw_blk *hw)
+static inline struct sde_hw_pingpong *to_sde_hw_pingpong(struct sde_hw_blk_reg_map *hw)
 {
-	return container_of(hw, struct sde_hw_pingpong, base);
+	return container_of(hw, struct sde_hw_pingpong, hw);
 }
 
 /**
@@ -192,15 +197,15 @@ static inline struct sde_hw_pingpong *to_sde_hw_pingpong(struct sde_hw_blk *hw)
  * @m:    Pointer to mdss catalog data
  * Returns: Error code or allocated sde_hw_pingpong context
  */
-struct sde_hw_pingpong *sde_hw_pingpong_init(enum sde_pingpong idx,
+struct sde_hw_blk_reg_map *sde_hw_pingpong_init(enum sde_pingpong idx,
 		void __iomem *addr,
 		struct sde_mdss_cfg *m);
 
 /**
  * sde_hw_pingpong_destroy - destroys pingpong driver context
  *	should be called to free the context
- * @pp:   Pointer to PP driver context returned by sde_hw_pingpong_init
+ * @hw: Pointer to hardware block register map object
  */
-void sde_hw_pingpong_destroy(struct sde_hw_pingpong *pp);
+void sde_hw_pingpong_destroy(struct sde_hw_blk_reg_map *hw);
 
 #endif /*_SDE_HW_PINGPONG_H */

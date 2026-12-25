@@ -34,7 +34,7 @@
 	#size-cells = <2>;
 
 	chosen {
-		bootargs = "log_buf_len=256K earlycon=msm_geni_serial,0x98c000 rcupdate.rcu_expedited=1 rcu_nocbs=0-7 kpti=off";
+		bootargs = "log_buf_len=256K earlycon=msm_geni_serial,0x98c000 rcupdate.rcu_expedited=1 rcu_nocbs=0-7 kpti=off noirqdebug";
 	};
 
 	memory { device_type = "memory"; reg = <0 0 0 0>; };
@@ -300,9 +300,9 @@
 		reg = <0x0 0x80000000 0x0 0x600000>;
 	};
 
-	xbl_aop_mem: xbl_aop_region@80600000 {
+	xbl_aop_mem: xbl_aop_region@80700000 {
 		no-map;
-		reg = <0x0 0x80600000 0x0 0x260000>;
+		reg = <0x0 0x80700000 0x0 0x160000>;
 	};
 
 	cmd_db: reserved-memory@80860000 {
@@ -348,47 +348,72 @@
 
 	pil_adsp_mem: pil_adsp_region@86100000 {
 		no-map;
-		reg = <0x0 0x86100000 0x0 0x3900000>;
+		reg = <0x0 0x86100000 0x0 0x2100000>;
 	};
 
-	pil_slpi_mem: pil_slpi_region@89a00000 {
+	pil_slpi_mem: pil_slpi_region@88200000 {
 		no-map;
-		reg = <0x0 0x89a00000 0x0 0x2f00000>;
+		reg = <0x0 0x88200000 0x0 0x1500000>;
 	};
 
-	pil_cdsp_mem: pil_cdsp_region@8c900000 {
+	pil_cdsp_mem: pil_cdsp_region@89700000 {
 		no-map;
-		reg = <0x0 0x8c900000 0x0 0x1e00000>;
+		reg = <0x0 0x89700000 0x0 0x1e00000>;
 	};
 
-	pil_ipa_fw_mem: pil_ipa_fw_region@8e700000 {
+	pil_ipa_fw_mem: pil_ipa_fw_region@8b500000 {
 		no-map;
-		reg = <0x0 0x8e700000 0x0 0x10000>;
+		reg = <0x0 0x8b500000 0x0 0x10000>;
 	};
 
-	pil_ipa_gsi_mem: pil_ipa_gsi_region@8e710000 {
+	pil_ipa_gsi_mem: pil_ipa_gsi_region@8b510000 {
 		no-map;
-		reg = <0x0 0x8e710000 0x0 0xa000>;
+		reg = <0x0 0x8b510000 0x0 0xa000>;
 	};
 
-	pil_gpu_mem: pil_gpu_region@8e71a000 {
+	pil_gpu_mem: pil_gpu_region@8b51a000 {
 		no-map;
-		reg = <0x0 0x8e71a000 0x0 0x2000>;
+		reg = <0x0 0x8b51a000 0x0 0x2000>;
 	};
 
-	pil_spss_mem: pil_spss_region@8e800000 {
+	pil_spss_mem: pil_spss_region@8b600000 {
 		no-map;
-		reg = <0x0 0x8e800000 0x0 0x100000>;
+		reg = <0x0 0x8b600000 0x0 0x100000>;
 	};
 
-	pil_modem_mem: modem_region@8f000000 {
+	pil_modem_mem: modem_region@8b800000 {
 		no-map;
-		reg = <0x0 0x8f000000 0x0 0x10000000>;
+		reg = <0x0 0x8b800000 0x0 0x10000000>;
+	};
+
+	hyp_reserved_mem: qheebsp_dbg_vm_hyp_region@d0000000 {
+		no-map;
+		//reg = <0x0 0xd0000000 0x0 0x800000>;
+	};
+
+	pil_trustedvm_mem: pil_trustedvm_region@d0800000 {
+		no-map;
+		//reg = <0x0 0xd0800000 0x0 0x76f7000>;
+	};
+
+	qrtr_shbuf: qrtr-shmem {
+		no-map;
+		//reg = <0x0 0xd7ef7000 0x0 0x9000>;
+	};
+
+	chan0_shbuf: neuron_block@0 {
+		no-map;
+		//reg = <0x0 0xd7f00000 0x0 0x80000>;
+	};
+
+	chan1_shbuf: neuron_block@1 {
+		no-map;
+		//reg = <0x0 0xd7f80000 0x0 0x80000>;
 	};
 
 	removed_mem: removed_region@d8800000 {
 		no-map;
-		reg = <0x0 0xd8800000 0x0 0xA000000>;
+		reg = <0x0 0xd8800000 0x0 0x6800000>;
 	};
 
 	adsp_mem: adsp_region {
@@ -428,7 +453,7 @@
 		alloc-ranges = <0x0 0x00000000 0x0 0xffffffff>;
 		reusable;
 		alignment = <0x0 0x400000>;
-		size = <0x0 0x1800000>;
+		size = <0x0 0x2C00000>;
 	};
 
 	qseecom_ta_mem: qseecom_ta_region {
@@ -452,7 +477,7 @@
 		alloc-ranges = <0x0 0x00000000 0x0 0xffffffff>;
 		reusable;
 		alignment = <0x0 0x400000>;
-		size = <0x0 0x1400000>;
+		size = <0x0 0x2000000>;
 	};
 
 	/* global autoconfigured region for contiguous allocations */
@@ -489,7 +514,7 @@
 	};
 
 	splash_memory:splash_region {
-		reg = <0x0 0xea600000 0x0 0x02300000>;
+		reg = <0x0 0xe1000000 0x0 0x02300000>;
 		label = "cont_splash_region";
 	};
 
@@ -508,7 +533,7 @@
 	};
 
 	dfps_data_memory: dfps_data_region {
-		reg = <0x0 0xec900000 0x0 0x0100000>;
+		reg = <0x0 0xe3300000 0x0 0x0100000>;
 		label = "dfps_data_region";
 	};
 
@@ -523,6 +548,14 @@
 		alloc-ranges = <0x0 0x00000000 0x0 0xdfffffff>;
 		alignment = <0x0 0x100000>;
 		size = <0x0 0x800000>;
+	};
+
+	non_secure_display_memory: non_secure_display_region {
+		compatible = "shared-dma-pool";
+		alloc-ranges = <0x0 0x00000000 0x0 0xffffffff>;
+		reusable;
+		alignment = <0x0 0x400000>;
+		size = <0x0 0x6400000>;
 	};
 };
 
@@ -568,29 +601,53 @@
 		};
 	};
 
-	slim_aud: slim@3ac0000 {
-		cell-index = <1>;
-		compatible = "qcom,slim-ngd";
-		reg = <0x3ac0000 0x2c000>,
-			<0x3a84000 0x22000>;
-		reg-names = "slimbus_physical", "slimbus_bam_physical";
-		interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>,
-				<GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "slimbus_irq", "slimbus_bam_irq";
-		qcom,apps-ch-pipes = <0x0>;
-		qcom,ea-pc = <0x350>;
+	slimbam: dma-controller@3a84000 {
+		compatible = "qcom,bam-v1.7.0";
+		reg = <0x3a84000 0x20000>;
+		interrupts = <GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>;
+		#dma-cells = <1>;
+		qcom,controlled-remotely;
+		num-channels = <31>;
+		qcom,ee = <1>;
+		qcom,num-ees = <2>;
 		iommus = <&apps_smmu 0x1826 0x0>;
 		qcom,iommu-dma-addr-pool = <0x40000000 0x10000000>;
 		qcom,iommu-geometry = <0x40000000 0x10000000>;
 		qcom,iommu-dma = "fastmap";
 		status = "ok";
+	};
 
-		/* Slimbus Slave DT for QCA6490 */
-		btfmslim_codec: qca6490 {
-			compatible = "qcom,btfmslim_slave";
-			elemental-addr = [00 01 21 02 17 02];
-			qcom,btfm-slim-ifd = "btfmslim_slave_ifd";
-			qcom,btfm-slim-ifd-elemental-addr = [00 00 21 02 17 02];
+	/*
+	 * 6.1 uses the upstream SLIMbus NGD driver (qcom-ngd-ctrl): its message
+	 * queues run over the BAM above instead of the 5.4 SPS driver, and the
+	 * satellite (ngd@1, NGD base 0x1000 like 5.4 cell-index 1) carries the
+	 * slave devices with upstream "slimMID,PID" compatibles.
+	 */
+	slim_aud: slim@3ac0000 {
+		compatible = "qcom,slim-ngd-v1.5.0";
+		reg = <0x3ac0000 0x2c000>;
+		interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
+		dmas = <&slimbam 3>, <&slimbam 4>;
+		dma-names = "rx", "tx";
+		iommus = <&apps_smmu 0x1826 0x0>;
+		qcom,iommu-dma-addr-pool = <0x40000000 0x10000000>;
+		qcom,iommu-geometry = <0x40000000 0x10000000>;
+		qcom,iommu-dma = "fastmap";
+		qcom,ssr-name = "adsp";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "ok";
+
+		ngd@1 {
+			reg = <1>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+
+			/* QCA6490 PGD, enumeration address 00 01 21 02 17 02 */
+			btfmslim_codec: btfmslim@1,0 {
+				compatible = "slim217,221";
+				reg = <1 0>;
+			};
 		};
 	};
 
@@ -2101,11 +2158,6 @@
 			reg = <0x6d0 0xc>;
 		};
 
-		display_config_offset@ba4 {
-			compatible = "qcom,msm-imem-display_config_offset";
-			reg = <0xba4 0x10>;
-		};
-
 		pil@94c {
 			compatible = "qcom,msm-imem-pil";
 			reg = <0x94c 0xc8>;
@@ -2165,6 +2217,7 @@
 			class = "message-queue";
 			direction = "receive";
 			max-size = <0 65536>;
+			//shared-buffer = <&chan0_shbuf>;
 			qcom,primary;
 			haven-label = <1>;
 			peer-name = <2>;
@@ -2176,6 +2229,7 @@
 			class = "message-queue";
 			direction = "send";
 			max-size = <0 65536>;
+			//shared-buffer = <&chan1_shbuf>;
 			qcom,primary;
 			haven-label = <2>;
 			peer-name = <2>;
@@ -2200,6 +2254,7 @@
 		qcom,master;
 		haven-label = <3>;
 		peer-name = <2>;
+		//shared-buffer = <&qrtr_shbuf>;
 	};
 
 	jtag_mm0: jtagmm@7040000 {
@@ -2994,7 +3049,7 @@
 
 	qcom,rmtfs_sharedmem@0 {
 		compatible = "qcom,sharedmem-uio";
-		reg = <0x0 0x300000>;
+		reg = <0x0 0x280000>;
 		reg-names = "rmtfs";
 		qcom,client-id = <0x00000001>;
 	};
@@ -3414,7 +3469,7 @@
 		compatible = "qcom,msm-fastrpc-compute";
 		qcom,adsp-remoteheap-vmid = <22 37>;
 		qcom,fastrpc-adsp-audio-pdr;
-		qcom,fastrpc-adsp-sensors-pdr;
+		qcom,fastrpc-slpi-sensors-pdr;
 		qcom,rpc-latency-us = <235>;
 		qcom,fastrpc-gids = <2908>;
 		qcom,qos-cores = <0 1 2 3>;
@@ -5169,6 +5224,7 @@
 		status = "ok";
 		qcom,pas-id = <28>;
 		qcom,firmware-name = "trustedvm";
+		//memory-region = <&pil_trustedvm_mem>;
 	};
 
 	qcom,guestvm_loader {
@@ -5358,7 +5414,6 @@
 		qcom,tcs_offset_int_pow_amp_vreg = <0x4D0>;
 		use-pm-domain;
 		cnss-enable-self-recovery;
-		use-nv-mac;
 		qcom,same-dt-multi-dev;
 
 		vdd-wlan-aon-supply = <&S2E>;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef THERMAL_SENSOR_SERVICE_V01_H
@@ -42,7 +43,7 @@ struct ts_get_sensor_list_resp_msg_v01 {
 	u32 sensor_list_ext01_len;
 	struct ts_sensor_type_v01 sensor_list_ext01[QMI_TS_SENSOR_LIST_EXT01_MAX_V01];
 };
-#define TS_GET_SENSOR_LIST_RESP_MSG_V01_MAX_MSG_LEN 3183
+#define TS_GET_SENSOR_LIST_RESP_MSG_V01_MAX_MSG_LEN 1067
 extern struct qmi_elem_info ts_get_sensor_list_resp_msg_v01_ei[];
 
 struct ts_register_notification_temp_req_msg_v01 {

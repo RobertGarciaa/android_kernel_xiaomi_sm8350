@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2016-2020, 2021 The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _DSI_PANEL_H_
@@ -11,8 +12,10 @@
 #include <linux/bitops.h>
 #include <linux/errno.h>
 #include <linux/backlight.h>
+#include <linux/i2c.h>
 #include <drm/drm_panel.h>
 #include <drm/msm_drm.h>
+#include <drm/msm_drm_pp.h>
 
 #include "dsi_defs.h"
 #include "dsi_ctrl_hw.h"
@@ -24,18 +27,21 @@
 #define MAX_BL_LEVEL 4096
 #define MAX_BL_SCALE_LEVEL 1024
 #define MAX_SV_BL_SCALE_LEVEL 65535
+#define SV_BL_SCALE_CAP (MAX_SV_BL_SCALE_LEVEL * 4)
 #define DSI_CMD_PPS_SIZE 135
 
 #define DSI_CMD_PPS_HDR_SIZE 7
 #define DSI_MODE_MAX 32
 
 /*
- * Defining custom dsi msg flag,
- * continued from drm_mipi_dsi.h
- * Override to use async transfer
+ * Defining custom dsi msg flag.
+ * Using upper byte of flag field for custom DSI flags.
+ * Lower byte flags specified in drm_mipi_dsi.h.
  */
 #define MIPI_DSI_MSG_ASYNC_OVERRIDE BIT(4)
 #define MIPI_DSI_MSG_CMD_DMA_SCHED BIT(5)
+#define MIPI_DSI_MSG_BATCH_COMMAND BIT(6)
+#define MIPI_DSI_MSG_UNICAST_COMMAND BIT(7)
 
 enum dsi_panel_rotation {
 	DSI_PANEL_ROTATE_NONE = 0,
@@ -87,16 +93,20 @@ struct dsi_dfps_capabilities {
 };
 
 struct dsi_qsync_capabilities {
-	/* qsync disabled if qsync_min_fps = 0 */
+	bool qsync_support;
 	u32 qsync_min_fps;
 	u32 *qsync_min_fps_list;
 	int qsync_min_fps_list_len;
 };
 
+struct dsi_avr_capabilities {
+	u32 avr_step_fps;
+	u32 *avr_step_fps_list;
+	u32 avr_step_fps_list_len;
+};
+
 struct dsi_dyn_clk_caps {
 	bool dyn_clk_support;
-	u32 *bit_clk_list;
-	u32 bit_clk_list_len;
 	enum dsi_dyn_clk_feature_type type;
 	bool maintain_const_fps;
 };
@@ -121,13 +131,21 @@ struct dsi_backlight_config {
 	u32 bl_min_level;
 	u32 bl_max_level;
 	u32 brightness_max_level;
+	/* current brightness value */
+	u32 brightness;
 	u32 bl_level;
 	u32 bl_scale;
 	u32 bl_scale_sv;
 	bool bl_inverted_dbv;
+	bool bl_remap;
+	u32 brightness_default_level;
+	/* level last sent to the panel, also while HBM/FOD HBM holds it */
 	u32 real_bl_level;
-	bool allow_bl_update;
-	u32 unset_bl_level;
+	/* digital dimming backlight LUT */
+	struct drm_msm_dimming_bl_lut *dimming_bl_lut;
+	u32 dimming_min_bl;
+	u32 dimming_status;
+	bool user_disable_notification;
 
 	int en_gpio;
 	/* PWM params */
@@ -185,11 +203,23 @@ struct dsi_panel_spr_info {
 	enum msm_display_spr_pack_type pack_type;
 };
 
-struct dsi_tlmm_gpio {
-	u32 num;
-	u32 addr;
-	u32 size;
-	const char *name;
+struct dsi_panel_i2c_cmd {
+	const u8 *data;
+	u32 len;
+	u32 post_wait_ms;
+	u8 slave_addr;
+};
+
+struct dsi_panel_i2c_cmd_set {
+	struct dsi_panel_i2c_cmd *cmds;
+	u32 count;
+};
+
+struct dsi_panel_i2c_config {
+	bool i2c_support;
+	struct i2c_adapter *left_adapter;
+	struct i2c_adapter *right_adapter;
+	struct dsi_panel_i2c_cmd_set cmd_set;
 };
 
 struct dsi_panel;
@@ -203,12 +233,25 @@ struct dsi_panel_ops {
 	int (*bl_unregister)(struct dsi_panel *panel);
 	int (*parse_gpios)(struct dsi_panel *panel);
 	int (*parse_power_cfg)(struct dsi_panel *panel);
+	int (*trigger_esd_attack)(struct dsi_panel *panel);
 };
 
-enum dsi_doze_mode_type {
-	DSI_DOZE_MODE_NOLP,
-	DSI_DOZE_MODE_LP_LBM,
-	DSI_DOZE_MODE_LP_HBM,
+struct dsi_panel_calib_data {
+	char *data;
+	size_t len;
+};
+
+struct dsi_panel_lhbm_config {
+	bool enable;
+	u32 alpha_reg;
+	u32 alpha_size;
+	u32 *alpha;
+};
+
+#define BRIGHTNESS_ALPHA_PAIR_LEN 2
+struct brightness_alpha_pair {
+	u16 brightness;
+	u8 alpha;
 };
 
 struct dsi_panel {
@@ -216,6 +259,7 @@ struct dsi_panel {
 	const char *type;
 	struct device_node *panel_of_node;
 	struct mipi_dsi_device mipi_device;
+	bool panel_ack_disabled;
 
 	struct mutex panel_lock;
 	struct drm_panel drm_panel;
@@ -232,6 +276,7 @@ struct dsi_panel {
 	struct dsi_dfps_capabilities dfps_caps;
 	struct dsi_dyn_clk_caps dyn_clk_caps;
 	struct dsi_panel_phy_props phy_props;
+	bool dsc_switch_supported;
 
 	struct dsi_display_mode *cur_mode;
 	u32 num_timing_nodes;
@@ -243,6 +288,7 @@ struct dsi_panel {
 	struct dsi_pinctrl_info pinctrl;
 	struct drm_panel_hdr_properties hdr_props;
 	struct drm_panel_esd_config esd_config;
+	struct dsi_panel_lhbm_config lhbm_config;
 
 	struct dsi_parser_utils utils;
 
@@ -251,13 +297,13 @@ struct dsi_panel {
 	bool ulps_suspend_enabled;
 	bool allow_phy_power_off;
 	bool reset_gpio_always_on;
+	bool calibration_enabled;
 	atomic_t esd_recovery_pending;
 
-	bool is_twm_en;
-	bool skip_panel_off;
 	bool panel_initialized;
 	bool te_using_watchdog_timer;
 	struct dsi_qsync_capabilities qsync_caps;
+	struct dsi_avr_capabilities avr_caps;
 
 	char dce_pps_cmd[DSI_CMD_PPS_SIZE];
 	enum dsi_dms_mode dms_mode;
@@ -272,19 +318,17 @@ struct dsi_panel {
 	int power_mode;
 	enum dsi_panel_physical_type panel_type;
 
-	struct dsi_tlmm_gpio *tlmm_gpio;
-	u32 tlmm_gpio_count;
-
 	struct dsi_panel_ops panel_ops;
 
-	enum dsi_doze_mode_type doze_mode_active;
-	enum dsi_doze_mode_type doze_mode_requested;
-	bool aod_nolp_command_enabled;
-
+	bool hbm_state;
+	bool dc_state;
 	bool fod_hbm_enabled;
-	bool fod_hbm_requested;
 	bool fod_ui;
-	int local_hbm_on_1000nit_51_index;
+	struct brightness_alpha_pair *fod_dim_lut;
+	unsigned int fod_dim_lut_len;
+	u8 fod_dim_alpha;
+	struct dsi_panel_calib_data calib_data;
+	struct dsi_panel_i2c_config i2c_config;
 };
 
 static inline bool dsi_panel_ulps_feature_enabled(struct dsi_panel *panel)
@@ -318,8 +362,6 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 				const char *type,
 				int topology_override,
 				bool trusted_vm_env);
-
-int dsi_panel_trigger_esd_attack(struct dsi_panel *panel, bool trusted_vm_env);
 
 void dsi_panel_put(struct dsi_panel *panel);
 
@@ -362,6 +404,11 @@ int dsi_panel_enable(struct dsi_panel *panel);
 
 int dsi_panel_post_enable(struct dsi_panel *panel);
 
+int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status);
+bool dsi_panel_get_fod_ui(struct dsi_panel *panel);
+void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status);
+u8 dsi_panel_get_fod_dim_alpha(struct dsi_panel *panel);
+
 int dsi_panel_pre_disable(struct dsi_panel *panel);
 
 int dsi_panel_disable(struct dsi_panel *panel);
@@ -382,10 +429,13 @@ int dsi_panel_send_qsync_off_dcs(struct dsi_panel *panel,
 int dsi_panel_send_roi_dcs(struct dsi_panel *panel, int ctrl_idx,
 		struct dsi_rect *roi);
 
-int dsi_panel_pre_mode_switch_to_video(struct dsi_panel *panel);
-int dsi_panel_pre_mode_switch_to_cmd(struct dsi_panel *panel);
-int dsi_panel_mode_switch_to_cmd(struct dsi_panel *panel);
-int dsi_panel_mode_switch_to_vid(struct dsi_panel *panel);
+int dsi_panel_switch_video_mode_out(struct dsi_panel *panel);
+
+int dsi_panel_switch_cmd_mode_out(struct dsi_panel *panel);
+
+int dsi_panel_switch_cmd_mode_in(struct dsi_panel *panel);
+
+int dsi_panel_switch_video_mode_in(struct dsi_panel *panel);
 
 int dsi_panel_switch(struct dsi_panel *panel);
 
@@ -420,11 +470,4 @@ int dsi_panel_create_cmd_packets(const char *data, u32 length, u32 count,
 void dsi_panel_destroy_cmd_packets(struct dsi_panel_cmd_set *set);
 
 void dsi_panel_dealloc_cmd_packets(struct dsi_panel_cmd_set *set);
-
-int dsi_panel_is_fod_hbm_applied(struct dsi_panel *panel);
-int dsi_panel_get_fod_hbm(struct dsi_panel *panel);
-int dsi_panel_apply_requested_fod_hbm(struct dsi_panel *panel);
-void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status);
-void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status);
-
 #endif /* _DSI_PANEL_H_ */

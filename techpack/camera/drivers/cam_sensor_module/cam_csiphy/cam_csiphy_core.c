@@ -5,9 +5,8 @@
  */
 
 #include <linux/module.h>
-#include <linux/hwid.h>
 
-#include <dt-bindings/msm/msm-camera.h>
+#include <dt-bindings/msm-camera.h>
 
 #include "cam_compat.h"
 #include "cam_csiphy_core.h"
@@ -38,6 +37,10 @@
 /* Mask to enable skew calibration registers */
 #define SKEW_CAL_MASK 0x2
 
+#ifdef CONFIG_MOT_SECURE_CAMERA
+#define QCOM_SCM_EBUSY_MAX_RETRY  5
+#endif
+
 static DEFINE_MUTEX(active_csiphy_cnt_mutex);
 
 static int csiphy_dump;
@@ -50,13 +53,6 @@ struct g_csiphy_data {
 
 static struct g_csiphy_data g_phy_data[MAX_CSIPHY] = {{0, 0}};
 static int active_csiphy_hw_cnt;
-
-static int csiphy_override_cnt  = 6;
-static int csiphy_override[100] = {0x9B4,0x8,0xAB4,0x8,0xBB4,0x8};
-module_param_array(csiphy_override, int, &csiphy_override_cnt, 0644);
-
-static int csiphy_hack_rate_mb = 3500;
-module_param(csiphy_hack_rate_mb, int, 0644);
 
 int32_t cam_csiphy_get_instance_offset(
 	struct csiphy_device *csiphy_dev,
@@ -211,11 +207,11 @@ static int32_t cam_csiphy_update_secure_info(
 	switch (csiphy_dev->hw_version) {
 	case CSIPHY_VERSION_V201:
 	case CSIPHY_VERSION_V125:
+	case CSIPHY_VERSION_V123:
 		phy_mask_len =
 		CAM_CSIPHY_MAX_DPHY_LANES + CAM_CSIPHY_MAX_CPHY_LANES + 1;
 		break;
 	case CSIPHY_VERSION_V121:
-	case CSIPHY_VERSION_V123:
 	case CSIPHY_VERSION_V124:
 		phy_mask_len =
 		(csiphy_dev->soc_info.index < MAX_PHY_MSK_PER_REG) ?
@@ -942,23 +938,6 @@ int32_t cam_csiphy_config_dev(struct csiphy_device *csiphy_dev,
 				rc);
 			return rc;
 		}
-
-		//csiphy_3phase only
-		if (get_hw_version_platform() == HARDWARE_PROJECT_J18 ||
-				get_hw_version_platform() == HARDWARE_PROJECT_K2 ||
-				get_hw_version_platform() == HARDWARE_PROJECT_K3S ||
-				get_hw_version_platform() == HARDWARE_PROJECT_K8 ||
-				get_hw_version_platform() == HARDWARE_PROJECT_K11 ||
-				get_hw_version_platform() == HARDWARE_PROJECT_K3S) {
-			if ((csiphy_dev->csiphy_info[index].data_rate/1000000) > csiphy_hack_rate_mb)
-			{
-				for (i = 0; i < csiphy_override_cnt; i += 2)
-				{
-					   cam_io_w_mb(csiphy_override[i+1],  csiphybase + csiphy_override[i]);
-					   CAM_DBG(CAM_CSIPHY, "csiphy_cfg_override [0x%x, 0x%x]", csiphy_override[i], csiphy_override[i+1]);
-				}
-			}
-		}
 	}
 
 	cam_csiphy_cphy_irq_config(csiphy_dev);
@@ -1130,6 +1109,10 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 		(struct csiphy_device *)phy_dev;
 	struct cam_control   *cmd = (struct cam_control *)arg;
 	int32_t              rc = 0;
+
+#ifdef CONFIG_MOT_SECURE_CAMERA
+	int32_t              retry_count = 0;
+#endif
 
 	if (!csiphy_dev || !cmd) {
 		CAM_ERR(CAM_CSIPHY, "Invalid input args");
@@ -1327,7 +1310,7 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 			cam_csiphy_update_lane(csiphy_dev, offset, false);
 			goto release_mutex;
 		}
-
+#ifndef CONFIG_MOT_SECURE_CAMERA
 		if (csiphy_dev->csiphy_info[offset].secure_mode)
 			cam_csiphy_notify_secure_mode(
 				csiphy_dev,
@@ -1335,6 +1318,28 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 
 		csiphy_dev->csiphy_info[offset].secure_mode =
 			CAM_SECURE_MODE_NON_SECURE;
+#else
+		retry_count = 0;
+retry_a:
+		retry_count++;
+
+		if (csiphy_dev->csiphy_info[offset].secure_mode) {
+			rc = cam_csiphy_notify_secure_mode(
+				csiphy_dev,
+				CAM_SECURE_MODE_NON_SECURE, offset);
+			if (rc <0 && retry_count <= QCOM_SCM_EBUSY_MAX_RETRY) {
+				CAM_INFO(CAM_CSIPHY, "CAM_STOP_PHYDEV: scm call with count: %d,",retry_count);
+				goto retry_a;
+			} else if (rc <0 && retry_count > QCOM_SCM_EBUSY_MAX_RETRY){
+				CAM_INFO(CAM_CSIPHY, "CAM_STOP_PHYDEV: notify secure mode finally failed scm call with count: %d,",retry_count);
+			}
+
+		}
+
+		csiphy_dev->csiphy_info[offset].secure_mode =
+			CAM_SECURE_MODE_NON_SECURE;
+
+#endif
 
 		csiphy_dev->csiphy_info[offset].csiphy_cpas_cp_reg_mask = 0x0;
 
@@ -1390,6 +1395,7 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 			goto release_mutex;
 		}
 
+#ifndef CONFIG_MOT_SECURE_CAMERA
 		if (csiphy_dev->csiphy_info[offset].secure_mode)
 			cam_csiphy_notify_secure_mode(
 				csiphy_dev,
@@ -1397,6 +1403,26 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
 
 		csiphy_dev->csiphy_info[offset].secure_mode =
 			CAM_SECURE_MODE_NON_SECURE;
+#else
+		retry_count = 0;
+retry_b:
+		retry_count++;
+
+		if (csiphy_dev->csiphy_info[offset].secure_mode) {
+			rc = cam_csiphy_notify_secure_mode(
+				csiphy_dev,
+				CAM_SECURE_MODE_NON_SECURE, offset);
+			if (rc <0 && retry_count <= QCOM_SCM_EBUSY_MAX_RETRY) {
+				CAM_INFO(CAM_CSIPHY, "CAM_RELEASE_PHYDEV: scm call with count: %d,",retry_count);
+				goto retry_b;
+			} else if (rc <0 && retry_count > QCOM_SCM_EBUSY_MAX_RETRY){
+				CAM_INFO(CAM_CSIPHY, "CAM_RELEASE_PHYDEV: notify secure mode finally failed scm call with count: %d,",retry_count);
+			}
+		}
+
+		csiphy_dev->csiphy_info[offset].secure_mode =
+			CAM_SECURE_MODE_NON_SECURE;
+#endif
 
 		csiphy_dev->csiphy_cpas_cp_reg_mask[offset] = 0x0;
 

@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2019-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef __LINUX_USB_DWC3_MSM_H
 #define __LINUX_USB_DWC3_MSM_H
 
+#include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/usb/gadget.h>
-#include <linux/soc/qcom/llcc-tcm.h>
 
 /* used for struct usb_phy flags */
 #define PHY_HOST_MODE			BIT(0)
@@ -20,7 +21,8 @@
 #define EUD_SPOOF_DISCONNECT		BIT(6)
 #define EUD_SPOOF_CONNECT		BIT(7)
 #define PHY_SUS_OVERRIDE		BIT(8)
-#define PHY_USB_DP_CONCURRENT_MODE	BIT(9)
+#define PHY_DP_MODE			BIT(9)
+#define PHY_USB_DP_CONCURRENT_MODE	BIT(10)
 
 /*
  * The following are bit fields describing the USB BAM options.
@@ -35,6 +37,9 @@
 #define MSM_ETD_IOC			BIT(9)
 #define MSM_INTERNAL_MEM		BIT(10)
 #define MSM_VENDOR_ID			BIT(16)
+
+/* EBC TRB parameters */
+#define EBC_TRB_SIZE			16384
 
 /* Operations codes for GSI enabled EPs */
 enum gsi_ep_op {
@@ -54,6 +59,35 @@ enum gsi_ep_op {
 	GSI_EP_OP_DISABLE,
 };
 
+enum usb_hw_ep_mode {
+	USB_EP_NONE,
+	USB_EP_BAM,
+	USB_EP_GSI,
+	USB_EP_EBC,
+};
+
+enum dwc3_notify_event {
+	DWC3_CONTROLLER_ERROR_EVENT,
+	DWC3_CONTROLLER_RESET_EVENT,
+	DWC3_CONTROLLER_POST_RESET_EVENT,
+	DWC3_CORE_PM_SUSPEND_EVENT,
+	DWC3_CORE_PM_RESUME_EVENT,
+	DWC3_CONTROLLER_CONNDONE_EVENT,
+	DWC3_CONTROLLER_NOTIFY_OTG_EVENT,
+	DWC3_CONTROLLER_NOTIFY_DISABLE_UPDXFER,
+	DWC3_CONTROLLER_PULLUP_ENTER,
+	DWC3_CONTROLLER_PULLUP_EXIT,
+
+	/* USB GSI event buffer related notification */
+	DWC3_GSI_EVT_BUF_ALLOC,
+	DWC3_GSI_EVT_BUF_SETUP,
+	DWC3_GSI_EVT_BUF_CLEANUP,
+	DWC3_GSI_EVT_BUF_CLEAR,
+	DWC3_GSI_EVT_BUF_FREE,
+	DWC3_CONTROLLER_NOTIFY_CLEAR_DB,
+	DWC3_IMEM_UPDATE_PID,
+};
+
 /*
  * @buf_base_addr: Base pointer to buffer allocated for each GSI enabled EP.
  *	TRBs point to buffers that are split from this pool. The size of the
@@ -70,9 +104,6 @@ enum gsi_ep_op {
  * @mapped_db_reg_phs_addr_lsb: doorbell LSB IOVA address mapped with IOMMU
  * @db_reg_phs_addr_msb: IPA channel doorbell register's physical address MSB
  * @ep_intr_num: Interrupter number for EP.
- * @sgt_trb_xfer_ring: USB TRB ring related sgtable entries
- * @sgt_data_buff: Data buffer related sgtable entries
- * @dev: pointer to the DMA-capable dwc device
  */
 struct usb_gsi_request {
 	void *buf_base_addr;
@@ -85,9 +116,6 @@ struct usb_gsi_request {
 	u8 ep_intr_num;
 	struct sg_table sgt_trb_xfer_ring;
 	struct sg_table sgt_data_buff;
-	struct device *dev;
-	bool use_tcm_mem;
-	struct llcc_tcm_data *tcm_mem;
 };
 
 /*
@@ -119,25 +147,151 @@ struct gsi_channel_info {
 	struct usb_gsi_request *ch_req;
 };
 
+struct dwc3;
+extern void *dwc_trace_ipc_log_ctxt;
+
+/**
+ * usb_gadget_autopm_get - increment PM-usage counter of usb gadget's parent
+ * device.
+ * @gadget: usb gadget whose parent device counter is incremented
+ *
+ * This routine should be called by function driver when it wants to use
+ * gadget's parent device and needs to guarantee that it is not suspended. In
+ * addition, the routine prevents subsequent autosuspends of gadget's parent
+ * device. However if the autoresume fails then the counter is re-decremented.
+ *
+ * This routine can run only in process context.
+ */
+static inline int usb_gadget_autopm_get(struct usb_gadget *gadget)
+{
+	int status = -ENODEV;
+
+	if (!gadget || !gadget->dev.parent)
+		return status;
+
+	status = pm_runtime_get_sync(gadget->dev.parent);
+	if (status < 0)
+		pm_runtime_put_sync(gadget->dev.parent);
+
+	if (status > 0)
+		status = 0;
+	return status;
+}
+
+/**
+ * usb_gadget_autopm_get_async - increment PM-usage counter of usb gadget's
+ * parent device.
+ * @gadget: usb gadget whose parent device counter is incremented
+ *
+ * This routine increments @gadget parent device PM usage counter and queue an
+ * autoresume request if the device is suspended. It does not autoresume device
+ * directly (it only queues a request). After a successful call, the device may
+ * not yet be resumed.
+ *
+ * This routine can run in atomic context.
+ */
+static inline int usb_gadget_autopm_get_async(struct usb_gadget *gadget)
+{
+	int status = -ENODEV;
+
+	if (!gadget || !gadget->dev.parent)
+		return status;
+
+	status = pm_runtime_get(gadget->dev.parent);
+	if (status < 0 && status != -EINPROGRESS)
+		pm_runtime_put_noidle(gadget->dev.parent);
+
+	if (status > 0 || status == -EINPROGRESS)
+		status = 0;
+	return status;
+}
+
+/**
+ * usb_gadget_autopm_get_noresume - increment PM-usage counter of usb gadget's
+ * parent device.
+ * @gadget: usb gadget whose parent device counter is incremented
+ *
+ * This routine increments PM-usage count of @gadget parent device but does not
+ * carry out an autoresume.
+ *
+ * This routine can run in atomic context.
+ */
+static inline void usb_gadget_autopm_get_noresume(struct usb_gadget *gadget)
+{
+	if (gadget && gadget->dev.parent)
+		pm_runtime_get_noresume(gadget->dev.parent);
+}
+
+/**
+ * usb_gadget_autopm_put - decrement PM-usage counter of usb gadget's parent
+ * device.
+ * @gadget: usb gadget whose parent device counter is decremented.
+ *
+ * This routine should be called by function driver when it is finished using
+ * @gadget parent device and wants to allow it to autosuspend. It decrements
+ * PM-usage counter of @gadget parent device, when the counter reaches 0, a
+ * delayed autosuspend request is attempted.
+ *
+ * This routine can run only in process context.
+ */
+static inline void usb_gadget_autopm_put(struct usb_gadget *gadget)
+{
+	if (gadget && gadget->dev.parent)
+		pm_runtime_put_sync(gadget->dev.parent);
+}
+
+/**
+ * usb_gadget_autopm_put_async - decrement PM-usage counter of usb gadget's
+ * parent device.
+ * @gadget: usb gadget whose parent device counter is decremented.
+ *
+ * This routine decrements PM-usage counter of @gadget parent device and
+ * schedules a delayed autosuspend request if the counter is <= 0.
+ *
+ * This routine can run in atomic context.
+ */
+static inline void usb_gadget_autopm_put_async(struct usb_gadget *gadget)
+{
+	if (gadget && gadget->dev.parent)
+		pm_runtime_put(gadget->dev.parent);
+}
+
+/**
+ * usb_gadget_autopm_put_no_suspend - decrement PM-usage counter of usb gadget
+'s
+ * parent device.
+ * @gadget: usb gadget whose parent device counter is decremented.
+ *
+ * This routine decrements PM-usage counter of @gadget parent device but does
+ * not carry out an autosuspend.
+ *
+ * This routine can run in atomic context.
+ */
+static inline void usb_gadget_autopm_put_no_suspend(struct usb_gadget *gadget)
+{
+	if (gadget && gadget->dev.parent)
+		pm_runtime_put_noidle(gadget->dev.parent);
+}
+
 #if IS_ENABLED(CONFIG_USB_DWC3_MSM)
-struct usb_ep *usb_ep_autoconfig_by_name(struct usb_gadget *gadget,
-		struct usb_endpoint_descriptor *desc, const char *ep_name);
+void dwc3_msm_notify_event(struct dwc3 *dwc,
+		enum dwc3_notify_event event, unsigned int value);
 int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op);
 int msm_ep_config(struct usb_ep *ep, struct usb_request *request, u32 bam_opts);
 int msm_ep_unconfig(struct usb_ep *ep);
-void msm_ep_set_endless(struct usb_ep *ep, bool set_clear);
 void dwc3_tx_fifo_resize_request(struct usb_ep *ep, bool qdss_enable);
 int msm_data_fifo_config(struct usb_ep *ep, unsigned long addr, u32 size,
 	u8 dst_pipe_idx);
-bool msm_dwc3_reset_ep_after_lpm(struct usb_gadget *gadget);
 int msm_dwc3_reset_dbm_ep(struct usb_ep *ep);
-int dwc3_msm_release_ss_lane(struct device *dev, bool usb_dp_concurrent_mode);
-bool usb_get_remote_wakeup_status(struct usb_gadget *gadget);
+int dwc3_msm_set_dp_mode(struct device *dev, bool connected, int lanes);
+int msm_ep_update_ops(struct usb_ep *ep);
+int msm_ep_clear_ops(struct usb_ep *ep);
+int msm_ep_set_mode(struct usb_ep *ep, enum usb_hw_ep_mode mode);
+int dwc3_core_stop_hw_active_transfers(struct dwc3 *dwc);
 #else
-static inline struct usb_ep *usb_ep_autoconfig_by_name(
-		struct usb_gadget *gadget, struct usb_endpoint_descriptor *desc,
-		const char *ep_name)
-{ return NULL; }
+static inline void dwc3_msm_notify_event(struct dwc3 *dwc,
+		enum dwc3_notify_event event, unsigned int value)
+{ }
 static inline int usb_gsi_ep_op(struct usb_ep *ep, void *op_data,
 		enum gsi_ep_op op)
 { return 0; }
@@ -149,26 +303,30 @@ static inline int msm_ep_config(struct usb_ep *ep, struct usb_request *request,
 { return -ENODEV; }
 static inline int msm_ep_unconfig(struct usb_ep *ep)
 { return -ENODEV; }
-static inline void msm_ep_set_endless(struct usb_ep *ep, bool set_clear)
-{ }
 static inline void dwc3_tx_fifo_resize_request(struct usb_ep *ep,
 	bool qdss_enable)
 { }
 static inline bool msm_dwc3_reset_ep_after_lpm(struct usb_gadget *gadget)
 { return false; }
-static inline int msm_dwc3_reset_dbm_ep(struct usb_ep *ep)
+static inline int dwc3_msm_set_dp_mode(struct device *dev, bool connected, int lanes)
 { return -ENODEV; }
-static inline int dwc3_msm_release_ss_lane(struct device *dev, bool usb_dp_concurrent_mode)
+static inline int msm_ep_update_ops(struct usb_ep *ep)
 { return -ENODEV; }
-static bool __maybe_unused usb_get_remote_wakeup_status(struct usb_gadget *gadget)
-{ return false; }
+static inline int msm_ep_clear_ops(struct usb_ep *ep)
+{ return -ENODEV; }
+static inline int msm_ep_set_mode(struct usb_ep *ep, enum usb_hw_ep_mode mode)
+{ return -ENODEV; }
+static inline int dwc3_core_stop_hw_active_transfers(struct dwc3 *dwc)
+{ return 0; }
 #endif
 
-#if IS_ENABLED(CONFIG_USB_F_GSI)
-void rmnet_gsi_update_in_buffer_mem_type(struct usb_function *f, bool use_tcm);
+#ifdef CONFIG_ARM64
+int dwc3_msm_kretprobe_init(void);
+void dwc3_msm_kretprobe_exit(void);
 #else
-static inline __maybe_unused void rmnet_gsi_update_in_buffer_mem_type(
-		struct usb_function *f, bool use_tcm)
+static inline int dwc3_msm_kretprobe_init(void)
+{ return 0; }
+static inline void dwc3_msm_kretprobe_exit(void)
 { }
 #endif
 

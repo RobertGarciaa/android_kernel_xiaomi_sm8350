@@ -1,22 +1,59 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2008-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __KGSL_H
 #define __KGSL_H
 
-#include <uapi/linux/msm_kgsl.h>
 #include <linux/cdev.h>
 #include <linux/compat.h>
 #include <linux/interrupt.h>
 #include <linux/kthread.h>
 #include <linux/mm.h>
+#include <uapi/linux/msm_kgsl.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 
 #include "kgsl_gmu_core.h"
 #include "kgsl_pwrscale.h"
 
+#define KGSL_L3_DEVICE "kgsl-l3"
+
+/*
+ * Copy a UAPI struct the way the 5.4 driver did (kgsl_copy_from_user()):
+ * take min(ksize, usize) bytes, zero the rest of the kernel struct and
+ * ignore any user bytes past it. copy_struct_from_user() rejects a larger
+ * user struct with non-zero bytes the kernel doesn't know (-E2BIG, which
+ * the callers report as -EFAULT), and the stock lahaina Adreno UMD passes
+ * such structs: its IOCTL_KGSL_GPU_COMMAND calls all failed with EFAULT.
+ */
+#define kgsl_copy_struct_from_user(dst, ksize, src, usize) ({		\
+	size_t __ksize = (ksize), __usize = (usize);			\
+									\
+	if (__usize > __ksize)						\
+		pr_info_once("kgsl: %s: %zu-byte user struct, kernel has %zu, ignoring the rest\n", \
+			     __func__, __usize, __ksize);		\
+	_kgsl_copy_struct_from_user(dst, __ksize, src, __usize);	\
+})
+
+static inline int _kgsl_copy_struct_from_user(void *dst, size_t ksize,
+		const void __user *src, size_t usize)
+{
+	size_t copy = min(ksize, usize);
+
+	if (copy < ksize)
+		memset(dst + copy, 0, ksize - copy);
+
+	return copy_from_user(dst, src, copy) ? -EFAULT : 0;
+}
+
+#if (KERNEL_VERSION(6, 1, 0) > LINUX_VERSION_CODE)
+#include <soc/qcom/boot_stats.h>
+#define KGSL_BOOT_MARKER(str)          place_marker("M - DRIVER " str)
+#else
+#define KGSL_BOOT_MARKER(str)          pr_info("boot_kpi: M - DRIVER " str)
+#endif
 
 /*
  * --- kgsl drawobj flags ---
@@ -32,6 +69,9 @@
 #define KGSL_DRAWOBJ_END_OF_FRAME      KGSL_CMDBATCH_END_OF_FRAME
 #define KGSL_DRAWOBJ_SYNC              KGSL_CMDBATCH_SYNC
 #define KGSL_DRAWOBJ_PWR_CONSTRAINT    KGSL_CMDBATCH_PWR_CONSTRAINT
+#define KGSL_DRAWOBJ_START_RECURRING   KGSL_CMDBATCH_START_RECURRING
+#define KGSL_DRAWOBJ_STOP_RECURRING    KGSL_CMDBATCH_STOP_RECURRING
+
 
 #define kgsl_drawobj_profiling_buffer kgsl_cmdbatch_profiling_buffer
 
@@ -42,8 +82,10 @@
 #define KGSL_MEMSTORE_SIZE	((int)(PAGE_SIZE * 8))
 #define KGSL_MEMSTORE_GLOBAL	(0)
 #define KGSL_PRIORITY_MAX_RB_LEVELS 4
+#define KGSL_LPAC_RB_ID		KGSL_PRIORITY_MAX_RB_LEVELS
+/* Subtract one for LPAC */
 #define KGSL_MEMSTORE_MAX	(KGSL_MEMSTORE_SIZE / \
-	sizeof(struct kgsl_devmemstore) - 1 - KGSL_PRIORITY_MAX_RB_LEVELS)
+	sizeof(struct kgsl_devmemstore) - 2 - KGSL_PRIORITY_MAX_RB_LEVELS)
 #define KGSL_MAX_CONTEXTS_PER_PROC 200
 
 #define MEMSTORE_RB_OFFSET(rb, field)	\
@@ -56,21 +98,59 @@
 	((dev)->memstore->gpuaddr + \
 	 KGSL_MEMSTORE_OFFSET(((rb)->id + KGSL_MEMSTORE_MAX), field))
 
+#define KGSL_CONTEXT_PRIORITY_HIGH 0
+/* Last context id is reserved for global context */
+#define KGSL_GLOBAL_CTXT_ID (KGSL_MEMSTORE_MAX - 1)
+
 /*
  * SCRATCH MEMORY: The scratch memory is one page worth of data that
  * is mapped into the GPU. This allows for some 'shared' data between
  * the GPU and CPU. For example, it will be used by the GPU to write
  * each updated RPTR for each RB.
- *
- * Used Data:
- * Offset: Length(bytes): What
- * 0x0: 4 * KGSL_PRIORITY_MAX_RB_LEVELS: RB0 RPTR
  */
 
 /* Shadow global helpers */
-#define SCRATCH_RPTR_OFFSET(id) ((id) * sizeof(unsigned int))
-#define SCRATCH_RPTR_GPU_ADDR(dev, id) \
-	((dev)->scratch->gpuaddr + SCRATCH_RPTR_OFFSET(id))
+struct adreno_rb_shadow {
+	/** @rptr: per ringbuffer address where GPU writes the rptr */
+	u32 rptr;
+	/** @bv_rptr: per ringbuffer address where GPU writes BV rptr */
+	u32 bv_rptr;
+	/** @bv_ts: per ringbuffer address where BV ringbuffer timestamp is written to */
+	u32 bv_ts;
+	/** @current_rb_ptname: The current pagetable active on the given RB */
+	u32 current_rb_ptname;
+	/** @ttbr0: value to program into TTBR0 during pagetable switch */
+	u64 ttbr0;
+	/** @contextidr: value to program into CONTEXTIDR during pagetable switch */
+	u32 contextidr;
+};
+
+/**
+ * struct gpu_work_period - App specific GPU work period stats
+ */
+struct gpu_work_period {
+	struct kref refcount;
+	struct list_head list;
+	/** @uid: application unique identifier */
+	uid_t uid;
+	/** @active: Total amount of time the GPU spent running work */
+	u64 active;
+	/** @cmds: Total number of commands completed within work period */
+	u32 cmds;
+	/** @frames: Total number of frames completed within work period */
+	atomic_t frames;
+	/** @flags: Flags to accumulate GPU busy stats */
+	unsigned long flags;
+	/** @active_cmds: The number of active cmds from application */
+	atomic_t active_cmds;
+	/** @defer_ws: Work struct to clear gpu work period */
+	struct work_struct defer_ws;
+};
+
+#define SCRATCH_RB_OFFSET(id, _field) ((id * sizeof(struct adreno_rb_shadow)) + \
+	offsetof(struct adreno_rb_shadow, _field))
+#define SCRATCH_RB_GPU_ADDR(dev, id, _field) \
+	((dev)->scratch->gpuaddr + SCRATCH_RB_OFFSET(id, _field))
 
 /* OFFSET to KMD postamble packets in scratch buffer */
 #define SCRATCH_POSTAMBLE_OFFSET (100 * sizeof(u64))
@@ -93,7 +173,7 @@ static inline void KGSL_STATS_ADD(uint64_t size, atomic_long_t *stat,
 		atomic_long_set(max, ret);
 }
 
-#define KGSL_MAX_NUMIBS 100000
+#define KGSL_MAX_NUMIBS 2000
 #define KGSL_MAX_SYNCPOINTS 32
 
 struct kgsl_device;
@@ -117,7 +197,6 @@ struct kgsl_context;
  * @stats: Struct containing atomic memory statistics
  * @full_cache_threshold: the threshold that triggers a full cache flush
  * @workqueue: Pointer to a single threaded workqueue
- * @mem_workqueue: Pointer to a workqueue for deferring memory entries
  */
 struct kgsl_driver {
 	struct cdev cdev;
@@ -128,6 +207,10 @@ struct kgsl_driver {
 	struct kobject *prockobj;
 	struct kgsl_device *devp[1];
 	struct list_head process_list;
+	/** @wp_list: List of work period allocated per uid */
+	struct list_head wp_list;
+	/** @wp_list_lock: Lock for accessing the work period list */
+	spinlock_t wp_list_lock;
 	struct list_head pagetable_list;
 	spinlock_t ptlock;
 	struct mutex process_mutex;
@@ -147,9 +230,8 @@ struct kgsl_driver {
 	} stats;
 	unsigned int full_cache_threshold;
 	struct workqueue_struct *workqueue;
-	struct workqueue_struct *mem_workqueue;
-	struct kthread_worker worker;
-	struct task_struct *worker_thread;
+	/* @lockless_workqueue: Pointer to a workqueue handler which doesn't hold device mutex */
+	struct workqueue_struct *lockless_workqueue;
 };
 
 extern struct kgsl_driver kgsl_driver;
@@ -164,6 +246,11 @@ struct kgsl_memdesc_ops {
 	void (*free)(struct kgsl_memdesc *memdesc);
 	int (*map_kernel)(struct kgsl_memdesc *memdesc);
 	void (*unmap_kernel)(struct kgsl_memdesc *memdesc);
+	/**
+	 * @put_gpuaddr: Put away the GPU address and unmap the memory
+	 * descriptor
+	 */
+	void (*put_gpuaddr)(struct kgsl_memdesc *memdesc);
 };
 
 /* Internal definitions for memdesc->priv */
@@ -184,6 +271,14 @@ struct kgsl_memdesc_ops {
 #define KGSL_MEMDESC_RANDOM BIT(8)
 /* Allocate memory from the system instead of the pools */
 #define KGSL_MEMDESC_SYSMEM BIT(9)
+/* The memdesc pages can be reclaimed */
+#define KGSL_MEMDESC_CAN_RECLAIM BIT(10)
+/* The memdesc pages were reclaimed */
+#define KGSL_MEMDESC_RECLAIMED BIT(11)
+/* Skip reclaim of the memdesc pages */
+#define KGSL_MEMDESC_SKIP_RECLAIM BIT(12)
+/* The memdesc is hypassigned to HLOS*/
+#define KGSL_MEMDESC_HYPASSIGNED_HLOS BIT(13)
 
 /**
  * struct kgsl_memdesc - GPU memory object descriptor
@@ -222,6 +317,16 @@ struct kgsl_memdesc {
 	 * multiple entities trying to map the same SVM region at once
 	 */
 	spinlock_t lock;
+	/** @shmem_filp: Pointer to the shmem file backing this memdesc */
+	struct file *shmem_filp;
+	/** @ranges: rbtree base for the interval list of vbo ranges */
+	struct rb_root_cached ranges;
+	/** @ranges_lock: Mutex to protect the range database */
+	struct mutex ranges_lock;
+	/** @gmuaddr: GMU VA if this is mapped in GMU */
+	u32 gmuaddr;
+	/*@shmem_page_list: shmem pages list */
+	struct list_head shmem_page_list;
 };
 
 /**
@@ -246,6 +351,11 @@ struct kgsl_global_memdesc {
 #define KGSL_MEM_ENTRY_ION (KGSL_USER_MEM_TYPE_ION + 1)
 #define KGSL_MEM_ENTRY_MAX (KGSL_USER_MEM_TYPE_MAX + 1)
 
+/* For application specific GPU work period stats */
+#define KGSL_WORK_PERIOD	0
+/* GPU work period time in msec to emulate application work stats */
+#define KGSL_WORK_PERIOD_MS	900
+
 /* symbolic table for trace and debugfs */
 /*
  * struct kgsl_mem_entry - a userspace memory allocation
@@ -261,7 +371,7 @@ struct kgsl_global_memdesc {
  *  are still references to it.
  * @dev_priv: back pointer to the device file that created this entry.
  * @metadata: String containing user specified metadata for the entry
- * @work: Work struct used to schedule a kgsl_mem_entry_put in atomic contexts
+ * @work: Work struct used to schedule kgsl_mem_entry_destroy()
  */
 struct kgsl_mem_entry {
 	struct kref refcount;
@@ -278,6 +388,8 @@ struct kgsl_mem_entry {
 	 * debugfs accounting
 	 */
 	atomic_t map_count;
+	/** @vbo_count: Count how many VBO ranges this entry is mapped in */
+	atomic_t vbo_count;
 };
 
 struct kgsl_device_private;
@@ -291,7 +403,7 @@ typedef void (*kgsl_event_func)(struct kgsl_device *, struct kgsl_event_group *,
  * @device: Pointer to the KGSL device that owns the event
  * @context: Pointer to the context that owns the event
  * @timestamp: Timestamp for the event to expire
- * @func: Callback function for for the event when it expires
+ * @func: Callback function for the event when it expires
  * @priv: Private data passed to the callback function
  * @node: List node for the kgsl_event_group list
  * @created: Jiffies when the event was created
@@ -365,6 +477,7 @@ struct submission_info {
  * @sop: AO ticks when GPU started procssing this submission
  * @eop: AO ticks when GPU finished this submission
  * @retired_on_gmu: AO ticks when GMU retired this submission
+ * @active: Number AO of ticks taken by GPU to complete the command
  */
 struct retire_info {
 	int inflight;
@@ -377,6 +490,7 @@ struct retire_info {
 	u64 sop;
 	u64 eop;
 	u64 retired_on_gmu;
+	u64 active;
 };
 
 long kgsl_ioctl_device_getproperty(struct kgsl_device_private *dev_priv,
@@ -434,6 +548,8 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 				unsigned int cmd, void *data);
 long kgsl_ioctl_gpuobj_set_info(struct kgsl_device_private *dev_priv,
 				unsigned int cmd, void *data);
+long kgsl_ioctl_gpumem_bind_ranges(struct kgsl_device_private *dev_priv,
+				unsigned int cmd, void *data);
 long kgsl_ioctl_gpu_aux_command(struct kgsl_device_private *dev_priv,
 		unsigned int cmd, void *data);
 long kgsl_ioctl_timeline_create(struct kgsl_device_private *dev_priv,
@@ -448,8 +564,13 @@ long kgsl_ioctl_timeline_signal(struct kgsl_device_private *dev_priv,
 		unsigned int cmd, void *data);
 long kgsl_ioctl_timeline_destroy(struct kgsl_device_private *dev_priv,
 		unsigned int cmd, void *data);
+long kgsl_ioctl_get_fault_report(struct kgsl_device_private *dev_priv,
+		unsigned int cmd, void *data);
+long kgsl_ioctl_recurring_command(struct kgsl_device_private *dev_priv,
+				unsigned int cmd, void *data);
 
 void kgsl_mem_entry_destroy(struct kref *kref);
+void kgsl_mem_entry_destroy_deferred(struct kref *kref);
 
 void kgsl_get_egl_counts(struct kgsl_mem_entry *entry,
 			int *egl_surface_count, int *egl_image_count);
@@ -467,15 +588,14 @@ struct kgsl_mem_entry *gpumem_alloc_entry(struct kgsl_device_private *dev_priv,
 long gpumem_free_entry(struct kgsl_mem_entry *entry);
 
 enum kgsl_mmutype kgsl_mmu_get_mmutype(struct kgsl_device *device);
-void kgsl_mmu_add_global(struct kgsl_device *device,
-	struct kgsl_memdesc *memdesc, const char *name);
-void kgsl_mmu_remove_global(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc);
 
 /* Helper functions */
 unsigned long kgsl_get_align(struct kgsl_memdesc *memdesc);
 
 int kgsl_request_irq(struct platform_device *pdev, const  char *name,
+		irq_handler_t handler, void *data);
+
+int kgsl_request_irq_optional(struct platform_device *pdev, const  char *name,
 		irq_handler_t handler, void *data);
 
 int __init kgsl_core_init(void);
@@ -554,22 +674,23 @@ static inline void kgsl_schedule_work(struct work_struct *work)
 	queue_work(kgsl_driver.workqueue, work);
 }
 
-static inline int
+static inline struct kgsl_mem_entry *
 kgsl_mem_entry_get(struct kgsl_mem_entry *entry)
 {
-	if (entry)
-		return kref_get_unless_zero(&entry->refcount);
-	return 0;
+	if (!IS_ERR_OR_NULL(entry) && kref_get_unless_zero(&entry->refcount))
+		return entry;
+
+	return NULL;
 }
 
 static inline void
 kgsl_mem_entry_put(struct kgsl_mem_entry *entry)
 {
-	if (entry)
+	if (!IS_ERR_OR_NULL(entry))
 		kref_put(&entry->refcount, kgsl_mem_entry_destroy);
 }
 
-/**
+/*
  * kgsl_mem_entry_put_deferred() - Puts refcount and triggers deferred
  * mem_entry destroy when refcount is the last refcount.
  * @entry: memory entry to be put.
@@ -577,7 +698,11 @@ kgsl_mem_entry_put(struct kgsl_mem_entry *entry)
  * Use this to put a memory entry when we don't want to block
  * the caller while destroying memory entry.
  */
-void kgsl_mem_entry_put_deferred(struct kgsl_mem_entry *entry);
+static inline void kgsl_mem_entry_put_deferred(struct kgsl_mem_entry *entry)
+{
+	if (entry)
+		kref_put(&entry->refcount, kgsl_mem_entry_destroy_deferred);
+}
 
 /*
  * kgsl_addr_range_overlap() - Checks if 2 ranges overlap
@@ -598,43 +723,12 @@ static inline bool kgsl_addr_range_overlap(uint64_t gpuaddr1,
 		(gpuaddr1 >= (gpuaddr2 + size2)));
 }
 
-static inline int kgsl_copy_from_user(void *dest, void __user *src,
-		unsigned int ksize, unsigned int usize)
-{
-	unsigned int copy = ksize < usize ? ksize : usize;
-
-	if (copy == 0)
-		return -EINVAL;
-
-	return copy_from_user(dest, src, copy) ? -EFAULT : 0;
-}
-
-#ifndef MODULE
-static inline void kgsl_gpu_sysfs_add_link(struct kobject *dst,
-			struct kobject *src, const char *src_name,
-			const char *dst_name)
-{
-	struct kernfs_node *old;
-
-	if (dst == NULL || src == NULL)
-		return;
-
-	old = sysfs_get_dirent(src->sd, src_name);
-	if (IS_ERR_OR_NULL(old))
-		return;
-
-	kernfs_create_link(dst->sd, dst_name, old);
-}
-#else
-static inline void kgsl_gpu_sysfs_add_link(struct kobject *dst,
-			struct kobject *src, const char *src_name,
-			const char *dst_name)
-{
-}
-#endif
-
-static inline bool kgsl_is_compat_task(void)
-{
-	return (BITS_PER_LONG == 32) || is_compat_task();
-}
+/**
+ * kgsl_work_period_update() - To update application work period stats
+ * @device: Pointer to the KGSL device
+ * @period: GPU work period stats
+ * @active: Command active time
+ */
+void kgsl_work_period_update(struct kgsl_device *device,
+			struct gpu_work_period *period, u64 active);
 #endif /* __KGSL_H */

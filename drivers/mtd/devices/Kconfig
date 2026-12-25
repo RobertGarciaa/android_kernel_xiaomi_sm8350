@@ -51,19 +51,6 @@ config MTD_MS02NV
 	  say M here and read <file:Documentation/kbuild/modules.rst>.
 	  The module will be called ms02-nv.
 
-config MTD_MSM_QPIC_NAND
-        tristate "MSM QPIC NAND Device Support"
-	depends on MTD && (ARCH_QCOM || ARCH_MSM) && !MTD_MSM_NAND
-	select CRC16
-	select BITREVERSE
-	select MTD_NAND_IDS
-	default n
-	help
-	  Support for NAND controller in Qualcomm Technologies, Inc.
-	  Parallel Interface controller (QPIC). This new controller
-	  supports BAM mode and BCH error correction mechanism. Based on the
-	  device capabilities either 4 bit or 8 bit BCH ECC will be used.
-
 config MTD_DATAFLASH
 	tristate "Support for AT45xxx DataFlash"
 	depends on SPI_MASTER
@@ -102,10 +89,16 @@ config MTD_MCHP23K256
 	  platform data, or a device tree description if you want to
 	  specify device partitioning
 
+config MTD_MCHP48L640
+	tristate "Microchip 48L640 EERAM"
+	depends on SPI_MASTER
+	help
+	  This enables access to Microchip 48L640 EERAM chips, using SPI.
+
 config MTD_SPEAR_SMI
 	tristate "SPEAR MTD NOR Support through SMI controller"
-	depends on PLAT_SPEAR
-	default y
+	depends on PLAT_SPEAR || COMPILE_TEST
+	default PLAT_SPEAR
 	help
 	  This enable SNOR support on SPEAR platforms using SMI controller
 
@@ -142,14 +135,6 @@ config MTD_PHRAM
 	  Use this driver to access physical memory that the kernel proper
 	  doesn't have access to, memory beyond the mem=xxx limit, nvram,
 	  memory on the video card, etc...
-
-config MTD_LART
-	tristate "28F160xx flash driver for LART"
-	depends on SA1100_LART
-	help
-	  This enables the flash driver for LART. Please note that you do
-	  not need any mapping/chip driver for LART. This one does it all
-	  for you, so go disable all of those if you enabled some of them (:
 
 config MTD_MTDRAM
 	tristate "Test driver using RAM"
@@ -197,6 +182,17 @@ config MTD_POWERNV_FLASH
 	  This provides an MTD device to access flash on powernv OPAL
 	  platforms from Linux. This device abstracts away the
 	  firmware interface for flash access.
+
+config MTD_INTEL_DG
+	tristate "Intel Discrete Graphics non-volatile memory driver"
+	depends on AUXILIARY_BUS && MTD
+	depends on DRM_I915!=n || DRM_XE!=n || COMPILE_TEST
+	help
+	  This provides an MTD device to access Intel Discrete Graphics
+	  non-volatile memory.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtd-intel-dg.
 
 comment "Disk-On-Chip Device Drivers"
 

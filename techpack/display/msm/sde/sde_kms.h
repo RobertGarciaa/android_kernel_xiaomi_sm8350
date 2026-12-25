@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2022, 2024 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
  * Copyright (C) 2013 Red Hat
  * Author: Rob Clark <robdclark@gmail.com>
@@ -19,9 +20,9 @@
 #ifndef __SDE_KMS_H__
 #define __SDE_KMS_H__
 
-#include <linux/msm_ion.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_qos.h>
+#include <drm/drm_framebuffer.h>
 
 #include "msm_drv.h"
 #include "msm_kms.h"
@@ -36,6 +37,7 @@
 #include "sde_hw_wb.h"
 #include "sde_hw_top.h"
 #include "sde_hw_uidle.h"
+#include "sde_hw_vbif.h"
 #include "sde_rm.h"
 #include "sde_power_handle.h"
 #include "sde_irq.h"
@@ -49,7 +51,7 @@
  */
 #define SDE_DEBUG(fmt, ...)                                                \
 	do {                                                               \
-		if (unlikely(drm_debug & DRM_UT_KMS))                      \
+		if (drm_debug_enabled(DRM_UT_KMS))                      \
 			DRM_DEBUG(fmt, ##__VA_ARGS__); \
 		else                                                       \
 			pr_debug(fmt, ##__VA_ARGS__);                      \
@@ -61,7 +63,7 @@
  */
 #define SDE_INFO(fmt, ...)                                                \
 	do {                                                               \
-		if (unlikely(drm_debug & DRM_UT_KMS))                      \
+		if (drm_debug_enabled(DRM_UT_KMS))                      \
 			DRM_INFO(fmt, ##__VA_ARGS__); \
 		else                                                       \
 			pr_info(fmt, ##__VA_ARGS__);                      \
@@ -73,7 +75,7 @@
  */
 #define SDE_DEBUG_DRIVER(fmt, ...)                                         \
 	do {                                                               \
-		if (unlikely(drm_debug & DRM_UT_DRIVER))                   \
+		if (drm_debug_enabled(DRM_UT_DRIVER))                   \
 			DRM_ERROR(fmt, ##__VA_ARGS__); \
 		else                                                       \
 			pr_debug(fmt, ##__VA_ARGS__);                      \
@@ -262,6 +264,7 @@ struct sde_kms {
 	/* io/register spaces: */
 	void __iomem *mmio, *vbif[VBIF_MAX], *reg_dma, *sid;
 	unsigned long mmio_len, vbif_len[VBIF_MAX], reg_dma_len, sid_len;
+	unsigned long reg_dma_off;
 
 	struct regulator *vdd;
 	struct regulator *mmagic;
@@ -283,6 +286,7 @@ struct sde_kms {
 	struct sde_rm rm;
 	bool rm_init;
 	struct sde_splash_data splash_data;
+	struct sde_vbif_clk_client vbif_clk_clients[SDE_CLK_CTRL_MAX];
 	struct sde_hw_vbif *hw_vbif[VBIF_MAX];
 	struct sde_hw_mdp *hw_mdp;
 	struct sde_hw_uidle *hw_uidle;
@@ -294,6 +298,7 @@ struct sde_kms {
 	int dp_display_count;
 	void **dp_displays;
 	int dp_stream_count;
+	bool dsc_switch_support;
 
 	bool has_danger_ctrl;
 
@@ -305,6 +310,7 @@ struct sde_kms {
 	bool first_kickoff;
 	bool qdss_enabled;
 	bool pm_suspend_clk_dump;
+	bool freeze_late;
 
 	cpumask_t irq_cpu_mask;
 	atomic_t irq_vote_count;
@@ -312,6 +318,9 @@ struct sde_kms {
 	struct irq_affinity_notify affinity_notify;
 
 	struct sde_vm *vm;
+
+	unsigned long ipcc_base_addr;
+	u32 debugfs_hw_fence;
 };
 
 struct vsync_info {
@@ -397,18 +406,18 @@ static inline bool sde_kms_is_secure_session_inprogress(struct sde_kms *sde_kms)
 {
 	bool ret = false;
 
-	if (!sde_kms)
+	if (!sde_kms || !sde_kms->catalog)
 		return false;
 
 	mutex_lock(&sde_kms->secure_transition_lock);
-	if (((sde_kms->catalog->sui_ns_allowed) &&
-		(sde_kms->smmu_state.secure_level == SDE_DRM_SEC_ONLY) &&
-			((sde_kms->smmu_state.state == DETACHED_SEC) ||
-				(sde_kms->smmu_state.state == DETACH_SEC_REQ) ||
-				(sde_kms->smmu_state.state == ATTACH_SEC_REQ)))
-		|| (((sde_kms->smmu_state.state == DETACHED) ||
-			(sde_kms->smmu_state.state == DETACH_ALL_REQ) ||
-			(sde_kms->smmu_state.state == ATTACH_ALL_REQ))))
+	if (((test_bit(SDE_FEATURE_SUI_NS_ALLOWED, sde_kms->catalog->features)) &&
+	     (sde_kms->smmu_state.secure_level == SDE_DRM_SEC_ONLY) &&
+	     ((sde_kms->smmu_state.state == DETACHED_SEC) ||
+	      (sde_kms->smmu_state.state == DETACH_SEC_REQ) ||
+	      (sde_kms->smmu_state.state == ATTACH_SEC_REQ))) ||
+	    (((sde_kms->smmu_state.state == DETACHED) ||
+	      (sde_kms->smmu_state.state == DETACH_ALL_REQ) ||
+	      (sde_kms->smmu_state.state == ATTACH_ALL_REQ))))
 		ret = true;
 	mutex_unlock(&sde_kms->secure_transition_lock);
 
@@ -428,7 +437,7 @@ static inline bool sde_kms_is_vbif_operation_allowed(struct sde_kms *sde_kms)
 	if (!sde_kms)
 		return false;
 
-	if (!sde_kms->catalog->sui_misr_supported)
+	if (!test_bit(SDE_FEATURE_SUI_MISR, sde_kms->catalog->features))
 		return true;
 
 	return !sde_kms_is_secure_session_inprogress(sde_kms);
@@ -445,7 +454,7 @@ static inline bool sde_kms_is_cp_operation_allowed(struct sde_kms *sde_kms)
 	if (!sde_kms || !sde_kms->catalog)
 		return false;
 
-	if (sde_kms->catalog->sui_ns_allowed)
+	if (test_bit(SDE_FEATURE_SUI_NS_ALLOWED, sde_kms->catalog->features))
 		return true;
 
 	return !sde_kms_is_secure_session_inprogress(sde_kms);
@@ -478,7 +487,11 @@ void *sde_debugfs_get_root(struct sde_kms *sde_kms);
  * These functions/definitions allow for building up a 'sde_info' structure
  * containing one or more "key=value\n" entries.
  */
-#define SDE_KMS_INFO_MAX_SIZE	8192
+#if IS_ENABLED(CONFIG_DRM_LOW_MSM_MEM_FOOTPRINT)
+#define SDE_KMS_INFO_MAX_SIZE	(1 << 12)
+#else
+#define SDE_KMS_INFO_MAX_SIZE	(1 << 14)
+#endif
 
 /**
  * struct sde_kms_info - connector information structure container
@@ -582,6 +595,19 @@ void sde_kms_info_append_format(struct sde_kms_info *info,
 		uint64_t modifier);
 
 /**
+ * sde_kms_info_append_dnsc_blur_filter_info - append dnsc_blur filters code to 'sde_kms_info'
+ * Usage:
+ *      sde_kms_info_start(key)
+ *      sde_kms_info_append_dnsc_blur_filter_info(info, ratio)
+ *      ...
+ *      sde_kms_info_stop
+ * @info: Pointer to sde_kms_info structure
+ * @filter: Pointer to dnsc_blur filter info
+ */
+void sde_kms_info_append_dnsc_blur_filter_info(struct sde_kms_info *info,
+		struct sde_dnsc_blur_filter_info *filter);
+
+/**
  * sde_kms_info_stop - finish adding key to 'sde_kms_info'
  * Usage:
  *      sde_kms_info_start(key)
@@ -592,6 +618,16 @@ void sde_kms_info_append_format(struct sde_kms_info *info,
  * @info: Pointer to sde_kms_info structure
  */
 void sde_kms_info_stop(struct sde_kms_info *info);
+
+/**
+ * sde_kms_info_add_list - add a space separated list to 'sde_kms_info'
+ * @info: Pointer to sde_kms_info structure
+ * @key: Pointer to key string
+ * @item: Pointer to array of integer values
+ * @size: Number of integers to parse
+ */
+void sde_kms_info_add_list(struct sde_kms_info *info,
+		const char *key, uint32_t *item, size_t size);
 
 /**
  * sde_kms_rect_intersect - intersect two rectangles
@@ -754,4 +790,6 @@ int sde_kms_vm_trusted_prepare_commit(struct sde_kms *sde_kms,
  */
 int sde_kms_vm_primary_prepare_commit(struct sde_kms *sde_kms,
 					   struct drm_atomic_state *state);
+
+void sde_kms_add_data_to_minidump_va(struct sde_kms *sde_kms);
 #endif /* __sde_kms_H__ */

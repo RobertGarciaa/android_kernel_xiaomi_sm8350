@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
  */
 
@@ -7,7 +8,6 @@
 #define _SDE_CONNECTOR_H_
 
 #include <drm/msm_drm_pp.h>
-#include <drm/drmP.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_panel.h>
 
@@ -19,6 +19,7 @@
 #define SDE_CONNECTOR_NAME_SIZE	16
 #define SDE_CONNECTOR_DHDR_MEMPOOL_MAX_SIZE	SZ_32
 #define MAX_CMD_RECEIVE_SIZE       256
+#define DNSC_BLUR_MAX_COUNT	1
 
 struct sde_connector;
 struct sde_connector_state;
@@ -62,6 +63,19 @@ struct sde_connector_ops {
 			void *display);
 
 	/**
+	 * detect_ctx - determine if connector is connected
+	 * @connector: Pointer to drm connector structure
+	 * @ctx: Pointer to drm modeset acquire context structure
+	 * @force: Force detect setting from drm framework
+	 * @display: Pointer to private display handle
+	 * Returns: Connector 'is connected' status
+	 */
+	int (*detect_ctx)(struct drm_connector *connector,
+			struct drm_modeset_acquire_ctx *ctx,
+			bool force,
+			void *display);
+
+	/**
 	 * get_modes - add drm modes via drm_mode_probed_add()
 	 * @connector: Pointer to drm connector structure
 	 * @display: Pointer to private display handle
@@ -91,7 +105,7 @@ struct sde_connector_ops {
 	 * Returns: Validity status for specified mode
 	 */
 	enum drm_mode_status (*mode_valid)(struct drm_connector *connector,
-			struct drm_display_mode *mode,
+			const struct drm_display_mode *mode,
 			void *display,
 			const struct msm_resource_caps_info *avail_res);
 
@@ -139,6 +153,7 @@ struct sde_connector_ops {
 	 * get_mode_info - retrieve mode information
 	 * @connector: Pointer to drm connector structure
 	 * @drm_mode: Display mode set for the display
+	 * @sub_mode: Additional mode info to drm display mode
 	 * @mode_info: Out parameter. information of the display mode
 	 * @display: Pointer to private display structure
 	 * @avail_res: Pointer with curr available resources
@@ -146,6 +161,7 @@ struct sde_connector_ops {
 	 */
 	int (*get_mode_info)(struct drm_connector *connector,
 			const struct drm_display_mode *drm_mode,
+			struct msm_sub_mode *sub_mode,
 			struct msm_mode_info *mode_info,
 			void *display,
 			const struct msm_resource_caps_info *avail_res);
@@ -271,11 +287,12 @@ struct sde_connector_ops {
 	 * @cmd_buf_len: Command buffer length in bytes
 	 * @recv_buf: rx buffer
 	 * @recv_buf_len: rx buffer length
+	 * @ts: time stamp in nano-seconds of when the command was received
 	 * Returns: number of bytes read, if successful, negative for failure
 	 */
 
 	int (*cmd_receive)(void *display, const char *cmd_buf,
-			   u32 cmd_buf_len, u8 *recv_buf, u32 recv_buf_len);
+			   u32 cmd_buf_len, u8 *recv_buf, u32 recv_buf_len, ktime_t *ts);
 
 	/**
 	 * config_hdr - configure HDR
@@ -376,20 +393,71 @@ struct sde_connector_ops {
 			void *display);
 
 	/**
-	 * get_qsync_min_fps - Get qsync min fps from qsync-min-fps-list
-	 * @display: Pointer to private display structure
-	 * @mode_fps: Fps value in dfps list
-	 * Returns: Qsync min fps value on success
+	 * set_dyn_bit_clk - set target dynamic clock rate
+	 * @connector: Pointer to drm connector structure
+	 * @value: Target dynamic clock rate
+	 * Returns: Zero on success
 	 */
-	int (*get_qsync_min_fps)(void *display, u32 mode_fps);
+	int (*set_dyn_bit_clk)(struct drm_connector *connector, uint64_t value);
 
 	/**
+	 * get_qsync_min_fps - Get qsync min fps from qsync-min-fps-list
+	 * @conn_state: Pointer to drm_connector_state structure
+	 * Returns: Qsync min fps value on success
+	 */
+	int (*get_qsync_min_fps)(struct drm_connector_state *conn_state);
+
+	/**
+	 * get_avr_step_fps - Get the required avr_step for given fps rate
+	 * @conn_state: Pointer to drm_connector_state structure
+	 * Returns: AVR step fps value on success
+	 */
+	int (*get_avr_step_fps)(struct drm_connector_state *conn_state);
+
+	/**
+	 * set_submode_info - populate given sub mode blob
+	 * @connector: Pointer to drm connector structure
+	 * @info: Pointer to sde connector info structure
+	 * @display: Pointer to private display handle
+	 * @drm_mode: Pointer to drm_display_mode structure
+	 */
+	void (*set_submode_info)(struct drm_connector *conn,
+		void *info, void *display, struct drm_display_mode *drm_mode);
+
+	/*
 	 * get_num_lm_from_mode - Get LM count from topology for this drm mode
 	 * @display: Pointer to private display structure
 	 * @mode: Pointer to drm mode info structure
 	 */
 	int (*get_num_lm_from_mode)(void *display, const struct drm_display_mode *mode);
 
+	/*
+	 * update_transfer_time - Update transfer time
+	 * @display: Pointer to private display structure
+	 * @transfer_time: new transfer time to be updated
+	 */
+	int (*update_transfer_time)(void *display, u32 transfer_time);
+
+	/*
+	 * get_panel_scan_line -  get panel scan line
+	 * @display: Pointer to private display structure
+	 * @scan_line: Pointer to scan_line buffer value
+	 * @scan_line_ts:   scan line time stamp value in nano-seconds
+	 */
+	int (*get_panel_scan_line)(void *display, u16 *scan_line, ktime_t *scan_line_ts);
+
+};
+
+/**
+ * enum sde_connector_avr_step_state: states of avr step fps
+ * @AVR_STEP_NONE: no-op
+ * @AVR_STEP_ENABLE: enable AVR step
+ * #AVR_STEP_DISABLE: disable AVR step
+ */
+enum sde_connector_avr_step_state {
+	AVR_STEP_NONE,
+	AVR_STEP_ENABLE,
+	AVR_STEP_DISABLE,
 };
 
 /**
@@ -435,6 +503,18 @@ struct sde_connector_dyn_hdr_metadata {
 };
 
 /**
+ * struct sde_misr_sign - defines sde misr signature structure
+ * @num_valid_misr : count of valid misr signature
+ * @roi_list : list of roi
+ * @misr_sign_value : list of misr signature
+ */
+struct sde_misr_sign {
+	atomic64_t num_valid_misr;
+	struct msm_roi_list roi_list;
+	u64 misr_sign_value[MAX_DSI_DISPLAYS];
+};
+
+/**
  * struct sde_connector - local sde connector structure
  * @base: Base drm connector structure
  * @connector_type: Set to one of DRM_MODE_CONNECTOR_ types
@@ -468,9 +548,9 @@ struct sde_connector_dyn_hdr_metadata {
  * @thermal_max_brightness: thermal max brightness cap
  * @status_work: work object to perform status checks
  * @esd_status_interval: variable to change ESD check interval in millisec
+ * @expected_panel_mode: expected panel mode by usespace
  * @panel_dead: Flag to indicate if panel has gone bad
  * @esd_status_check: Flag to indicate if ESD thread is scheduled or not
- * @twm_en: Flag to indicate if TWM mode is enabled or not
  * @bl_scale_dirty: Flag to indicate PP BL scale value(s) is changed
  * @bl_scale: BL scale value for ABA feature
  * @bl_scale_sv: BL scale value for sunlight visibility feature
@@ -482,15 +562,23 @@ struct sde_connector_dyn_hdr_metadata {
  * @hdr_min_luminance: desired min luminance obtained from HDR block
  * @hdr_supported: does the sink support HDR content
  * @color_enc_fmt: Colorimetry encoding formats of sink
+ * @lm_mask: preferred LM mask for connector
  * @allow_bl_update: Flag to indicate if BL update is allowed currently or not
+ * @dimming_bl_notify_enabled: Flag to indicate if dimming bl notify is enabled or not
  * @qsync_mode: Cached Qsync mode, 0=disabled, 1=continuous mode
  * @qsync_updated: Qsync settings were updated
+ * @ept_fps: ept fps is updated, 0 means ept_fps is disabled
+ * @capabilities: display capabilities of the hardware
  * @colorspace_updated: Colorspace property was updated
  * @last_cmd_tx_sts: status of the last command transfer
  * @hdr_capable: external hdr support present
  * @cmd_rx_buf: the return buffer of response of command transfer
  * @rx_len: the length of dcs command received buffer
  * @cached_edid: cached edid data for the connector
+ * @misr_event_notify_enabled: Flag to indicate if misr event notify is enabled or not
+ * @previous_misr_sign: store previous misr signature
+ * @hwfence_wb_retire_fences_enable: enable hw-fences for wb retire-fence
+ * @max_mode_width: max width of all available modes
  */
 struct sde_connector {
 	struct drm_connector base;
@@ -498,6 +586,7 @@ struct sde_connector {
 	int connector_type;
 
 	struct drm_encoder *encoder;
+	struct drm_panel *panel;
 	void *display;
 	void *drv_panel;
 	void *mst_port;
@@ -512,7 +601,6 @@ struct sde_connector {
 	int dpms_mode;
 	int lp_mode;
 	int last_panel_power_mode;
-	struct device *sysfs_dev;
 
 	struct msm_property_info property_info;
 	struct msm_property_data property_data[CONNECTOR_PROP_COUNT];
@@ -534,13 +622,14 @@ struct sde_connector {
 	u32 esd_status_interval;
 	bool panel_dead;
 	bool esd_status_check;
-	bool twm_en;
+	enum panel_op_mode expected_panel_mode;
 
 	bool bl_scale_dirty;
 	u32 bl_scale;
 	u32 bl_scale_sv;
 	u32 unset_bl_level;
 	bool allow_bl_update;
+	bool dimming_bl_notify_enabled;
 
 	u32 hdr_eotf;
 	bool hdr_metadata_type_one;
@@ -555,6 +644,9 @@ struct sde_connector {
 	u8 hdr_plus_app_ver;
 	u32 qsync_mode;
 	bool qsync_updated;
+	u32 ept_fps;
+
+	u32 capabilities;
 
 	bool colorspace_updated;
 
@@ -565,6 +657,12 @@ struct sde_connector {
 	int rx_len;
 
 	struct edid *cached_edid;
+	bool misr_event_notify_enabled;
+	struct sde_misr_sign previous_misr_sign;
+
+	bool hwfence_wb_retire_fences_enable;
+
+	u32 max_mode_width;
 };
 
 /**
@@ -625,8 +723,14 @@ struct sde_connector {
  * @mode_info: local copy of msm_mode_info struct
  * @hdr_meta: HDR metadata info passed from userspace
  * @dyn_hdr_meta: Dynamic HDR metadata payload and state tracking
+ * @msm_mode: struct containing drm_mode and downstream private variables
  * @old_topology_name: topology of previous atomic state. remove this in later
  *	kernel versions which provide drm_atomic_state old_state pointers
+ * @cont_splash_populated: State was populated as part of cont. splash
+ * @dnsc_blur_count: Number of downscale blur blocks used
+ * @dnsc_blur_cfg: Configs for the downscale blur block
+ * @dnsc_blur_lut: LUT idx used for the Gaussian filter LUTs in downscale blur block
+ * @usage_type: WB connector usage type
  */
 struct sde_connector_state {
 	struct drm_connector_state base;
@@ -639,7 +743,15 @@ struct sde_connector_state {
 	struct msm_mode_info mode_info;
 	struct drm_msm_ext_hdr_metadata hdr_meta;
 	struct sde_connector_dyn_hdr_metadata dyn_hdr_meta;
+	struct msm_display_mode msm_mode;
 	enum sde_rm_topology_name old_topology_name;
+
+	bool cont_splash_populated;
+
+	u32 dnsc_blur_count;
+	struct sde_drm_dnsc_blur_cfg dnsc_blur_cfg[DNSC_BLUR_MAX_COUNT];
+	u32 dnsc_blur_lut;
+	enum sde_wb_usage_type usage_type;
 };
 
 /**
@@ -678,6 +790,29 @@ struct sde_connector_state {
 	((S) ? to_sde_connector_state((S))->out_fb : 0)
 
 /**
+ * sde_connector_get_kms - helper to get sde_kms from connector
+ * @conn: Pointer to drm connector
+ * Returns: Pointer to sde_kms or NULL
+ */
+static inline struct sde_kms *sde_connector_get_kms(struct drm_connector *conn)
+{
+	struct msm_drm_private *priv;
+
+	if (!conn || !conn->dev || !conn->dev->dev_private) {
+		SDE_ERROR("invalid connector\n");
+		return NULL;
+	}
+
+	priv = conn->dev->dev_private;
+	if (!priv->kms) {
+		SDE_ERROR("invalid kms\n");
+		return NULL;
+	}
+
+	return to_sde_kms(priv->kms);
+}
+
+/**
  * sde_connector_get_topology_name - helper accessor to retrieve topology_name
  * @connector: pointer to drm connector
  * Returns: value of the CONNECTOR_PROP_TOPOLOGY_NAME property or 0
@@ -706,6 +841,21 @@ static inline enum sde_rm_topology_name sde_connector_get_old_topology_name(
 		return SDE_RM_TOPOLOGY_NONE;
 
 	return c_state->old_topology_name;
+}
+
+/**
+ * sde_connector_panel_dead - check if panel is dead
+ * @conn: pointer to drm connector
+ * Returns: bool indicating whether or not panel is dead based on connector
+ */
+static inline bool sde_connector_panel_dead(struct drm_connector *conn)
+{
+	struct sde_connector *sde_conn = to_sde_connector(conn);
+
+	if (!sde_conn)
+		return true;
+
+	return sde_conn->panel_dead;
 }
 
 /**
@@ -743,6 +893,36 @@ static inline uint64_t sde_connector_get_lp(
 }
 
 /**
+ * sde_connector_get_dnsc_blur_io_res - populates the downscale blur src/dst w/h
+ * @state: pointer to drm connector state
+ * @res: pointer to the output struct to populate the src/dst
+ */
+static inline void sde_connector_get_dnsc_blur_io_res(struct drm_connector_state *state,
+		struct sde_io_res *res)
+{
+	struct sde_connector_state *sde_conn_state;
+	int i;
+
+	if (!state || !res)
+		return;
+
+	memset(res, 0, sizeof(struct sde_io_res));
+
+	sde_conn_state = to_sde_connector_state(state);
+	if (!sde_conn_state->dnsc_blur_count ||
+			!(sde_conn_state->dnsc_blur_cfg[0].flags & DNSC_BLUR_EN))
+		return;
+
+	res->enabled = true;
+	for (i = 0; i < sde_conn_state->dnsc_blur_count; i++) {
+		res->src_w += sde_conn_state->dnsc_blur_cfg[i].src_width;
+		res->dst_w += sde_conn_state->dnsc_blur_cfg[i].dst_width;
+	}
+	res->src_h = sde_conn_state->dnsc_blur_cfg[0].src_height;
+	res->dst_h = sde_conn_state->dnsc_blur_cfg[0].dst_height;
+}
+
+/**
  * sde_connector_set_property_for_commit - add property set to atomic state
  *	Add a connector state property update for the specified property index
  *	to the atomic state in preparation for a drm_atomic_commit.
@@ -755,15 +935,6 @@ static inline uint64_t sde_connector_get_lp(
 int sde_connector_set_property_for_commit(struct drm_connector *connector,
 		struct drm_atomic_state *atomic_state,
 		uint32_t property_idx, uint64_t value);
-
-/**
- * sde_connector_post_init - update connector object with post initialization.
- * It can update the debugfs, sysfs, entries
- * @dev: Pointer to drm device struct
- * @conn: Pointer to drm connector
- * Returns: Zero on success
- */
-int sde_connector_post_init(struct drm_device *dev, struct drm_connector *conn);
 
 /**
  * sde_connector_init - create drm connector object for a given display
@@ -783,6 +954,15 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 		const struct sde_connector_ops *ops,
 		int connector_poll,
 		int connector_type);
+
+/**
+ * sde_connector_fence_error_ctx_signal - sde fence error context update for retire fence
+ * @conn: Pointer to drm connector object
+ * @input_fence_status: input fence status, negative if input fence error
+ * @is_vid：if encoder is video mode
+ */
+void sde_connector_fence_error_ctx_signal(struct drm_connector *conn, int input_fence_status,
+		bool is_vid);
 
 /**
  * sde_connector_prepare_fence - prepare fence support for current commit
@@ -976,6 +1156,14 @@ int sde_connector_set_blob_data(struct drm_connector *conn,
 int sde_connector_roi_v1_check_roi(struct drm_connector_state *conn_state);
 
 /**
+ * sde_connector_set_dyn_bit_clk - set dynamic bit clock
+ * @conn: Pointer to drm_connector struct
+ * @value: Property value
+ * Returns: Zero on success
+ */
+int sde_connector_set_dyn_bit_clk(struct drm_connector *conn, uint64_t value);
+
+/**
  * sde_connector_schedule_status_work - manage ESD thread
  * conn: Pointer to drm_connector struct
  * @en: flag to start/stop ESD thread
@@ -1010,6 +1198,24 @@ int sde_connector_state_get_mode_info(struct drm_connector_state *conn_state,
  */
 int sde_connector_get_lm_cnt_from_topology(struct drm_connector *conn,
 	 const struct drm_display_mode *drm_mode);
+
+/**
+ * sde_conn_get_max_mode_width - retrieves the maximum width from all modes
+ * conn: Pointer to DRM connector object
+ */
+static inline u32 sde_conn_get_max_mode_width(struct drm_connector *conn)
+{
+	u32 maxw = 0;
+	struct drm_display_mode *mode;
+
+	if (!conn)
+		return maxw;
+
+	list_for_each_entry(mode, &conn->modes, head)
+		maxw = maxw > mode->hdisplay ? maxw : mode->hdisplay;
+
+	return maxw;
+}
 
 /**
  * sde_connector_state_get_topology - get topology from given connector state
@@ -1057,15 +1263,65 @@ static inline int sde_connector_state_get_compression_info(
 	return 0;
 }
 
+static inline bool sde_connector_is_quadpipe_3d_merge_enabled(
+		struct drm_connector_state *conn_state)
+{
+	enum sde_rm_topology_name topology;
+
+	if (!conn_state)
+		return false;
+
+	topology = sde_connector_get_property(conn_state, CONNECTOR_PROP_TOPOLOGY_NAME);
+	if ((topology == SDE_RM_TOPOLOGY_QUADPIPE_3DMERGE)
+			|| (topology == SDE_RM_TOPOLOGY_QUADPIPE_3DMERGE_DSC))
+		return true;
+
+	return false;
+}
+
+static inline bool sde_connector_is_dualpipe_3d_merge_enabled(
+		struct drm_connector_state *conn_state)
+{
+	enum sde_rm_topology_name topology;
+
+	if (!conn_state)
+		return false;
+
+	topology = sde_connector_get_property(conn_state, CONNECTOR_PROP_TOPOLOGY_NAME);
+	if ((topology == SDE_RM_TOPOLOGY_DUALPIPE_3DMERGE)
+			|| (topology == SDE_RM_TOPOLOGY_DUALPIPE_3DMERGE_DSC)
+			|| (topology == SDE_RM_TOPOLOGY_DUALPIPE_3DMERGE_VDC))
+		return true;
+
+	return false;
+}
+
+static inline bool sde_connector_is_3d_merge_enabled(struct drm_connector_state *conn_state)
+{
+	return sde_connector_is_dualpipe_3d_merge_enabled(conn_state)
+		|| sde_connector_is_quadpipe_3d_merge_enabled(conn_state);
+}
+
+/**
+* sde_connector_set_msm_mode - set msm_mode for connector state
+* @conn_state: Pointer to drm connector state structure
+* @adj_mode: Pointer to adjusted display mode for display
+* Returns: Zero on success
+*/
+int sde_connector_set_msm_mode(struct drm_connector_state *conn_state,
+				struct drm_display_mode *adj_mode);
+
 /**
 * sde_connector_get_mode_info - retrieve mode info for given mode
 * @connector: Pointer to drm connector structure
 * @drm_mode: Display mode set for the display
+* @sub_mode: Additional mode info to drm display mode
 * @mode_info: Out parameter. information of the display mode
 * Returns: Zero on success
 */
 int sde_connector_get_mode_info(struct drm_connector *conn,
 		const struct drm_display_mode *drm_mode,
+		struct msm_sub_mode *sub_mode,
 		struct msm_mode_info *mode_info);
 
 /**
@@ -1079,6 +1335,12 @@ void sde_conn_timeline_status(struct drm_connector *conn);
  * @connector: Pointer to DRM connector object
  */
 void sde_connector_helper_bridge_disable(struct drm_connector *connector);
+
+/**
+ * sde_connector_helper_bridge_post_disable - helper function for drm bridge post disable
+ * @connector: Pointer to DRM connector object
+ */
+void sde_connector_helper_bridge_post_disable(struct drm_connector *connector);
 
 /**
  * sde_connector_destroy - destroy drm connector object
@@ -1116,6 +1378,22 @@ int sde_connector_get_panel_vfp(struct drm_connector *connector,
  */
 int sde_connector_esd_status(struct drm_connector *connector);
 
-void sde_connector_fod_post_kickoff(struct drm_connector *connector);
+const char *sde_conn_get_topology_name(struct drm_connector *conn,
+		struct msm_display_topology topology);
+
+/*
+ * sde_connector_is_line_insertion_supported - get line insertion
+ * feature bit value from panel
+ * @sde_conn:    Pointer to sde connector structure
+ * @Return: line insertion support status
+ */
+bool sde_connector_is_line_insertion_supported(struct sde_connector *sde_conn);
+
+/*
+ * sde_connector_report_panel_dead - report panel dead notification
+ * @sde_conn:    Pointer to sde connector structure
+ * @skip_pre_kickoff: boolean to skip pre kickoff
+ */
+void sde_connector_report_panel_dead(struct sde_connector *conn, bool skip_pre_kickoff);
 
 #endif /* _SDE_CONNECTOR_H_ */

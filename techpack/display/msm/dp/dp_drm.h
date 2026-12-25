@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _DP_DRM_H_
 #define _DP_DRM_H_
 
 #include <linux/types.h>
-#include <drm/drmP.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_bridge.h>
 
 #include "msm_drv.h"
 #include "dp_display.h"
@@ -48,15 +48,6 @@ int dp_connector_config_hdr(struct drm_connector *connector,
 int dp_connector_atomic_check(struct drm_connector *connector,
 	void *display,
 	struct drm_atomic_state *state);
-
-/**
- * dp_connector_set_backlight - callback to set backlight
- * @connector: Pointer to drm connector structure
- * @display: Pointer to private display handle
- * Returns: Zero on success
- */
-int dp_connector_set_backlight(struct drm_connector *connector,
-	void *display, u32 bl_lvl);
 
 /**
  * dp_connector_set_colorspace - callback to set new colorspace
@@ -105,7 +96,7 @@ int dp_connector_get_modes(struct drm_connector *connector,
  * Returns: Validity status for specified mode
  */
 enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
-		struct drm_display_mode *mode,
+		const struct drm_display_mode *mode,
 		void *display, const struct msm_resource_caps_info *avail_res);
 
 /**
@@ -113,12 +104,14 @@ enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
  * @connector: Pointer to drm connector structure
  * @drm_mode: Display mode set for the display
  * @mode_info: Out parameter. Information of the mode
+ * @sub_mode: Additional mode info to drm display mode
  * @display: Pointer to private display structure
  * @avail_res: Pointer with curr available resources
  * Returns: zero on success
  */
 int dp_connector_get_mode_info(struct drm_connector *connector,
 		const struct drm_display_mode *drm_mode,
+		struct msm_sub_mode *sub_mode,
 		struct msm_mode_info *mode_info,
 		void *display, const struct msm_resource_caps_info *avail_res);
 
@@ -188,6 +181,19 @@ int dp_connector_update_pps(struct drm_connector *connector,
 int dp_connector_install_properties(void *display,
 		struct drm_connector *conn);
 
+/**
+ * init_failsafe_mode - add failsafe edid mode
+ * @dp_mode: Pointer to mode
+ */
+void init_failsafe_mode(struct dp_display_mode *dp_mode);
+
+/**
+ * dp_connector_add_custom_mode - add edid mode to connector
+ * @conn: Pointer to connector
+ * @dp_mode: Pointer to mode
+ */
+int dp_connector_add_custom_mode(struct drm_connector *conn, struct dp_display_mode *dp_mode);
+
 #else
 static inline int dp_connector_config_hdr(struct drm_connector *connector,
 		void *display, struct sde_connector_state *c_state)
@@ -197,12 +203,6 @@ static inline int dp_connector_config_hdr(struct drm_connector *connector,
 
 static inline int dp_connector_atomic_check(struct drm_connector *connector,
 		void *display, struct drm_atomic_state *state)
-{
-	return 0;
-}
-
-static inline int dp_connector_set_backlight(struct drm_connector *connector,
-		void *display, u32 bl_lvl)
 {
 	return 0;
 }
@@ -236,7 +236,7 @@ static inline int dp_connector_get_modes(struct drm_connector *connector,
 
 static inline enum drm_mode_status dp_connector_mode_valid(
 		struct drm_connector *connector,
-		struct drm_display_mode *mode,
+		const struct drm_display_mode *mode,
 		void *display, const struct msm_resource_caps_info *avail_res)
 {
 	return MODE_OK;
@@ -244,6 +244,7 @@ static inline enum drm_mode_status dp_connector_mode_valid(
 
 static inline int dp_connector_get_mode_info(struct drm_connector *connector,
 		const struct drm_display_mode *drm_mode,
+		struct msm_sub_mode *sub_mode,
 		struct msm_mode_info *mode_info,
 		void *display, const struct msm_resource_caps_info *avail_res)
 {

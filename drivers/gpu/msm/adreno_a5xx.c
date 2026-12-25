@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2014-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/clk/qcom.h>
@@ -8,7 +9,7 @@
 #include <linux/firmware.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
-#include <linux/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/slab.h>
 
 #include "adreno.h"
@@ -27,7 +28,6 @@ static int _read_fw2_block_header(struct kgsl_device *device,
 		uint32_t id, uint32_t major, uint32_t minor);
 static void a5xx_gpmu_reset(struct work_struct *work);
 static int a5xx_gpmu_init(struct adreno_device *adreno_dev);
-static int a5xx_get_cp_init_cmds(struct adreno_device *adreno_dev);
 
 /**
  * Number of times to check if the regulator enabled before
@@ -62,38 +62,12 @@ static int a5xx_get_cp_init_cmds(struct adreno_device *adreno_dev);
 	 (1 << A5XX_INT_GPMU_FIRMWARE) |                \
 	 (1 << A5XX_INT_GPMU_VOLTAGE_DROOP))
 
-static void a530_efuse_leakage(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	unsigned int row0, row2;
-	unsigned int multiplier, gfx_active, leakage_pwr_on, coeff;
-
-	if (of_property_read_u32(device->pdev->dev.of_node,
-		"qcom,base-leakage-coefficient", &coeff))
-		return;
-
-	if (adreno_efuse_map(device->pdev))
-		return;
-
-	adreno_efuse_read_u32(A530_QFPROM_RAW_PTE_ROW0_MSB, &row0);
-	adreno_efuse_read_u32(A530_QFPROM_RAW_PTE_ROW2_MSB, &row2);
-
-	multiplier = (row0 >> 1) & 0x3;
-	gfx_active = (row2 >> 2) & 0xFF;
-
-	leakage_pwr_on = gfx_active * (1 << multiplier);
-
-	adreno_dev->lm_leakage = (leakage_pwr_on << 16) |
-		((leakage_pwr_on * coeff) / 100);
-
-	adreno_efuse_unmap();
-}
-
 static int a5xx_probe(struct platform_device *pdev,
 	u32 chipid, const struct adreno_gpu_core *gpucore)
 {
 	struct adreno_device *adreno_dev;
 	struct kgsl_device *device;
+	int ret;
 
 	adreno_dev = (struct adreno_device *)
 		of_device_get_match_data(&pdev->dev);
@@ -115,14 +89,8 @@ static int a5xx_probe(struct platform_device *pdev,
 	adreno_dev->lm_enabled =
 		ADRENO_FEATURE(adreno_dev, ADRENO_LM);
 
-	/* Set the GPU busy counter to use for frequency scaling */
-	adreno_dev->perfctr_pwr_lo = A5XX_RBBM_PERFCTR_RBBM_0_LO;
-
 	/* Setup defaults that might get changed by the fuse bits */
 	adreno_dev->lm_leakage = 0x4e001a;
-
-	if (adreno_is_a530(adreno_dev))
-		a530_efuse_leakage(adreno_dev);
 
 	device = KGSL_DEVICE(adreno_dev);
 
@@ -130,7 +98,15 @@ static int a5xx_probe(struct platform_device *pdev,
 
 	INIT_WORK(&device->idle_check_ws, kgsl_idle_check);
 
-	return adreno_device_probe(pdev, adreno_dev);
+	adreno_dev->irq_mask = A5XX_INT_MASK;
+
+	ret = adreno_device_probe(pdev, adreno_dev);
+	if (ret)
+		return ret;
+
+	a5xx_coresight_init(adreno_dev);
+
+	return adreno_dispatcher_init(adreno_dev);
 }
 
 static void _do_fixup(const struct adreno_critical_fixup *fixups, int count,
@@ -198,11 +174,22 @@ static int a5xx_critical_packet_construct(struct adreno_device *adreno_dev)
 	return 0;
 }
 
+static int a5xx_microcode_read(struct adreno_device *adreno_dev);
+
 static int a5xx_init(struct adreno_device *adreno_dev)
 {
 	const struct adreno_a5xx_core *a5xx_core = to_a5xx_core(adreno_dev);
+	int ret;
 
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_GPMU))
+	ret = a5xx_ringbuffer_init(adreno_dev);
+	if (ret)
+		return ret;
+
+	ret = a5xx_microcode_read(adreno_dev);
+	if (ret)
+		return ret;
+
+	if (a5xx_has_gpmu(adreno_dev))
 		INIT_WORK(&adreno_dev->gpmu_work, a5xx_gpmu_reset);
 
 	adreno_dev->highest_bank_bit = a5xx_core->highest_bank_bit;
@@ -212,12 +199,13 @@ static int a5xx_init(struct adreno_device *adreno_dev)
 	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CRITICAL_PACKETS))
 		a5xx_critical_packet_construct(adreno_dev);
 
+	adreno_create_profile_buffer(adreno_dev);
 	a5xx_crashdump_init(adreno_dev);
 
-	return a5xx_get_cp_init_cmds(adreno_dev);
+	return 0;
 }
 
-const static struct {
+static const struct {
 	u32 reg;
 	u32 base;
 	u32 count;
@@ -280,26 +268,6 @@ static void a5xx_protect_init(struct adreno_device *adreno_dev)
 		_setprotectreg(device, reg + 1, 0x40000, ilog2(0x20000));
 	else
 		_setprotectreg(device, reg + 1, 0x40000, ilog2(0x10000));
-}
-
-/*
- * a5xx_is_sptp_idle() - A530 SP/TP/RAC should be power collapsed to be
- * considered idle
- * @adreno_dev: The adreno_device pointer
- */
-static bool a5xx_is_sptp_idle(struct adreno_device *adreno_dev)
-{
-	unsigned int reg;
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-
-	/* If feature is not supported or enabled, no worry */
-	if (!adreno_dev->sptp_pc_enabled)
-		return true;
-	kgsl_regread(device, A5XX_GPMU_SP_PWR_CLK_STATUS, &reg);
-	if (reg & BIT(20))
-		return false;
-	kgsl_regread(device, A5XX_GPMU_RBCCU_PWR_CLK_STATUS, &reg);
-	return !(reg & BIT(20));
 }
 
 /*
@@ -376,12 +344,19 @@ static int a5xx_regulator_enable(struct adreno_device *adreno_dev)
 	unsigned int ret;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
+	if (test_bit(ADRENO_DEVICE_GPU_REGULATOR_ENABLED,
+			&adreno_dev->priv))
+		return 0;
+
 	if (!(adreno_is_a530(adreno_dev) || adreno_is_a540(adreno_dev))) {
 		/* Halt the sp_input_clk at HM level */
 		kgsl_regwrite(device, A5XX_RBBM_CLOCK_CNTL, 0x00000055);
 		a5xx_hwcg_set(adreno_dev, true);
 		/* Turn on sp_input_clk at HM level */
 		kgsl_regrmw(device, A5XX_RBBM_CLOCK_CNTL, 0xFF, 0);
+
+		set_bit(ADRENO_DEVICE_GPU_REGULATOR_ENABLED,
+			&adreno_dev->priv);
 		return 0;
 	}
 
@@ -415,6 +390,8 @@ static int a5xx_regulator_enable(struct adreno_device *adreno_dev)
 		CNTL_IP_CLK_ENABLE, 1);
 
 	a5xx_restore_isense_regs(adreno_dev);
+
+	set_bit(ADRENO_DEVICE_GPU_REGULATOR_ENABLED, &adreno_dev->priv);
 	return 0;
 }
 
@@ -432,6 +409,10 @@ static void a5xx_regulator_disable(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
 	if (adreno_is_a512(adreno_dev) || adreno_is_a508(adreno_dev))
+		return;
+
+	if (!test_and_clear_bit(ADRENO_DEVICE_GPU_REGULATOR_ENABLED,
+		&adreno_dev->priv))
 		return;
 
 	/* If feature is not supported or not enabled */
@@ -506,6 +487,7 @@ static void a5xx_enable_pc(struct adreno_device *adreno_dev)
 static int _gpmu_create_load_cmds(struct adreno_device *adreno_dev,
 	uint32_t *ucode, uint32_t size)
 {
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	uint32_t *start, *cmds;
 	uint32_t offset = 0;
 	uint32_t cmds_size = size;
@@ -519,7 +501,8 @@ static int _gpmu_create_load_cmds(struct adreno_device *adreno_dev,
 	if (adreno_dev->gpmu_cmds != NULL)
 		return 0;
 
-	adreno_dev->gpmu_cmds = kmalloc(cmds_size << 2, GFP_KERNEL);
+	adreno_dev->gpmu_cmds = devm_kmalloc(&device->pdev->dev,
+		cmds_size << 2, GFP_KERNEL);
 	if (adreno_dev->gpmu_cmds == NULL)
 		return -ENOMEM;
 
@@ -573,7 +556,7 @@ static int _load_gpmu_firmware(struct adreno_device *adreno_dev)
 	int ret =  -EINVAL;
 	u32 gmu_major = 1;
 
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_GPMU))
+	if (!a5xx_has_gpmu(adreno_dev))
 		return 0;
 
 	/* a530 used GMU major 1 and A540 used GMU major 3 */
@@ -654,7 +637,7 @@ static void a5xx_spin_idle_debug(struct adreno_device *adreno_dev,
 
 	dev_err(device->dev, " hwfault=%8.8X\n", hwfault);
 
-	kgsl_device_snapshot(device, NULL, false);
+	kgsl_device_snapshot(device, NULL, NULL, false);
 }
 
 static int _gpmu_send_init_cmds(struct adreno_device *adreno_dev)
@@ -676,11 +659,13 @@ static int _gpmu_send_init_cmds(struct adreno_device *adreno_dev)
 	/* Copy to the RB the predefined fw sequence cmds */
 	memcpy(cmds, adreno_dev->gpmu_cmds, size << 2);
 
-	ret = adreno_ringbuffer_submit_spin(rb, NULL, 2000);
-	if (ret != 0)
-		a5xx_spin_idle_debug(adreno_dev,
+	ret = a5xx_ringbuffer_submit(rb, NULL, true);
+	if (!ret) {
+		ret = adreno_spin_idle(adreno_dev, 2000);
+		if (ret)
+			a5xx_spin_idle_debug(adreno_dev,
 				"gpmu initialization failed to idle\n");
-
+	}
 	return ret;
 }
 
@@ -697,7 +682,7 @@ static int a5xx_gpmu_start(struct adreno_device *adreno_dev)
 	unsigned int reg, retry = GPMU_FW_INIT_RETRY;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_GPMU))
+	if (!a5xx_has_gpmu(adreno_dev))
 		return 0;
 
 	ret = _gpmu_send_init_cmds(adreno_dev);
@@ -764,7 +749,7 @@ void a5xx_hwcg_set(struct adreno_device *adreno_dev, bool on)
 
 	for (i = 0; i < a5xx_core->hwcg_count; i++)
 		kgsl_regwrite(device, a5xx_core->hwcg[i].offset,
-			on ? a5xx_core->hwcg[i].value : 0);
+			on ? a5xx_core->hwcg[i].val : 0);
 
 	/* enable top level HWCG */
 	kgsl_regwrite(device, A5XX_RBBM_CLOCK_CNTL, on ? 0xAAA8AA00 : 0);
@@ -1170,43 +1155,6 @@ static void a5xx_pwrlevel_change_settings(struct adreno_device *adreno_dev,
 	}
 }
 
-#if IS_ENABLED(CONFIG_COMMON_CLK_QCOM)
-static void a5xx_clk_set_options(struct adreno_device *adreno_dev,
-	const char *name, struct clk *clk, bool on)
-{
-	if (!adreno_is_a540(adreno_dev) && !adreno_is_a512(adreno_dev) &&
-		!adreno_is_a508(adreno_dev))
-		return;
-
-	/* Handle clock settings for GFX PSCBCs */
-	if (on) {
-		if (!strcmp(name, "mem_iface_clk")) {
-			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
-			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
-		} else if (!strcmp(name, "core_clk")) {
-			qcom_clk_set_flags(clk, CLKFLAG_RETAIN_PERIPH);
-			qcom_clk_set_flags(clk, CLKFLAG_RETAIN_MEM);
-		}
-	} else {
-		if (!strcmp(name, "core_clk")) {
-			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
-			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
-		}
-	}
-}
-#endif
-
-static void a5xx_count_throttles(struct adreno_device *adreno_dev,
-		uint64_t adj)
-{
-	if (adreno_is_a530(adreno_dev))
-		kgsl_regread(KGSL_DEVICE(adreno_dev),
-				adreno_dev->lm_threshold_count,
-				&adreno_dev->lm_threshold_cross);
-	else if (adreno_is_a540(adreno_dev))
-		adreno_dev->lm_threshold_cross = adj;
-}
-
 /* FW driven idle 10% throttle */
 #define IDLE_10PCT 0
 /* number of cycles when clock is throttled by 50% (CRC) */
@@ -1265,15 +1213,10 @@ static void a5xx_gpmu_reset(struct work_struct *work)
 	 * after the watchdog timeout, then there is no need to reset GPMU
 	 * again.
 	 */
-	if (device->state != KGSL_STATE_NAP &&
-		device->state != KGSL_STATE_AWARE &&
-		device->state != KGSL_STATE_ACTIVE)
+	if (device->state != KGSL_STATE_AWARE && device->state != KGSL_STATE_ACTIVE)
 		return;
 
 	mutex_lock(&device->mutex);
-
-	if (device->state == KGSL_STATE_NAP)
-		kgsl_pwrctrl_change_state(device, KGSL_STATE_AWARE);
 
 	if (a5xx_regulator_enable(adreno_dev))
 		goto out;
@@ -1294,29 +1237,22 @@ out:
 
 static void _setup_throttling_counters(struct adreno_device *adreno_dev)
 {
-	int i, ret;
+	int i, ret = 0;
 
 	if (!adreno_is_a540(adreno_dev))
-		return;
-
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_GPMU))
 		return;
 
 	for (i = 0; i < ADRENO_GPMU_THROTTLE_COUNTERS; i++) {
 		/* reset throttled cycles ivalue */
 		adreno_dev->busy_data.throttle_cycles[i] = 0;
 
-		if (adreno_dev->gpmu_throttle_counters[i] != 0)
-			continue;
-		ret = adreno_perfcounter_get(adreno_dev,
-			KGSL_PERFCOUNTER_GROUP_GPMU_PWR,
-			ADRENO_GPMU_THROTTLE_COUNTERS_BASE_REG + i,
-			&adreno_dev->gpmu_throttle_counters[i],
-			NULL,
-			PERFCOUNTER_FLAG_KERNEL);
-		WARN_ONCE(ret,  "Unable to get clock throttling counter %x\n",
-			ADRENO_GPMU_THROTTLE_COUNTERS_BASE_REG + i);
+		/* Throttle countables start at off set 43 */
+		ret |= adreno_perfcounter_kernel_get(adreno_dev,
+			KGSL_PERFCOUNTER_GROUP_GPMU_PWR, 43 + i,
+			&adreno_dev->gpmu_throttle_counters[i], NULL);
 	}
+
+	WARN_ONCE(ret, "Unable to get one or more clock throttling registers\n");
 }
 
 /*
@@ -1325,26 +1261,25 @@ static void _setup_throttling_counters(struct adreno_device *adreno_dev)
  *
  * a5xx device start
  */
-static void a5xx_start(struct adreno_device *adreno_dev)
+static int a5xx_start(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	const struct adreno_a5xx_core *a5xx_core = to_a5xx_core(adreno_dev);
 	unsigned int bit;
 	int ret;
 
-	adreno_dev->irq_mask = A5XX_INT_MASK;
+	ret = kgsl_mmu_start(device);
+	if (ret)
+		return ret;
 
-	if (adreno_is_a530(adreno_dev) && ADRENO_FEATURE(adreno_dev, ADRENO_LM)
-			&& adreno_dev->lm_threshold_count == 0) {
+	adreno_get_bus_counters(adreno_dev);
+	adreno_perfcounter_restore(adreno_dev);
 
-		ret = adreno_perfcounter_get(adreno_dev,
+	if (adreno_is_a530(adreno_dev) &&
+			ADRENO_FEATURE(adreno_dev, ADRENO_LM))
+		adreno_perfcounter_kernel_get(adreno_dev,
 			KGSL_PERFCOUNTER_GROUP_GPMU_PWR, 27,
-			&adreno_dev->lm_threshold_count, NULL,
-			PERFCOUNTER_FLAG_KERNEL);
-		/* Ignore noncritical ret - used for debugfs */
-		if (ret)
-			adreno_dev->lm_threshold_count = 0;
-	}
+			&adreno_dev->lm_threshold_count, NULL);
 
 	/* Enable 64 bit addressing */
 	kgsl_regwrite(device, A5XX_CP_ADDR_MODE_CNTL, 0x1);
@@ -1363,7 +1298,7 @@ static void a5xx_start(struct adreno_device *adreno_dev)
 	_setup_throttling_counters(adreno_dev);
 
 	/* Set up VBIF registers from the GPU core definition */
-	adreno_reglist_write(adreno_dev, a5xx_core->vbif,
+	kgsl_regmap_multi_write(&device->regmap, a5xx_core->vbif,
 		a5xx_core->vbif_count);
 
 	/* Make all blocks contribute to the GPU BUSY perf counter */
@@ -1564,15 +1499,18 @@ static void a5xx_start(struct adreno_device *adreno_dev)
 	if (device->mmu.secured) {
 		kgsl_regwrite(device, A5XX_RBBM_SECVID_TSB_CNTL, 0x0);
 		kgsl_regwrite(device, A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO,
-			lower_32_bits(KGSL_IOMMU_SECURE_BASE(&device->mmu)));
+			lower_32_bits(KGSL_IOMMU_SECURE_BASE32));
 		kgsl_regwrite(device, A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_HI,
-			upper_32_bits(KGSL_IOMMU_SECURE_BASE(&device->mmu)));
+			upper_32_bits(KGSL_IOMMU_SECURE_BASE32));
 		kgsl_regwrite(device, A5XX_RBBM_SECVID_TSB_TRUSTED_SIZE,
-			KGSL_IOMMU_SECURE_SIZE);
+			FIELD_PREP(GENMASK(31, 12),
+			(KGSL_IOMMU_SECURE_SIZE(&device->mmu) / SZ_4K)));
 	}
 
 	a5xx_preemption_start(adreno_dev);
 	a5xx_protect_init(adreno_dev);
+
+	return 0;
 }
 
 /*
@@ -1652,15 +1590,18 @@ static int a5xx_post_start(struct adreno_device *adreno_dev)
 	if (adreno_is_preemption_enabled(adreno_dev)) {
 		cmds += _preemption_init(adreno_dev, rb, cmds, NULL);
 		rb->_wptr = rb->_wptr - (42 - (cmds - start));
-		ret = adreno_ringbuffer_submit_spin_nosync(rb, NULL, 2000);
+		ret = a5xx_ringbuffer_submit(rb, NULL, false);
 	} else {
 		rb->_wptr = rb->_wptr - (42 - (cmds - start));
-		ret = adreno_ringbuffer_submit_spin(rb, NULL, 2000);
+		ret = a5xx_ringbuffer_submit(rb, NULL, true);
 	}
 
-	if (ret)
-		a5xx_spin_idle_debug(adreno_dev,
+	if (!ret) {
+		ret = adreno_spin_idle(adreno_dev, 2000);
+		if (ret)
+			a5xx_spin_idle_debug(adreno_dev,
 				"hw initialization failed to idle\n");
+	}
 
 	return ret;
 }
@@ -1796,29 +1737,33 @@ static int a5xx_critical_packet_submit(struct adreno_device *adreno_dev,
 	cmds += cp_gpuaddr(adreno_dev, cmds, adreno_dev->critpkts->gpuaddr);
 	*cmds++ = crit_pkts_dwords;
 
-	ret = adreno_ringbuffer_submit_spin(rb, NULL, 20);
-	if (ret)
-		a5xx_spin_idle_debug(adreno_dev,
-			"Critical packet submission failed to idle\n");
+	ret = a5xx_ringbuffer_submit(rb, NULL, true);
+	if (!ret) {
+		ret = adreno_spin_idle(adreno_dev, 20);
+		if (ret)
+			a5xx_spin_idle_debug(adreno_dev,
+				"Critical packet submission failed to idle\n");
+	}
 
 	return ret;
 }
 
-static int a5xx_get_cp_init_cmds(struct adreno_device *adreno_dev)
+/*
+ * a5xx_send_me_init() - Initialize ringbuffer
+ * @adreno_dev: Pointer to adreno device
+ * @rb: Pointer to the ringbuffer of device
+ *
+ * Submit commands for ME initialization,
+ */
+static int a5xx_send_me_init(struct adreno_device *adreno_dev,
+			 struct adreno_ringbuffer *rb)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	u32 *cmds, i = 0;
+	unsigned int *cmds;
+	int i = 0, ret;
 
-	if (adreno_dev->cp_init_cmds)
-		return 0;
-
-	adreno_dev->cp_init_cmds = devm_kzalloc(&device->pdev->dev, 9 << 2,
-				GFP_KERNEL);
-
-	if (!adreno_dev->cp_init_cmds)
-		return -ENOMEM;
-
-	cmds = (u32 *)adreno_dev->cp_init_cmds;
+	cmds = adreno_ringbuffer_allocspace(rb, 9);
+	if (IS_ERR(cmds))
+		return PTR_ERR(cmds);
 
 	cmds[i++] = cp_type7_packet(CP_ME_INIT, 8);
 
@@ -1848,34 +1793,13 @@ static int a5xx_get_cp_init_cmds(struct adreno_device *adreno_dev)
 	if (CP_INIT_MASK & CP_INIT_UCODE_WORKAROUND_MASK)
 		cmds[i++] = _me_init_ucode_workarounds(adreno_dev);
 
-	return 0;
-}
-
-/*
- * a5xx_send_me_init() - Initialize ringbuffer
- * @adreno_dev: Pointer to adreno device
- * @rb: Pointer to the ringbuffer of device
- *
- * Submit commands for ME initialization,
- */
-static int a5xx_send_me_init(struct adreno_device *adreno_dev,
-			 struct adreno_ringbuffer *rb)
-{
-	unsigned int *cmds;
-	int ret;
-
-	cmds = adreno_ringbuffer_allocspace(rb, 9);
-	if (IS_ERR(cmds))
-		return PTR_ERR(cmds);
-	if (cmds == NULL)
-		return -ENOSPC;
-
-	memcpy(cmds, adreno_dev->cp_init_cmds, 9 << 2);
-
-	ret = adreno_ringbuffer_submit_spin(rb, NULL, 2000);
-	if (ret)
-		a5xx_spin_idle_debug(adreno_dev,
+	ret = a5xx_ringbuffer_submit(rb, NULL, true);
+	if (!ret) {
+		ret = adreno_spin_idle(adreno_dev, 2000);
+		if (ret)
+			a5xx_spin_idle_debug(adreno_dev,
 				"CP initialization failed to idle\n");
+	}
 
 	return ret;
 }
@@ -1896,7 +1820,7 @@ static int a5xx_rb_start(struct adreno_device *adreno_dev)
 	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
 		memset(rb->buffer_desc->hostptr, 0xaa, KGSL_RB_SIZE);
 		kgsl_sharedmem_writel(device->scratch,
-			SCRATCH_RPTR_OFFSET(rb->id), 0);
+			SCRATCH_RB_OFFSET(rb->id, rptr), 0);
 
 		rb->wptr = 0;
 		rb->_wptr = 0;
@@ -1905,7 +1829,7 @@ static int a5xx_rb_start(struct adreno_device *adreno_dev)
 
 	/* Set up the current ringbuffer */
 	rb = ADRENO_CURRENT_RINGBUFFER(adreno_dev);
-	addr = SCRATCH_RPTR_GPU_ADDR(device, rb->id);
+	addr = SCRATCH_RB_GPU_ADDR(device, rb->id, rptr);
 
 	kgsl_regwrite(device, A5XX_CP_RB_RPTR_ADDR_LO, lower_32_bits(addr));
 	kgsl_regwrite(device, A5XX_CP_RB_RPTR_ADDR_HI, upper_32_bits(addr));
@@ -1958,11 +1882,14 @@ static int a5xx_rb_start(struct adreno_device *adreno_dev)
 		*cmds++ = cp_packet(adreno_dev, CP_SET_SECURE_MODE, 1);
 		*cmds++ = 0;
 
-		ret = adreno_ringbuffer_submit_spin(rb, NULL, 2000);
-		if (ret) {
-			a5xx_spin_idle_debug(adreno_dev,
-				"Switch to unsecure failed to idle\n");
-			return ret;
+		ret = a5xx_ringbuffer_submit(rb, NULL, true);
+		if (!ret) {
+			ret = adreno_spin_idle(adreno_dev, 2000);
+			if (ret) {
+				a5xx_spin_idle_debug(adreno_dev,
+					"Switch to unsecure failed to idle\n");
+				return ret;
+			}
 		}
 	}
 
@@ -2021,10 +1948,6 @@ static unsigned int a5xx_register_offsets[ADRENO_REG_REGISTER_MAX] = {
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_IB2_BASE, A5XX_CP_IB2_BASE),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_IB2_BASE_HI, A5XX_CP_IB2_BASE_HI),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_IB2_BUFSZ, A5XX_CP_IB2_BUFSZ),
-	ADRENO_REG_DEFINE(ADRENO_REG_CP_ROQ_ADDR, A5XX_CP_ROQ_DBG_ADDR),
-	ADRENO_REG_DEFINE(ADRENO_REG_CP_ROQ_DATA, A5XX_CP_ROQ_DBG_DATA),
-	ADRENO_REG_DEFINE(ADRENO_REG_CP_MEQ_ADDR, A5XX_CP_MEQ_DBG_ADDR),
-	ADRENO_REG_DEFINE(ADRENO_REG_CP_MEQ_DATA, A5XX_CP_MEQ_DBG_DATA),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_PROTECT_REG_0, A5XX_CP_PROTECT_REG_0),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_PREEMPT, A5XX_CP_CONTEXT_SWITCH_CNTL),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_PREEMPT_DEBUG, ADRENO_REG_SKIP),
@@ -2035,29 +1958,9 @@ static unsigned int a5xx_register_offsets[ADRENO_REG_REGISTER_MAX] = {
 				A5XX_CP_CONTEXT_SWITCH_SMMU_INFO_HI),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_STATUS, A5XX_RBBM_STATUS),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_STATUS3, A5XX_RBBM_STATUS3),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_CMD0,
-					A5XX_RBBM_PERFCTR_LOAD_CMD0),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_CMD1,
-					A5XX_RBBM_PERFCTR_LOAD_CMD1),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_CMD2,
-					A5XX_RBBM_PERFCTR_LOAD_CMD2),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_CMD3,
-					A5XX_RBBM_PERFCTR_LOAD_CMD3),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_INT_0_MASK, A5XX_RBBM_INT_0_MASK),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_INT_0_STATUS, A5XX_RBBM_INT_0_STATUS),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_CLOCK_CTL, A5XX_RBBM_CLOCK_CNTL),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_SW_RESET_CMD, A5XX_RBBM_SW_RESET_CMD),
-	ADRENO_REG_DEFINE(ADRENO_REG_UCHE_INVALIDATE0, A5XX_UCHE_INVALIDATE0),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_RBBM_0_LO,
-				A5XX_RBBM_PERFCTR_RBBM_0_LO),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_RBBM_0_HI,
-				A5XX_RBBM_PERFCTR_RBBM_0_HI),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_VALUE_LO,
-				A5XX_RBBM_PERFCTR_LOAD_VALUE_LO),
-	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_VALUE_HI,
-				A5XX_RBBM_PERFCTR_LOAD_VALUE_HI),
-	ADRENO_REG_DEFINE(ADRENO_REG_VBIF_VERSION,
-				A5XX_VBIF_VERSION),
 	ADRENO_REG_DEFINE(ADRENO_REG_GPMU_POWER_COUNTER_ENABLE,
 				A5XX_GPMU_POWER_COUNTER_ENABLE),
 };
@@ -2290,12 +2193,17 @@ static void a5xx_gpmu_int_callback(struct adreno_device *adreno_dev, int bit)
 					A5XX_GPMU_CM3_SYSRESET, 1);
 				kgsl_schedule_work(&adreno_dev->gpmu_work);
 			}
-			/* fallthrough */
+			fallthrough;
 		case BIT(FW_INTR_INFO):
+			fallthrough;
 		case BIT(LLM_ACK_ERR_INTR):
+			fallthrough;
 		case BIT(ISENS_TRIM_ERR_INTR):
+			fallthrough;
 		case BIT(ISENS_ERR_INTR):
+			fallthrough;
 		case BIT(ISENS_IDLE_ERR_INTR):
+			fallthrough;
 		case BIT(ISENS_PWR_ON_ERR_INTR):
 			dev_crit_ratelimited(device->dev,
 						"GPMU: interrupt %s(%08lx)\n",
@@ -2324,7 +2232,7 @@ static void a5x_gpc_err_int_callback(struct adreno_device *adreno_dev, int bit)
 	adreno_irqctrl(adreno_dev, 0);
 
 	/* Trigger a fault in the dispatcher - this will effect a restart */
-	adreno_set_gpu_fault(adreno_dev, ADRENO_SOFT_FAULT);
+	adreno_dispatcher_fault(adreno_dev, ADRENO_SOFT_FAULT);
 	adreno_dispatcher_schedule(device);
 }
 
@@ -2434,7 +2342,11 @@ static bool a5xx_hw_isidle(struct adreno_device *adreno_dev)
 	if (status & 0xfffffffe)
 		return false;
 
-	return adreno_irq_pending(adreno_dev) ? false : true;
+	kgsl_regread(device, A5XX_RBBM_INT_0_STATUS, &status);
+
+	/* Return busy if a interrupt is pending */
+	return !((status & adreno_dev->irq_mask) ||
+		atomic_read(&adreno_dev->pending_irq_refcnt));
 }
 
 static int a5xx_clear_pending_transactions(struct adreno_device *adreno_dev)
@@ -2450,232 +2362,139 @@ static int a5xx_clear_pending_transactions(struct adreno_device *adreno_dev)
 	return ret;
 }
 
+static bool a5xx_is_hw_collapsible(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	unsigned int reg;
 
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
-static struct adreno_coresight_register a5xx_coresight_registers[] = {
-	{ A5XX_RBBM_CFG_DBGBUS_SEL_A },
-	{ A5XX_RBBM_CFG_DBGBUS_SEL_B },
-	{ A5XX_RBBM_CFG_DBGBUS_SEL_C },
-	{ A5XX_RBBM_CFG_DBGBUS_SEL_D },
-	{ A5XX_RBBM_CFG_DBGBUS_CNTLT },
-	{ A5XX_RBBM_CFG_DBGBUS_CNTLM },
-	{ A5XX_RBBM_CFG_DBGBUS_OPL },
-	{ A5XX_RBBM_CFG_DBGBUS_OPE },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTL_0 },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTL_1 },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTL_2 },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTL_3 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKL_0 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKL_1 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKL_2 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKL_3 },
-	{ A5XX_RBBM_CFG_DBGBUS_BYTEL_0 },
-	{ A5XX_RBBM_CFG_DBGBUS_BYTEL_1 },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTE_0 },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTE_1 },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTE_2 },
-	{ A5XX_RBBM_CFG_DBGBUS_IVTE_3 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKE_0 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKE_1 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKE_2 },
-	{ A5XX_RBBM_CFG_DBGBUS_MASKE_3 },
-	{ A5XX_RBBM_CFG_DBGBUS_NIBBLEE },
-	{ A5XX_RBBM_CFG_DBGBUS_PTRC0 },
-	{ A5XX_RBBM_CFG_DBGBUS_PTRC1 },
-	{ A5XX_RBBM_CFG_DBGBUS_LOADREG },
-	{ A5XX_RBBM_CFG_DBGBUS_IDX },
-	{ A5XX_RBBM_CFG_DBGBUS_CLRC },
-	{ A5XX_RBBM_CFG_DBGBUS_LOADIVT },
-	{ A5XX_RBBM_CFG_DBGBUS_EVENT_LOGIC },
-	{ A5XX_RBBM_CFG_DBGBUS_OVER },
-	{ A5XX_RBBM_CFG_DBGBUS_COUNT0 },
-	{ A5XX_RBBM_CFG_DBGBUS_COUNT1 },
-	{ A5XX_RBBM_CFG_DBGBUS_COUNT2 },
-	{ A5XX_RBBM_CFG_DBGBUS_COUNT3 },
-	{ A5XX_RBBM_CFG_DBGBUS_COUNT4 },
-	{ A5XX_RBBM_CFG_DBGBUS_COUNT5 },
-	{ A5XX_RBBM_CFG_DBGBUS_TRACE_ADDR },
-	{ A5XX_RBBM_CFG_DBGBUS_TRACE_BUF0 },
-	{ A5XX_RBBM_CFG_DBGBUS_TRACE_BUF1 },
-	{ A5XX_RBBM_CFG_DBGBUS_TRACE_BUF2 },
-	{ A5XX_RBBM_CFG_DBGBUS_TRACE_BUF3 },
-	{ A5XX_RBBM_CFG_DBGBUS_TRACE_BUF4 },
-	{ A5XX_RBBM_CFG_DBGBUS_MISR0 },
-	{ A5XX_RBBM_CFG_DBGBUS_MISR1 },
-	{ A5XX_RBBM_AHB_DBG_CNTL },
-	{ A5XX_RBBM_READ_AHB_THROUGH_DBG },
-	{ A5XX_RBBM_DBG_LO_HI_GPIO },
-	{ A5XX_RBBM_EXT_TRACE_BUS_CNTL },
-	{ A5XX_RBBM_EXT_VBIF_DBG_CNTL },
-};
+	if (!adreno_isidle(adreno_dev))
+		return false;
 
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_sel_a, &a5xx_coresight_registers[0]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_sel_b, &a5xx_coresight_registers[1]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_sel_c, &a5xx_coresight_registers[2]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_sel_d, &a5xx_coresight_registers[3]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_cntlt, &a5xx_coresight_registers[4]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_cntlm, &a5xx_coresight_registers[5]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_opl, &a5xx_coresight_registers[6]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ope, &a5xx_coresight_registers[7]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivtl_0, &a5xx_coresight_registers[8]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivtl_1, &a5xx_coresight_registers[9]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivtl_2, &a5xx_coresight_registers[10]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivtl_3, &a5xx_coresight_registers[11]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maskl_0, &a5xx_coresight_registers[12]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maskl_1, &a5xx_coresight_registers[13]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maskl_2, &a5xx_coresight_registers[14]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maskl_3, &a5xx_coresight_registers[15]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_bytel_0, &a5xx_coresight_registers[16]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_bytel_1, &a5xx_coresight_registers[17]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivte_0, &a5xx_coresight_registers[18]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivte_1, &a5xx_coresight_registers[19]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivte_2, &a5xx_coresight_registers[20]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ivte_3, &a5xx_coresight_registers[21]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maske_0, &a5xx_coresight_registers[22]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maske_1, &a5xx_coresight_registers[23]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maske_2, &a5xx_coresight_registers[24]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_maske_3, &a5xx_coresight_registers[25]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_nibblee, &a5xx_coresight_registers[26]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ptrc0, &a5xx_coresight_registers[27]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_ptrc1, &a5xx_coresight_registers[28]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_loadreg, &a5xx_coresight_registers[29]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_idx, &a5xx_coresight_registers[30]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_clrc, &a5xx_coresight_registers[31]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_loadivt, &a5xx_coresight_registers[32]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_event_logic,
-				&a5xx_coresight_registers[33]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_over, &a5xx_coresight_registers[34]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_count0, &a5xx_coresight_registers[35]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_count1, &a5xx_coresight_registers[36]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_count2, &a5xx_coresight_registers[37]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_count3, &a5xx_coresight_registers[38]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_count4, &a5xx_coresight_registers[39]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_count5, &a5xx_coresight_registers[40]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_trace_addr,
-				&a5xx_coresight_registers[41]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_trace_buf0,
-				&a5xx_coresight_registers[42]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_trace_buf1,
-				&a5xx_coresight_registers[43]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_trace_buf2,
-				&a5xx_coresight_registers[44]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_trace_buf3,
-				&a5xx_coresight_registers[45]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_trace_buf4,
-				&a5xx_coresight_registers[46]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_misr0, &a5xx_coresight_registers[47]);
-static ADRENO_CORESIGHT_ATTR(cfg_dbgbus_misr1, &a5xx_coresight_registers[48]);
-static ADRENO_CORESIGHT_ATTR(ahb_dbg_cntl, &a5xx_coresight_registers[49]);
-static ADRENO_CORESIGHT_ATTR(read_ahb_through_dbg,
-				&a5xx_coresight_registers[50]);
-static ADRENO_CORESIGHT_ATTR(dbg_lo_hi_gpio, &a5xx_coresight_registers[51]);
-static ADRENO_CORESIGHT_ATTR(ext_trace_bus_cntl, &a5xx_coresight_registers[52]);
-static ADRENO_CORESIGHT_ATTR(ext_vbif_dbg_cntl, &a5xx_coresight_registers[53]);
+	/* If feature is not supported or enabled, no worry */
+	if (!adreno_dev->sptp_pc_enabled)
+		return true;
+	kgsl_regread(device, A5XX_GPMU_SP_PWR_CLK_STATUS, &reg);
+	if (reg & BIT(20))
+		return false;
+	kgsl_regread(device, A5XX_GPMU_RBCCU_PWR_CLK_STATUS, &reg);
+	return !(reg & BIT(20));
+}
 
-static struct attribute *a5xx_coresight_attrs[] = {
-	&coresight_attr_cfg_dbgbus_sel_a.attr.attr,
-	&coresight_attr_cfg_dbgbus_sel_b.attr.attr,
-	&coresight_attr_cfg_dbgbus_sel_c.attr.attr,
-	&coresight_attr_cfg_dbgbus_sel_d.attr.attr,
-	&coresight_attr_cfg_dbgbus_cntlt.attr.attr,
-	&coresight_attr_cfg_dbgbus_cntlm.attr.attr,
-	&coresight_attr_cfg_dbgbus_opl.attr.attr,
-	&coresight_attr_cfg_dbgbus_ope.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivtl_0.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivtl_1.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivtl_2.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivtl_3.attr.attr,
-	&coresight_attr_cfg_dbgbus_maskl_0.attr.attr,
-	&coresight_attr_cfg_dbgbus_maskl_1.attr.attr,
-	&coresight_attr_cfg_dbgbus_maskl_2.attr.attr,
-	&coresight_attr_cfg_dbgbus_maskl_3.attr.attr,
-	&coresight_attr_cfg_dbgbus_bytel_0.attr.attr,
-	&coresight_attr_cfg_dbgbus_bytel_1.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivte_0.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivte_1.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivte_2.attr.attr,
-	&coresight_attr_cfg_dbgbus_ivte_3.attr.attr,
-	&coresight_attr_cfg_dbgbus_maske_0.attr.attr,
-	&coresight_attr_cfg_dbgbus_maske_1.attr.attr,
-	&coresight_attr_cfg_dbgbus_maske_2.attr.attr,
-	&coresight_attr_cfg_dbgbus_maske_3.attr.attr,
-	&coresight_attr_cfg_dbgbus_nibblee.attr.attr,
-	&coresight_attr_cfg_dbgbus_ptrc0.attr.attr,
-	&coresight_attr_cfg_dbgbus_ptrc1.attr.attr,
-	&coresight_attr_cfg_dbgbus_loadreg.attr.attr,
-	&coresight_attr_cfg_dbgbus_idx.attr.attr,
-	&coresight_attr_cfg_dbgbus_clrc.attr.attr,
-	&coresight_attr_cfg_dbgbus_loadivt.attr.attr,
-	&coresight_attr_cfg_dbgbus_event_logic.attr.attr,
-	&coresight_attr_cfg_dbgbus_over.attr.attr,
-	&coresight_attr_cfg_dbgbus_count0.attr.attr,
-	&coresight_attr_cfg_dbgbus_count1.attr.attr,
-	&coresight_attr_cfg_dbgbus_count2.attr.attr,
-	&coresight_attr_cfg_dbgbus_count3.attr.attr,
-	&coresight_attr_cfg_dbgbus_count4.attr.attr,
-	&coresight_attr_cfg_dbgbus_count5.attr.attr,
-	&coresight_attr_cfg_dbgbus_trace_addr.attr.attr,
-	&coresight_attr_cfg_dbgbus_trace_buf0.attr.attr,
-	&coresight_attr_cfg_dbgbus_trace_buf1.attr.attr,
-	&coresight_attr_cfg_dbgbus_trace_buf2.attr.attr,
-	&coresight_attr_cfg_dbgbus_trace_buf3.attr.attr,
-	&coresight_attr_cfg_dbgbus_trace_buf4.attr.attr,
-	&coresight_attr_cfg_dbgbus_misr0.attr.attr,
-	&coresight_attr_cfg_dbgbus_misr1.attr.attr,
-	&coresight_attr_ahb_dbg_cntl.attr.attr,
-	&coresight_attr_read_ahb_through_dbg.attr.attr,
-	&coresight_attr_dbg_lo_hi_gpio.attr.attr,
-	&coresight_attr_ext_trace_bus_cntl.attr.attr,
-	&coresight_attr_ext_vbif_dbg_cntl.attr.attr,
-	NULL,
-};
+static void a5xx_remove(struct adreno_device *adreno_dev)
+{
+	if (adreno_preemption_feature_set(adreno_dev))
+		timer_delete(&adreno_dev->preempt.timer);
+}
 
-static const struct attribute_group a5xx_coresight_group = {
-	.attrs = a5xx_coresight_attrs,
-};
+static void a5xx_power_stats(struct adreno_device *adreno_dev,
+		struct kgsl_power_stats *stats)
+{
+	static u32 rbbm0_hi;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	s64 freq = kgsl_pwrctrl_active_freq(&device->pwrctrl) / 1000000;
+	struct adreno_busy_data *busy = &adreno_dev->busy_data;
+	s64 gpu_busy = 0;
+	u32 lo, hi;
+	s64 adj;
 
-static const struct attribute_group *a5xx_coresight_groups[] = {
-	&a5xx_coresight_group,
-	NULL,
-};
+	/* Sometimes this counter can go backwards, so try to detect that */
+	kgsl_regread(device, A5XX_RBBM_PERFCTR_RBBM_0_LO, &lo);
+	kgsl_regread(device, A5XX_RBBM_PERFCTR_RBBM_0_HI, &hi);
 
-static struct adreno_coresight a5xx_coresight = {
-	.registers = a5xx_coresight_registers,
-	.count = ARRAY_SIZE(a5xx_coresight_registers),
-	.groups = a5xx_coresight_groups,
-};
-#endif
+	if (busy->gpu_busy) {
+		if (lo < busy->gpu_busy) {
+			if (hi == rbbm0_hi) {
+				dev_warn_once(device->dev,
+					"abmormal value from RBBM_0 perfcounter: %x %x\n",
+					lo, busy->gpu_busy);
+				gpu_busy = 0;
+			} else {
+				gpu_busy = (UINT_MAX - busy->gpu_busy) + lo;
+				rbbm0_hi = hi;
+			}
+		} else
+			gpu_busy = lo - busy->gpu_busy;
+	} else {
+		gpu_busy = 0;
+		rbbm0_hi = 0;
+	}
+
+	busy->gpu_busy = lo;
+
+	adj = a5xx_read_throttling_counters(adreno_dev);
+	if (-adj <= gpu_busy)
+		gpu_busy += adj;
+	else
+		gpu_busy = 0;
+
+	stats->busy_time = gpu_busy / freq;
+
+	if (adreno_is_a530(adreno_dev) && adreno_dev->lm_threshold_count)
+		kgsl_regread(device, adreno_dev->lm_threshold_count,
+			&adreno_dev->lm_threshold_cross);
+	else if (adreno_is_a540(adreno_dev))
+		adreno_dev->lm_threshold_cross = adj;
+
+	if (!device->pwrctrl.bus_control)
+		return;
+
+	stats->ram_time = counter_delta(device, adreno_dev->ram_cycles_lo,
+		&busy->bif_ram_cycles);
+
+	stats->ram_wait = counter_delta(device, adreno_dev->starved_ram_lo,
+		&busy->bif_starved_ram);
+}
+
+static int a5xx_setproperty(struct kgsl_device_private *dev_priv,
+		u32 type, void __user *value, u32 sizebytes)
+{
+	struct kgsl_device *device = dev_priv->device;
+	u32 enable;
+
+	if (type != KGSL_PROP_PWRCTRL)
+		return -ENODEV;
+
+	if (sizebytes != sizeof(enable))
+		return -EINVAL;
+
+	if (copy_from_user(&enable, value, sizeof(enable)))
+		return -EFAULT;
+
+	mutex_lock(&device->mutex);
+
+	if (enable) {
+		device->pwrctrl.ctrl_flags = 0;
+		kgsl_pwrscale_enable(device);
+	} else {
+		kgsl_pwrctrl_change_state(device, KGSL_STATE_ACTIVE);
+		device->pwrctrl.ctrl_flags = KGSL_PWR_ON;
+		kgsl_pwrscale_disable(device, true);
+	}
+
+	mutex_unlock(&device->mutex);
+
+	return 0;
+}
 
 const struct adreno_gpudev adreno_a5xx_gpudev = {
 	.reg_offsets = a5xx_register_offsets,
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
-	.coresight = {&a5xx_coresight},
-#endif
 	.probe = a5xx_probe,
 	.start = a5xx_start,
 	.snapshot = a5xx_snapshot,
 	.init = a5xx_init,
 	.irq_handler = a5xx_irq_handler,
 	.rb_start = a5xx_rb_start,
-	.microcode_read = a5xx_microcode_read,
-	.is_sptp_idle = a5xx_is_sptp_idle,
 	.regulator_enable = a5xx_regulator_enable,
 	.regulator_disable = a5xx_regulator_disable,
 	.pwrlevel_change_settings = a5xx_pwrlevel_change_settings,
-	.read_throttling_counters = a5xx_read_throttling_counters,
-	.count_throttles = a5xx_count_throttles,
-	.preemption_pre_ibsubmit = a5xx_preemption_pre_ibsubmit,
-	.preemption_yield_enable =
-				a5xx_preemption_yield_enable,
-	.preemption_post_ibsubmit =
-			a5xx_preemption_post_ibsubmit,
-	.preemption_init = a5xx_preemption_init,
 	.preemption_schedule = a5xx_preemption_schedule,
-#if IS_ENABLED(CONFIG_COMMON_CLK_QCOM)
-	.clk_set_options = a5xx_clk_set_options,
-#endif
 	.read_alwayson = a5xx_read_alwayson,
 	.hw_isidle = a5xx_hw_isidle,
 	.power_ops = &adreno_power_operations,
 	.clear_pending_transactions = a5xx_clear_pending_transactions,
+	.remove = a5xx_remove,
+	.ringbuffer_submitcmd = a5xx_ringbuffer_submitcmd,
+	.is_hw_collapsible = a5xx_is_hw_collapsible,
+	.power_stats = a5xx_power_stats,
+	.setproperty = a5xx_setproperty,
 };

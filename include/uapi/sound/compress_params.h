@@ -93,6 +93,7 @@
 #define SND_AUDIOCODEC_AC3_PASS_THROUGH      ((__u32) 0x00001009)
 #define SND_AUDIOCODEC_DTS                   ((__u32) 0x0000100A)
 #define SND_AUDIOCODEC_EAC3                  ((__u32) 0x0000100B)
+#define SND_AUDIOCODEC_OPUS_RAW              ((__u32) 0x00000011)
 #define SND_AUDIOCODEC_MAX                   SND_AUDIOCODEC_EAC3
 
 /*

@@ -7,7 +7,6 @@
 
 #include <asm/div64.h>
 #include <dt-bindings/interconnect/qcom,lahaina.h>
-#include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/interconnect.h>
 #include <linux/interconnect-provider.h>
@@ -19,13 +18,48 @@
 #include <linux/sort.h>
 
 #include "icc-rpmh.h"
-#include "bcm-voter.h"
 #include "qnoc-qos.h"
 
-static LIST_HEAD(qnoc_probe_list);
-static DEFINE_MUTEX(probe_list_lock);
+static const struct regmap_config icc_regmap_config = {
+	.reg_bits = 32,
+	.reg_stride = 4,
+	.val_bits = 32,
+};
 
-static int probe_count;
+#define QOSGEN_MAINCTL_LO(p, qp)	((p)->offsets[qp] + \
+					(p)->regs[QOSGEN_OFF_MAINCTL_LO])
+#define QOS_SLV_URG_MSG_EN		BIT(3)
+#define QOS_DFLT_PRIO_MASK		0x7
+#define QOS_DFLT_PRIO_SHFT		4
+
+/*
+ * The 6.1 qcom_qnoc4_ops also programs the priority forwarding disable bit
+ * (MAINCTL_LO bit 24), which the 5.4 lahaina QoS code never touched. Keep
+ * the 5.4 programming (default priority and urgency forwarding only) so
+ * that bit stays at what the boot chain left there.
+ */
+static void lahaina_qnoc_set_qos(struct qcom_icc_node *node)
+{
+	struct qcom_icc_qosbox *qos = node->qosbox;
+	int port;
+
+	if (!node->regmap || !qos)
+		return;
+
+	for (port = 0; port < qos->num_ports; port++) {
+		regmap_update_bits(node->regmap, QOSGEN_MAINCTL_LO(qos, port),
+				   QOS_DFLT_PRIO_MASK << QOS_DFLT_PRIO_SHFT,
+				   qos->config->prio << QOS_DFLT_PRIO_SHFT);
+
+		regmap_update_bits(node->regmap, QOSGEN_MAINCTL_LO(qos, port),
+				   QOS_SLV_URG_MSG_EN,
+				   qos->config->urg_fwd ? QOS_SLV_URG_MSG_EN : 0);
+	}
+}
+
+static const struct qcom_icc_noc_ops lahaina_qnoc4_ops = {
+	.set_qos = lahaina_qnoc_set_qos,
+};
 
 static struct qcom_icc_qosbox qhm_qspi_qos = {
 	.regs = icc_qnoc_qos_regs[ICC_QNOC_QOSGEN_TYPE_RPMH],
@@ -42,7 +76,7 @@ static struct qcom_icc_node qhm_qspi = {
 	.id = MASTER_QSPI_0,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qhm_qspi_qos,
 	.num_links = 1,
 	.links = { SLAVE_A1NOC_SNOC },
@@ -63,7 +97,7 @@ static struct qcom_icc_node qhm_qup1 = {
 	.id = MASTER_QUP_1,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qhm_qup1_qos,
 	.num_links = 1,
 	.links = { SLAVE_A1NOC_SNOC },
@@ -74,7 +108,7 @@ static struct qcom_icc_node qnm_a1noc_cfg = {
 	.id = MASTER_A1NOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_SERVICE_A1NOC },
 };
@@ -94,7 +128,7 @@ static struct qcom_icc_node xm_sdc4 = {
 	.id = MASTER_SDCC_4,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_sdc4_qos,
 	.num_links = 1,
 	.links = { SLAVE_A1NOC_SNOC },
@@ -115,7 +149,7 @@ static struct qcom_icc_node xm_ufs_mem = {
 	.id = MASTER_UFS_MEM,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_ufs_mem_qos,
 	.num_links = 1,
 	.links = { SLAVE_A1NOC_SNOC },
@@ -136,7 +170,7 @@ static struct qcom_icc_node xm_usb3_0 = {
 	.id = MASTER_USB3_0,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_usb3_0_qos,
 	.num_links = 1,
 	.links = { SLAVE_A1NOC_SNOC },
@@ -157,7 +191,7 @@ static struct qcom_icc_node xm_usb3_1 = {
 	.id = MASTER_USB3_1,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_usb3_1_qos,
 	.num_links = 1,
 	.links = { SLAVE_A1NOC_SNOC },
@@ -178,7 +212,7 @@ static struct qcom_icc_node qhm_qdss_bam = {
 	.id = MASTER_QDSS_BAM,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qhm_qdss_bam_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -199,7 +233,7 @@ static struct qcom_icc_node qhm_qup0 = {
 	.id = MASTER_QUP_0,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qhm_qup0_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -220,7 +254,7 @@ static struct qcom_icc_node qhm_qup2 = {
 	.id = MASTER_QUP_2,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qhm_qup2_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -231,7 +265,7 @@ static struct qcom_icc_node qnm_a2noc_cfg = {
 	.id = MASTER_A2NOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_SERVICE_A2NOC },
 };
@@ -251,7 +285,7 @@ static struct qcom_icc_node qxm_crypto = {
 	.id = MASTER_CRYPTO,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qxm_crypto_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -272,7 +306,7 @@ static struct qcom_icc_node qxm_ipa = {
 	.id = MASTER_IPA,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qxm_ipa_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -293,7 +327,7 @@ static struct qcom_icc_node xm_pcie3_0 = {
 	.id = MASTER_PCIE_0,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_pcie3_0_qos,
 	.num_links = 1,
 	.links = { SLAVE_ANOC_PCIE_GEM_NOC },
@@ -314,7 +348,7 @@ static struct qcom_icc_node xm_pcie3_1 = {
 	.id = MASTER_PCIE_1,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_pcie3_1_qos,
 	.num_links = 1,
 	.links = { SLAVE_ANOC_PCIE_GEM_NOC },
@@ -335,7 +369,7 @@ static struct qcom_icc_node xm_qdss_etr = {
 	.id = MASTER_QDSS_ETR,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_qdss_etr_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -356,7 +390,7 @@ static struct qcom_icc_node xm_sdc2 = {
 	.id = MASTER_SDCC_2,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_sdc2_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -377,7 +411,7 @@ static struct qcom_icc_node xm_ufs_card = {
 	.id = MASTER_UFS_CARD,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_ufs_card_qos,
 	.num_links = 1,
 	.links = { SLAVE_A2NOC_SNOC },
@@ -388,7 +422,7 @@ static struct qcom_icc_node qup0_core_master = {
 	.id = MASTER_QUP_CORE_0,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_QUP_CORE_0 },
 };
@@ -398,7 +432,7 @@ static struct qcom_icc_node qup1_core_master = {
 	.id = MASTER_QUP_CORE_1,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_QUP_CORE_1 },
 };
@@ -408,7 +442,7 @@ static struct qcom_icc_node qup2_core_master = {
 	.id = MASTER_QUP_CORE_2,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_QUP_CORE_2 },
 };
@@ -418,7 +452,7 @@ static struct qcom_icc_node qnm_gemnoc_cnoc = {
 	.id = MASTER_GEM_NOC_CNOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 56,
 	.links = { SLAVE_AHB2PHY_SOUTH, SLAVE_AHB2PHY_NORTH,
 		   SLAVE_AOSS, SLAVE_APPSS,
@@ -455,7 +489,7 @@ static struct qcom_icc_node qnm_gemnoc_pcie = {
 	.id = MASTER_GEM_NOC_PCIE_SNOC,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 2,
 	.links = { SLAVE_PCIE_0, SLAVE_PCIE_1 },
 };
@@ -465,7 +499,7 @@ static struct qcom_icc_node xm_qdss_dap = {
 	.id = MASTER_QDSS_DAP,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 56,
 	.links = { SLAVE_AHB2PHY_SOUTH, SLAVE_AHB2PHY_NORTH,
 		   SLAVE_AOSS, SLAVE_APPSS,
@@ -502,7 +536,7 @@ static struct qcom_icc_node qnm_cnoc_dc_noc = {
 	.id = MASTER_CNOC_DC_NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 2,
 	.links = { SLAVE_LLCC_CFG, SLAVE_GEM_NOC_CFG },
 };
@@ -522,7 +556,7 @@ static struct qcom_icc_node alm_gpu_tcu = {
 	.id = MASTER_GPU_TCU,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &alm_gpu_tcu_qos,
 	.num_links = 2,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC },
@@ -543,7 +577,7 @@ static struct qcom_icc_node alm_sys_tcu = {
 	.id = MASTER_SYS_TCU,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &alm_sys_tcu_qos,
 	.num_links = 2,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC },
@@ -554,7 +588,7 @@ static struct qcom_icc_node chm_apps = {
 	.id = MASTER_APPSS_PROC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 3,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC,
 		   SLAVE_MEM_NOC_PCIE_SNOC },
@@ -575,7 +609,7 @@ static struct qcom_icc_node qnm_cmpnoc = {
 	.id = MASTER_COMPUTE_NOC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_cmpnoc_qos,
 	.num_links = 2,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC },
@@ -586,7 +620,7 @@ static struct qcom_icc_node qnm_gemnoc_cfg = {
 	.id = MASTER_GEM_NOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 5,
 	.links = { SLAVE_MSS_PROC_MS_MPU_CFG, SLAVE_MCDMA_MS_MPU_CFG,
 		   SLAVE_SERVICE_GEM_NOC_1, SLAVE_SERVICE_GEM_NOC_2,
@@ -608,7 +642,7 @@ static struct qcom_icc_node qnm_gpu = {
 	.id = MASTER_GFX3D,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_gpu_qos,
 	.num_links = 2,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC },
@@ -629,7 +663,7 @@ static struct qcom_icc_node qnm_mnoc_hf = {
 	.id = MASTER_MNOC_HF_MEM_NOC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_mnoc_hf_qos,
 	.num_links = 1,
 	.links = { SLAVE_LLCC },
@@ -650,7 +684,7 @@ static struct qcom_icc_node qnm_mnoc_sf = {
 	.id = MASTER_MNOC_SF_MEM_NOC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_mnoc_sf_qos,
 	.num_links = 2,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC },
@@ -671,7 +705,7 @@ static struct qcom_icc_node qnm_pcie = {
 	.id = MASTER_ANOC_PCIE_GEM_NOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_pcie_qos,
 	.num_links = 2,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC },
@@ -692,7 +726,7 @@ static struct qcom_icc_node qnm_snoc_gc = {
 	.id = MASTER_SNOC_GC_MEM_NOC,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_snoc_gc_qos,
 	.num_links = 1,
 	.links = { SLAVE_LLCC },
@@ -713,7 +747,7 @@ static struct qcom_icc_node qnm_snoc_sf = {
 	.id = MASTER_SNOC_SF_MEM_NOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_snoc_sf_qos,
 	.num_links = 3,
 	.links = { SLAVE_GEM_NOC_CNOC, SLAVE_LLCC,
@@ -725,7 +759,7 @@ static struct qcom_icc_node qhm_config_noc = {
 	.id = MASTER_CNOC_LPASS_AG_NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 6,
 	.links = { SLAVE_LPASS_CORE_CFG, SLAVE_LPASS_LPI_CFG,
 		   SLAVE_LPASS_MPU_CFG, SLAVE_LPASS_TOP_CFG,
@@ -737,7 +771,7 @@ static struct qcom_icc_node llcc_mc = {
 	.id = MASTER_LLCC,
 	.channels = 4,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_EBI1 },
 };
@@ -757,7 +791,7 @@ static struct qcom_icc_node qnm_camnoc_hf = {
 	.id = MASTER_CAMNOC_HF,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_camnoc_hf_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_HF_MEM_NOC },
@@ -778,7 +812,7 @@ static struct qcom_icc_node qnm_camnoc_icp = {
 	.id = MASTER_CAMNOC_ICP,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_camnoc_icp_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_SF_MEM_NOC },
@@ -799,7 +833,7 @@ static struct qcom_icc_node qnm_camnoc_sf = {
 	.id = MASTER_CAMNOC_SF,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_camnoc_sf_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_SF_MEM_NOC },
@@ -810,7 +844,7 @@ static struct qcom_icc_node qnm_mnoc_cfg = {
 	.id = MASTER_CNOC_MNOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_SERVICE_MNOC },
 };
@@ -830,7 +864,7 @@ static struct qcom_icc_node qnm_video0 = {
 	.id = MASTER_VIDEO_P0,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_video0_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_SF_MEM_NOC },
@@ -851,7 +885,7 @@ static struct qcom_icc_node qnm_video1 = {
 	.id = MASTER_VIDEO_P1,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_video1_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_SF_MEM_NOC },
@@ -872,7 +906,7 @@ static struct qcom_icc_node qnm_video_cvp = {
 	.id = MASTER_VIDEO_PROC,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qnm_video_cvp_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_SF_MEM_NOC },
@@ -893,7 +927,7 @@ static struct qcom_icc_node qxm_mdp0 = {
 	.id = MASTER_MDP0,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qxm_mdp0_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_HF_MEM_NOC },
@@ -914,7 +948,7 @@ static struct qcom_icc_node qxm_mdp1 = {
 	.id = MASTER_MDP1,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qxm_mdp1_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_HF_MEM_NOC },
@@ -935,7 +969,7 @@ static struct qcom_icc_node qxm_rot = {
 	.id = MASTER_ROTATOR,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qxm_rot_qos,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_SF_MEM_NOC },
@@ -946,7 +980,7 @@ static struct qcom_icc_node qhm_nsp_noc_config = {
 	.id = MASTER_CDSP_NOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_SERVICE_NSP_NOC },
 };
@@ -956,7 +990,7 @@ static struct qcom_icc_node qxm_nsp = {
 	.id = MASTER_CDSP_PROC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_CDSP_MEM_NOC },
 };
@@ -966,7 +1000,7 @@ static struct qcom_icc_node qnm_aggre1_noc = {
 	.id = MASTER_A1NOC_SNOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_SNOC_GEM_NOC_SF },
 };
@@ -976,7 +1010,7 @@ static struct qcom_icc_node qnm_aggre2_noc = {
 	.id = MASTER_A2NOC_SNOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_SNOC_GEM_NOC_SF },
 };
@@ -986,7 +1020,7 @@ static struct qcom_icc_node qnm_snoc_cfg = {
 	.id = MASTER_SNOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_SERVICE_SNOC },
 };
@@ -1006,7 +1040,7 @@ static struct qcom_icc_node qxm_pimem = {
 	.id = MASTER_PIMEM,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &qxm_pimem_qos,
 	.num_links = 1,
 	.links = { SLAVE_SNOC_GEM_NOC_GC },
@@ -1027,7 +1061,7 @@ static struct qcom_icc_node xm_gic = {
 	.id = MASTER_GIC,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.qosbox = &xm_gic_qos,
 	.num_links = 1,
 	.links = { SLAVE_SNOC_GEM_NOC_GC },
@@ -1038,7 +1072,7 @@ static struct qcom_icc_node qnm_mnoc_hf_disp = {
 	.id = MASTER_MNOC_HF_MEM_NOC_DISP,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_LLCC_DISP },
 };
@@ -1048,7 +1082,7 @@ static struct qcom_icc_node qnm_mnoc_sf_disp = {
 	.id = MASTER_MNOC_SF_MEM_NOC_DISP,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_LLCC_DISP },
 };
@@ -1058,7 +1092,7 @@ static struct qcom_icc_node llcc_mc_disp = {
 	.id = MASTER_LLCC_DISP,
 	.channels = 4,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_EBI1_DISP },
 };
@@ -1068,7 +1102,7 @@ static struct qcom_icc_node qxm_mdp0_disp = {
 	.id = MASTER_MDP0_DISP,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_HF_MEM_NOC_DISP },
 };
@@ -1078,7 +1112,7 @@ static struct qcom_icc_node qxm_mdp1_disp = {
 	.id = MASTER_MDP1_DISP,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_HF_MEM_NOC_DISP },
 };
@@ -1088,7 +1122,7 @@ static struct qcom_icc_node qxm_rot_disp = {
 	.id = MASTER_ROTATOR_DISP,
 	.channels = 1,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { SLAVE_MNOC_SF_MEM_NOC_DISP },
 };
@@ -1098,7 +1132,7 @@ static struct qcom_icc_node qns_a1noc_snoc = {
 	.id = SLAVE_A1NOC_SNOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_A1NOC_SNOC },
 };
@@ -1108,7 +1142,7 @@ static struct qcom_icc_node srvc_aggre1_noc = {
 	.id = SLAVE_SERVICE_A1NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1117,7 +1151,7 @@ static struct qcom_icc_node qns_a2noc_snoc = {
 	.id = SLAVE_A2NOC_SNOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_A2NOC_SNOC },
 };
@@ -1127,7 +1161,7 @@ static struct qcom_icc_node qns_pcie_mem_noc = {
 	.id = SLAVE_ANOC_PCIE_GEM_NOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_ANOC_PCIE_GEM_NOC },
 };
@@ -1137,7 +1171,7 @@ static struct qcom_icc_node srvc_aggre2_noc = {
 	.id = SLAVE_SERVICE_A2NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1146,7 +1180,7 @@ static struct qcom_icc_node qup0_core_slave = {
 	.id = SLAVE_QUP_CORE_0,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1155,7 +1189,7 @@ static struct qcom_icc_node qup1_core_slave = {
 	.id = SLAVE_QUP_CORE_1,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1164,7 +1198,7 @@ static struct qcom_icc_node qup2_core_slave = {
 	.id = SLAVE_QUP_CORE_2,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1173,7 +1207,7 @@ static struct qcom_icc_node qhs_ahb2phy0 = {
 	.id = SLAVE_AHB2PHY_SOUTH,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1182,7 +1216,7 @@ static struct qcom_icc_node qhs_ahb2phy1 = {
 	.id = SLAVE_AHB2PHY_NORTH,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1191,7 +1225,7 @@ static struct qcom_icc_node qhs_aoss = {
 	.id = SLAVE_AOSS,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1200,7 +1234,7 @@ static struct qcom_icc_node qhs_apss = {
 	.id = SLAVE_APPSS,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1209,7 +1243,7 @@ static struct qcom_icc_node qhs_camera_cfg = {
 	.id = SLAVE_CAMERA_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1218,7 +1252,7 @@ static struct qcom_icc_node qhs_clk_ctl = {
 	.id = SLAVE_CLK_CTL,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1227,7 +1261,7 @@ static struct qcom_icc_node qhs_compute_cfg = {
 	.id = SLAVE_CDSP_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_CDSP_NOC_CFG },
 };
@@ -1237,7 +1271,7 @@ static struct qcom_icc_node qhs_cpr_cx = {
 	.id = SLAVE_RBCPR_CX_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1246,7 +1280,7 @@ static struct qcom_icc_node qhs_cpr_mmcx = {
 	.id = SLAVE_RBCPR_MMCX_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1255,7 +1289,7 @@ static struct qcom_icc_node qhs_cpr_mx = {
 	.id = SLAVE_RBCPR_MX_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1264,7 +1298,7 @@ static struct qcom_icc_node qhs_crypto0_cfg = {
 	.id = SLAVE_CRYPTO_0_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1273,7 +1307,7 @@ static struct qcom_icc_node qhs_cx_rdpm = {
 	.id = SLAVE_CX_RDPM,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1282,7 +1316,7 @@ static struct qcom_icc_node qhs_dcc_cfg = {
 	.id = SLAVE_DCC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1291,7 +1325,7 @@ static struct qcom_icc_node qhs_display_cfg = {
 	.id = SLAVE_DISPLAY_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1300,7 +1334,7 @@ static struct qcom_icc_node qhs_gpuss_cfg = {
 	.id = SLAVE_GFX3D_CFG,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1309,7 +1343,7 @@ static struct qcom_icc_node qhs_hwkm = {
 	.id = SLAVE_HWKM,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1318,7 +1352,7 @@ static struct qcom_icc_node qhs_imem_cfg = {
 	.id = SLAVE_IMEM_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1327,7 +1361,7 @@ static struct qcom_icc_node qhs_ipa = {
 	.id = SLAVE_IPA_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1336,7 +1370,7 @@ static struct qcom_icc_node qhs_ipc_router = {
 	.id = SLAVE_IPC_ROUTER_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1345,7 +1379,7 @@ static struct qcom_icc_node qhs_lpass_cfg = {
 	.id = SLAVE_LPASS,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_CNOC_LPASS_AG_NOC },
 };
@@ -1355,7 +1389,7 @@ static struct qcom_icc_node qhs_mss_cfg = {
 	.id = SLAVE_CNOC_MSS,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1364,7 +1398,7 @@ static struct qcom_icc_node qhs_mx_rdpm = {
 	.id = SLAVE_MX_RDPM,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1373,7 +1407,7 @@ static struct qcom_icc_node qhs_pcie0_cfg = {
 	.id = SLAVE_PCIE_0_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1382,7 +1416,7 @@ static struct qcom_icc_node qhs_pcie1_cfg = {
 	.id = SLAVE_PCIE_1_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1391,7 +1425,7 @@ static struct qcom_icc_node qhs_pdm = {
 	.id = SLAVE_PDM,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1400,7 +1434,7 @@ static struct qcom_icc_node qhs_pimem_cfg = {
 	.id = SLAVE_PIMEM_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1409,7 +1443,7 @@ static struct qcom_icc_node qhs_pka_wrapper_cfg = {
 	.id = SLAVE_PKA_WRAPPER_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1418,7 +1452,7 @@ static struct qcom_icc_node qhs_pmu_wrapper_cfg = {
 	.id = SLAVE_PMU_WRAPPER_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1427,7 +1461,7 @@ static struct qcom_icc_node qhs_qdss_cfg = {
 	.id = SLAVE_QDSS_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1436,7 +1470,7 @@ static struct qcom_icc_node qhs_qspi = {
 	.id = SLAVE_QSPI_0,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1445,7 +1479,7 @@ static struct qcom_icc_node qhs_qup0 = {
 	.id = SLAVE_QUP_0,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1454,7 +1488,7 @@ static struct qcom_icc_node qhs_qup1 = {
 	.id = SLAVE_QUP_1,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1463,7 +1497,7 @@ static struct qcom_icc_node qhs_qup2 = {
 	.id = SLAVE_QUP_2,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1472,7 +1506,7 @@ static struct qcom_icc_node qhs_sdc2 = {
 	.id = SLAVE_SDCC_2,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1481,7 +1515,7 @@ static struct qcom_icc_node qhs_sdc4 = {
 	.id = SLAVE_SDCC_4,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1490,7 +1524,7 @@ static struct qcom_icc_node qhs_security = {
 	.id = SLAVE_SECURITY,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1499,7 +1533,7 @@ static struct qcom_icc_node qhs_spss_cfg = {
 	.id = SLAVE_SPSS_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1508,7 +1542,7 @@ static struct qcom_icc_node qhs_tcsr = {
 	.id = SLAVE_TCSR,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1517,7 +1551,7 @@ static struct qcom_icc_node qhs_tlmm = {
 	.id = SLAVE_TLMM,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1526,7 +1560,7 @@ static struct qcom_icc_node qhs_ufs_card_cfg = {
 	.id = SLAVE_UFS_CARD_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1535,7 +1569,7 @@ static struct qcom_icc_node qhs_ufs_mem_cfg = {
 	.id = SLAVE_UFS_MEM_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1544,7 +1578,7 @@ static struct qcom_icc_node qhs_usb3_0 = {
 	.id = SLAVE_USB3_0,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1553,7 +1587,7 @@ static struct qcom_icc_node qhs_usb3_1 = {
 	.id = SLAVE_USB3_1,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1562,7 +1596,7 @@ static struct qcom_icc_node qhs_venus_cfg = {
 	.id = SLAVE_VENUS_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1571,7 +1605,7 @@ static struct qcom_icc_node qhs_vsense_ctrl_cfg = {
 	.id = SLAVE_VSENSE_CTRL_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1580,7 +1614,7 @@ static struct qcom_icc_node qns_a1_noc_cfg = {
 	.id = SLAVE_A1NOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_A1NOC_CFG },
 };
@@ -1590,7 +1624,7 @@ static struct qcom_icc_node qns_a2_noc_cfg = {
 	.id = SLAVE_A2NOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_A2NOC_CFG },
 };
@@ -1600,7 +1634,7 @@ static struct qcom_icc_node qns_ddrss_cfg = {
 	.id = SLAVE_DDRSS_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_CNOC_DC_NOC },
 };
@@ -1610,7 +1644,7 @@ static struct qcom_icc_node qns_mnoc_cfg = {
 	.id = SLAVE_CNOC_MNOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_CNOC_MNOC_CFG },
 };
@@ -1620,7 +1654,7 @@ static struct qcom_icc_node qns_snoc_cfg = {
 	.id = SLAVE_SNOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_SNOC_CFG },
 };
@@ -1630,7 +1664,7 @@ static struct qcom_icc_node qxs_boot_imem = {
 	.id = SLAVE_BOOT_IMEM,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1639,7 +1673,7 @@ static struct qcom_icc_node qxs_imem = {
 	.id = SLAVE_IMEM,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1648,7 +1682,7 @@ static struct qcom_icc_node qxs_pimem = {
 	.id = SLAVE_PIMEM,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1657,7 +1691,7 @@ static struct qcom_icc_node srvc_cnoc = {
 	.id = SLAVE_SERVICE_CNOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1666,7 +1700,7 @@ static struct qcom_icc_node xs_pcie_0 = {
 	.id = SLAVE_PCIE_0,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1675,7 +1709,7 @@ static struct qcom_icc_node xs_pcie_1 = {
 	.id = SLAVE_PCIE_1,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1684,7 +1718,7 @@ static struct qcom_icc_node xs_qdss_stm = {
 	.id = SLAVE_QDSS_STM,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1693,7 +1727,7 @@ static struct qcom_icc_node xs_sys_tcu_cfg = {
 	.id = SLAVE_TCU,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1702,7 +1736,7 @@ static struct qcom_icc_node qhs_llcc = {
 	.id = SLAVE_LLCC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1711,7 +1745,7 @@ static struct qcom_icc_node qns_gemnoc = {
 	.id = SLAVE_GEM_NOC_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_GEM_NOC_CFG },
 };
@@ -1721,7 +1755,7 @@ static struct qcom_icc_node qhs_mdsp_ms_mpu_cfg = {
 	.id = SLAVE_MSS_PROC_MS_MPU_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1730,7 +1764,7 @@ static struct qcom_icc_node qhs_modem_ms_mpu_cfg = {
 	.id = SLAVE_MCDMA_MS_MPU_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1739,7 +1773,7 @@ static struct qcom_icc_node qns_gem_noc_cnoc = {
 	.id = SLAVE_GEM_NOC_CNOC,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_GEM_NOC_CNOC },
 };
@@ -1749,7 +1783,7 @@ static struct qcom_icc_node qns_llcc = {
 	.id = SLAVE_LLCC,
 	.channels = 4,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_LLCC },
 };
@@ -1759,7 +1793,7 @@ static struct qcom_icc_node qns_pcie = {
 	.id = SLAVE_MEM_NOC_PCIE_SNOC,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_GEM_NOC_PCIE_SNOC },
 };
@@ -1769,7 +1803,7 @@ static struct qcom_icc_node srvc_even_gemnoc = {
 	.id = SLAVE_SERVICE_GEM_NOC_1,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1778,7 +1812,7 @@ static struct qcom_icc_node srvc_odd_gemnoc = {
 	.id = SLAVE_SERVICE_GEM_NOC_2,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1787,7 +1821,7 @@ static struct qcom_icc_node srvc_sys_gemnoc = {
 	.id = SLAVE_SERVICE_GEM_NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1796,7 +1830,7 @@ static struct qcom_icc_node qhs_lpass_core = {
 	.id = SLAVE_LPASS_CORE_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1805,7 +1839,7 @@ static struct qcom_icc_node qhs_lpass_lpi = {
 	.id = SLAVE_LPASS_LPI_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1814,7 +1848,7 @@ static struct qcom_icc_node qhs_lpass_mpu = {
 	.id = SLAVE_LPASS_MPU_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1823,7 +1857,7 @@ static struct qcom_icc_node qhs_lpass_top = {
 	.id = SLAVE_LPASS_TOP_CFG,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1832,7 +1866,7 @@ static struct qcom_icc_node srvc_niu_aml_noc = {
 	.id = SLAVE_SERVICES_LPASS_AML_NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1841,7 +1875,7 @@ static struct qcom_icc_node srvc_niu_lpass_agnoc = {
 	.id = SLAVE_SERVICE_LPASS_AG_NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1850,7 +1884,7 @@ static struct qcom_icc_node ebi = {
 	.id = SLAVE_EBI1,
 	.channels = 4,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1859,7 +1893,7 @@ static struct qcom_icc_node qns_mem_noc_hf = {
 	.id = SLAVE_MNOC_HF_MEM_NOC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_MNOC_HF_MEM_NOC },
 };
@@ -1869,7 +1903,7 @@ static struct qcom_icc_node qns_mem_noc_sf = {
 	.id = SLAVE_MNOC_SF_MEM_NOC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_MNOC_SF_MEM_NOC },
 };
@@ -1879,7 +1913,7 @@ static struct qcom_icc_node srvc_mnoc = {
 	.id = SLAVE_SERVICE_MNOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1888,7 +1922,7 @@ static struct qcom_icc_node qns_nsp_gemnoc = {
 	.id = SLAVE_CDSP_MEM_NOC,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_COMPUTE_NOC },
 };
@@ -1898,7 +1932,7 @@ static struct qcom_icc_node service_nsp_noc = {
 	.id = SLAVE_SERVICE_NSP_NOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1907,7 +1941,7 @@ static struct qcom_icc_node qns_gemnoc_gc = {
 	.id = SLAVE_SNOC_GEM_NOC_GC,
 	.channels = 1,
 	.buswidth = 8,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_SNOC_GC_MEM_NOC },
 };
@@ -1917,7 +1951,7 @@ static struct qcom_icc_node qns_gemnoc_sf = {
 	.id = SLAVE_SNOC_GEM_NOC_SF,
 	.channels = 1,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_SNOC_SF_MEM_NOC },
 };
@@ -1927,7 +1961,7 @@ static struct qcom_icc_node srvc_snoc = {
 	.id = SLAVE_SERVICE_SNOC,
 	.channels = 1,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1936,7 +1970,7 @@ static struct qcom_icc_node qns_llcc_disp = {
 	.id = SLAVE_LLCC_DISP,
 	.channels = 4,
 	.buswidth = 16,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_LLCC_DISP },
 };
@@ -1946,7 +1980,7 @@ static struct qcom_icc_node ebi_disp = {
 	.id = SLAVE_EBI1_DISP,
 	.channels = 4,
 	.buswidth = 4,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 0,
 };
 
@@ -1955,7 +1989,7 @@ static struct qcom_icc_node qns_mem_noc_hf_disp = {
 	.id = SLAVE_MNOC_HF_MEM_NOC_DISP,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_MNOC_HF_MEM_NOC_DISP },
 };
@@ -1965,7 +1999,7 @@ static struct qcom_icc_node qns_mem_noc_sf_disp = {
 	.id = SLAVE_MNOC_SF_MEM_NOC_DISP,
 	.channels = 2,
 	.buswidth = 32,
-	.noc_ops = &qcom_qnoc4_ops,
+	.noc_ops = &lahaina_qnoc4_ops,
 	.num_links = 1,
 	.links = { MASTER_MNOC_SF_MEM_NOC_DISP },
 };
@@ -2271,6 +2305,7 @@ static char *aggre1_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_aggre1_noc = {
+	.config = &icc_regmap_config,
 	.nodes = aggre1_noc_nodes,
 	.num_nodes = ARRAY_SIZE(aggre1_noc_nodes),
 	.bcms = aggre1_noc_bcms,
@@ -2308,6 +2343,7 @@ static char *aggre2_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_aggre2_noc = {
+	.config = &icc_regmap_config,
 	.nodes = aggre2_noc_nodes,
 	.num_nodes = ARRAY_SIZE(aggre2_noc_nodes),
 	.bcms = aggre2_noc_bcms,
@@ -2336,6 +2372,7 @@ static char *clk_virt_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_clk_virt = {
+	.config = &icc_regmap_config,
 	.nodes = clk_virt_nodes,
 	.num_nodes = ARRAY_SIZE(clk_virt_nodes),
 	.bcms = clk_virt_bcms,
@@ -2421,6 +2458,7 @@ static char *config_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_config_noc = {
+	.config = &icc_regmap_config,
 	.nodes = config_noc_nodes,
 	.num_nodes = ARRAY_SIZE(config_noc_nodes),
 	.bcms = config_noc_bcms,
@@ -2443,6 +2481,7 @@ static char *dc_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_dc_noc = {
+	.config = &icc_regmap_config,
 	.nodes = dc_noc_nodes,
 	.num_nodes = ARRAY_SIZE(dc_noc_nodes),
 	.bcms = dc_noc_bcms,
@@ -2490,6 +2529,7 @@ static char *gem_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_gem_noc = {
+	.config = &icc_regmap_config,
 	.nodes = gem_noc_nodes,
 	.num_nodes = ARRAY_SIZE(gem_noc_nodes),
 	.bcms = gem_noc_bcms,
@@ -2516,6 +2556,7 @@ static char *lpass_ag_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_lpass_ag_noc = {
+	.config = &icc_regmap_config,
 	.nodes = lpass_ag_noc_nodes,
 	.num_nodes = ARRAY_SIZE(lpass_ag_noc_nodes),
 	.bcms = lpass_ag_noc_bcms,
@@ -2544,6 +2585,7 @@ static char *mc_virt_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_mc_virt = {
+	.config = &icc_regmap_config,
 	.nodes = mc_virt_nodes,
 	.num_nodes = ARRAY_SIZE(mc_virt_nodes),
 	.bcms = mc_virt_bcms,
@@ -2590,12 +2632,14 @@ static char *mmss_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_mmss_noc = {
+	.config = &icc_regmap_config,
 	.nodes = mmss_noc_nodes,
 	.num_nodes = ARRAY_SIZE(mmss_noc_nodes),
 	.bcms = mmss_noc_bcms,
 	.num_bcms = ARRAY_SIZE(mmss_noc_bcms),
 	.voters = mmss_noc_voters,
 	.num_voters = ARRAY_SIZE(mmss_noc_voters),
+	.reapply_qos = true,
 };
 
 static struct qcom_icc_bcm *nsp_noc_bcms[] = {
@@ -2615,6 +2659,7 @@ static char *nsp_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_nsp_noc = {
+	.config = &icc_regmap_config,
 	.nodes = nsp_noc_nodes,
 	.num_nodes = ARRAY_SIZE(nsp_noc_nodes),
 	.bcms = nsp_noc_bcms,
@@ -2646,6 +2691,7 @@ static char *system_noc_voters[] = {
 };
 
 static struct qcom_icc_desc lahaina_system_noc = {
+	.config = &icc_regmap_config,
 	.nodes = system_noc_nodes,
 	.num_nodes = ARRAY_SIZE(system_noc_nodes),
 	.bcms = system_noc_bcms,
@@ -2654,176 +2700,17 @@ static struct qcom_icc_desc lahaina_system_noc = {
 	.num_voters = ARRAY_SIZE(system_noc_voters),
 };
 
-static const struct regmap_config icc_regmap_config = {
-	.reg_bits       = 32,
-	.reg_stride     = 4,
-	.val_bits       = 32,
-};
-
-static struct regmap *
-qcom_icc_map(struct platform_device *pdev, const struct qcom_icc_desc *desc)
-{
-	void __iomem *base;
-	struct resource *res;
-	struct device *dev = &pdev->dev;
-
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res)
-		return NULL;
-
-	base = devm_ioremap_resource(dev, res);
-	if (IS_ERR(base))
-		return ERR_CAST(base);
-
-	return devm_regmap_init_mmio(dev, base, &icc_regmap_config);
-}
-
 static int qnoc_probe(struct platform_device *pdev)
 {
-	const struct qcom_icc_desc *desc;
-	struct icc_onecell_data *data;
-	struct icc_provider *provider;
-	struct qcom_icc_node **qnodes;
-	struct qcom_icc_provider *qp;
-	struct icc_node *node;
-	size_t num_nodes, i;
 	int ret;
 
-	desc = of_device_get_match_data(&pdev->dev);
-	if (!desc)
-		return -EINVAL;
-
-	qnodes = desc->nodes;
-	num_nodes = desc->num_nodes;
-
-	qp = devm_kzalloc(&pdev->dev, sizeof(*qp), GFP_KERNEL);
-	if (!qp)
-		return -ENOMEM;
-
-	data = devm_kcalloc(&pdev->dev, num_nodes, sizeof(*node), GFP_KERNEL);
-	if (!data)
-		return -ENOMEM;
-
-	provider = &qp->provider;
-	provider->dev = &pdev->dev;
-	provider->set = qcom_icc_set;
-	provider->pre_aggregate = qcom_icc_pre_aggregate;
-	provider->aggregate = qcom_icc_aggregate;
-	provider->xlate = of_icc_xlate_onecell;
-	INIT_LIST_HEAD(&provider->nodes);
-	provider->data = data;
-
-	qp->dev = &pdev->dev;
-	qp->bcms = desc->bcms;
-	qp->num_bcms = desc->num_bcms;
-
-	qp->num_voters = desc->num_voters;
-	qp->voters = devm_kcalloc(&pdev->dev, qp->num_voters,
-				  sizeof(*qp->voters), GFP_KERNEL);
-	if (!qp->voters)
-		return -ENOMEM;
-
-	for (i = 0; i < qp->num_voters; i++) {
-		qp->voters[i] = of_bcm_voter_get(qp->dev, desc->voters[i]);
-		if (IS_ERR(qp->voters[i]))
-			return PTR_ERR(qp->voters[i]);
-	}
-
-	qp->regmap = qcom_icc_map(pdev, desc);
-	if (IS_ERR(qp->regmap))
-		return PTR_ERR(qp->regmap);
-
-	ret = icc_provider_add(provider);
-	if (ret) {
-		dev_err(&pdev->dev, "error adding interconnect provider\n");
-		return ret;
-	}
-
-	qp->num_clks = devm_clk_bulk_get_all(qp->dev, &qp->clks);
-	if (qp->num_clks < 0)
-		return qp->num_clks;
-
-	ret = clk_bulk_prepare_enable(qp->num_clks, qp->clks);
-	if (ret) {
-		dev_err(&pdev->dev, "failed to enable clocks\n");
-		return ret;
-	}
-
-	for (i = 0; i < num_nodes; i++) {
-		size_t j;
-
-		if (!qnodes[i])
-			continue;
-
-		qnodes[i]->regmap = dev_get_regmap(qp->dev, NULL);
-
-		node = icc_node_create(qnodes[i]->id);
-		if (IS_ERR(node)) {
-			ret = PTR_ERR(node);
-			goto err;
-		}
-
-		if (qnodes[i]->qosbox) {
-			qnodes[i]->noc_ops->set_qos(qnodes[i]);
-			qnodes[i]->qosbox->initialized = true;
-		}
-
-		node->name = qnodes[i]->name;
-		node->data = qnodes[i];
-		icc_node_add(node, provider);
-
-		dev_dbg(&pdev->dev, "registered node %pK %s %d\n", node,
-			qnodes[i]->name, node->id);
-
-		/* populate links */
-		for (j = 0; j < qnodes[i]->num_links; j++)
-			icc_link_create(node, qnodes[i]->links[j]);
-
-		data->nodes[i] = node;
-	}
-	data->num_nodes = num_nodes;
-
-	clk_bulk_disable_unprepare(qp->num_clks, qp->clks);
-
-	for (i = 0; i < qp->num_bcms; i++)
-		qcom_icc_bcm_init(qp->bcms[i], &pdev->dev);
-
-	platform_set_drvdata(pdev, qp);
-
-	dev_dbg(&pdev->dev, "Registered LAHAINA ICC\n");
-
-	mutex_lock(&probe_list_lock);
-	list_add_tail(&qp->probe_list, &qnoc_probe_list);
-	mutex_unlock(&probe_list_lock);
+	ret = qcom_icc_rpmh_probe(pdev);
+	if (ret)
+		dev_err(&pdev->dev, "failed to register ICC provider\n");
+	else
+		dev_info(&pdev->dev, "Registered ICC provider\n");
 
 	return ret;
-err:
-	list_for_each_entry(node, &provider->nodes, node_list) {
-		icc_node_del(node);
-		icc_node_destroy(node->id);
-	}
-
-	clk_bulk_disable_unprepare(qp->num_clks, qp->clks);
-	clk_bulk_put_all(qp->num_clks, qp->clks);
-
-	icc_provider_del(provider);
-	return ret;
-}
-
-static int qnoc_remove(struct platform_device *pdev)
-{
-	struct qcom_icc_provider *qp = platform_get_drvdata(pdev);
-	struct icc_provider *provider = &qp->provider;
-	struct icc_node *n;
-
-	list_for_each_entry(n, &provider->nodes, node_list) {
-		icc_node_del(n);
-		icc_node_destroy(n->id);
-	}
-
-	clk_bulk_put_all(qp->num_clks, qp->clks);
-
-	return icc_provider_del(provider);
 }
 
 static const struct of_device_id qnoc_of_match[] = {
@@ -2853,48 +2740,13 @@ static const struct of_device_id qnoc_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, qnoc_of_match);
 
-static void qnoc_sync_state(struct device *dev)
-{
-	struct platform_device *pdev = to_platform_device(dev);
-	struct qcom_icc_provider *qp = platform_get_drvdata(pdev);
-	struct qcom_icc_bcm *bcm;
-	struct bcm_voter *voter;
-
-	mutex_lock(&probe_list_lock);
-	probe_count++;
-
-	if (probe_count < ARRAY_SIZE(qnoc_of_match) - 1) {
-		mutex_unlock(&probe_list_lock);
-		return;
-	}
-
-	list_for_each_entry(qp, &qnoc_probe_list, probe_list) {
-		int i;
-
-		for (i = 0; i < qp->num_voters; i++)
-			qcom_icc_bcm_voter_clear_init(qp->voters[i]);
-
-		for (i = 0; i < qp->num_bcms; i++) {
-			bcm = qp->bcms[i];
-			if (!bcm->keepalive)
-				continue;
-
-			voter = qp->voters[bcm->voter_idx];
-			qcom_icc_bcm_voter_add(voter, bcm);
-			qcom_icc_bcm_voter_commit(voter);
-		}
-	}
-
-	mutex_unlock(&probe_list_lock);
-}
-
 static struct platform_driver qnoc_driver = {
 	.probe = qnoc_probe,
-	.remove = qnoc_remove,
+	.remove = qcom_icc_rpmh_remove,
 	.driver = {
 		.name = "qnoc-lahaina",
 		.of_match_table = qnoc_of_match,
-		.sync_state = qnoc_sync_state,
+		.sync_state = qcom_icc_rpmh_sync_state,
 	},
 };
 

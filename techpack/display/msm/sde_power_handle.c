@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2014-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d]: " fmt, __func__, __LINE__
@@ -17,12 +17,18 @@
 
 #include <linux/sde_io_util.h>
 #include <linux/sde_rsc.h>
+#include <linux/soc/qcom/msm_mmrm.h>
 
 #include "sde_power_handle.h"
 #include "sde_trace.h"
 #include "sde_dbg.h"
 
 #define KBPS2BPS(x) ((x) * 1000ULL)
+
+/* wait for at most 2 vsync for lowest refresh rate (1hz) */
+#define SDE_MMRM_CB_TIMEOUT_MS		2000
+#define SDE_MMRM_CB_TIMEOUT_JIFFIES  msecs_to_jiffies( \
+		SDE_MMRM_CB_TIMEOUT_MS)
 
 static const char *data_bus_name[SDE_POWER_HANDLE_DBUS_ID_MAX] = {
 	[SDE_POWER_HANDLE_DBUS_ID_MNOC] = "qcom,sde-data-bus",
@@ -38,17 +44,21 @@ const char *sde_power_handle_get_dbus_name(u32 bus_id)
 	return NULL;
 }
 
-static void sde_power_event_trigger_locked(struct sde_power_handle *phandle,
+static int sde_power_event_trigger_locked(struct sde_power_handle *phandle,
 		u32 event_type)
 {
 	struct sde_power_event *event;
+	int ret = -EPERM;
 
 	phandle->last_event_handled = event_type;
 	list_for_each_entry(event, &phandle->event_list, list) {
 		if (event->event_type & event_type) {
 			event->cb_fnc(event_type, event->usr);
+			ret = 0;
 		}
 	}
+
+	return ret;
 }
 
 static inline void sde_power_rsc_client_init(struct sde_power_handle *phandle)
@@ -130,7 +140,7 @@ static int sde_power_parse_dt_supply(struct platform_device *pdev,
 			goto error;
 		}
 
-		strlcpy(mp->vreg_config[i].vreg_name, st,
+		strscpy(mp->vreg_config[i].vreg_name, st,
 					sizeof(mp->vreg_config[i].vreg_name));
 
 		rc = of_property_read_u32(supply_node,
@@ -230,8 +240,10 @@ static int sde_power_parse_dt_clock(struct platform_device *pdev,
 	u32 i = 0, rc = 0;
 	const char *clock_name;
 	u32 clock_rate = 0;
+	u32 clock_mmrm = 0;
 	u32 clock_max_rate = 0;
 	int num_clk = 0;
+	bool is_mmrm_supported = false;
 
 	if (!pdev || !mp) {
 		pr_err("invalid input param pdev:%pK mp:%pK\n", pdev, mp);
@@ -254,11 +266,13 @@ static int sde_power_parse_dt_clock(struct platform_device *pdev,
 		mp->num_clk = 0;
 		goto clk_err;
 	}
+	is_mmrm_supported = mmrm_client_check_scaling_supported(MMRM_CLIENT_CLOCK,
+				MMRM_CLIENT_DOMAIN_DISPLAY);
 
 	for (i = 0; i < num_clk; i++) {
 		of_property_read_string_index(pdev->dev.of_node, "clock-names",
 							i, &clock_name);
-		strlcpy(mp->clk_config[i].clk_name, clock_name,
+		strscpy(mp->clk_config[i].clk_name, clock_name,
 				sizeof(mp->clk_config[i].clk_name));
 
 		of_property_read_u32_index(pdev->dev.of_node, "clock-rate",
@@ -269,6 +283,17 @@ static int sde_power_parse_dt_clock(struct platform_device *pdev,
 			mp->clk_config[i].type = DSS_CLK_AHB;
 		else
 			mp->clk_config[i].type = DSS_CLK_PCLK;
+
+		clock_mmrm = 0;
+		of_property_read_u32_index(pdev->dev.of_node, "clock-mmrm",
+							i, &clock_mmrm);
+		if (clock_mmrm && is_mmrm_supported) {
+			mp->clk_config[i].type = DSS_CLK_MMRM;
+			mp->clk_config[i].mmrm.clk_id = clock_mmrm;
+		}
+		pr_debug("clk[%d] clock-mmrm:%d mmrm status:%d rate:%d name:%s dev:%s\n",
+			i, clock_mmrm, is_mmrm_supported, clock_rate, clock_name,
+			pdev->name ? pdev->name : "<unknown>");
 
 		clock_max_rate = 0;
 		of_property_read_u32_index(pdev->dev.of_node, "clock-max-rate",
@@ -300,8 +325,8 @@ static int _sde_power_data_bus_set_quota(
 	for (i = 0; i < paths; i++) {
 		if (pdbus->data_bus_hdl[i]) {
 			rc = icc_set_bw(pdbus->data_bus_hdl[i],
-				kBps_to_icc(div_u64(in_ab_quota, 1000)),
-				kBps_to_icc(div_u64(in_ib_quota, 1000)));
+					Bps_to_icc(in_ab_quota),
+					Bps_to_icc(in_ib_quota));
 			if (rc)
 				goto err;
 		}
@@ -317,12 +342,12 @@ err:
 	for (; i >= 0; --i)
 		if (pdbus->data_bus_hdl[i])
 			icc_set_bw(pdbus->data_bus_hdl[i],
-				kBps_to_icc(div_u64(pdbus->curr_val.ab, 1000)),
-				kBps_to_icc(div_u64(pdbus->curr_val.ib, 1000)));
+				   Bps_to_icc(pdbus->curr_val.ab),
+				   Bps_to_icc(pdbus->curr_val.ib));
 
 	SDE_ATRACE_END("msm_bus_scale_req");
 	pr_err("failed to set data bus vote ab=%llu ib=%llu rc=%d\n",
-	       rc, in_ab_quota, in_ib_quota);
+			in_ab_quota, in_ib_quota, rc);
 
 	return rc;
 }
@@ -456,49 +481,27 @@ static int sde_power_mnoc_bus_parse(struct platform_device *pdev,
 	return rc;
 }
 
-static void sde_power_parse_ib_votes(struct platform_device *pdev,
-	struct sde_power_handle *phandle)
-{
-	int rc = 0;
-	u32 tmp = 0;
-
-	if (!pdev || !phandle) {
-		pr_err("invalid input param pdev:%pK phandle:%pK\n", pdev,
-						phandle);
-		return;
-	}
-
-	rc = of_property_read_u32(pdev->dev.of_node,
-			"qcom,sde-min-core-ib-kbps", &tmp);
-	if (rc)
-		pr_err("error reading min core ib vote. rc=%d, np=%x\n", rc, pdev->dev.of_node);
-
-	phandle->ib_quota[SDE_POWER_HANDLE_DBUS_ID_MNOC] = (!rc ? tmp*1000 :
-							SDE_POWER_HANDLE_ENABLE_BUS_IB_QUOTA);
-
-	rc = of_property_read_u32(pdev->dev.of_node,
-			"qcom,sde-min-llcc-ib-kbps", &tmp);
-	if (rc)
-		pr_err("error reading min llcc ib vote. rc=%d\n", rc);
-
-	phandle->ib_quota[SDE_POWER_HANDLE_DBUS_ID_LLCC] = (!rc ? tmp*1000 :
-							SDE_POWER_HANDLE_ENABLE_BUS_IB_QUOTA);
-
-	rc = of_property_read_u32(pdev->dev.of_node,
-			"qcom,sde-min-dram-ib-kbps", &tmp);
-	if (rc)
-		pr_err("error reading min dram ib vote. rc=%d\n", rc);
-
-	phandle->ib_quota[SDE_POWER_HANDLE_DBUS_ID_EBI] = (!rc ? tmp*1000 :
-							SDE_POWER_HANDLE_ENABLE_BUS_IB_QUOTA);
-}
-
 static int sde_power_bus_parse(struct platform_device *pdev,
 	struct sde_power_handle *phandle)
 {
-	int i, j, rc = 0;
+	int i, j, ib_quota_count, rc = 0;
 	bool active_only = false;
 	struct sde_power_data_bus_handle *pdbus = phandle->data_bus_handle;
+	u32 ib_quota[SDE_POWER_HANDLE_DBUS_ID_MAX];
+
+	ib_quota_count = of_property_count_u32_elems(pdev->dev.of_node, "qcom,sde-ib-bw-vote");
+	if (ib_quota_count > 0) {
+		if (ib_quota_count != SDE_POWER_HANDLE_DBUS_ID_MAX) {
+			pr_err("wrong size for qcom,sde-ib-bw-vote\n");
+			return -EINVAL;
+		}
+
+		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; ++i) {
+			of_property_read_u32_index(pdev->dev.of_node,
+				"qcom,sde-ib-bw-vote", i, &ib_quota[i]);
+			phandle->ib_quota[i] = ib_quota[i]*1000;
+		}
+	}
 
 	/* reg bus */
 	rc = sde_power_reg_bus_parse(pdev, &phandle->reg_bus_handle);
@@ -568,9 +571,8 @@ static int sde_power_reg_bus_update(struct sde_power_reg_bus_handle *reg_bus,
 
 	if (reg_bus->reg_bus_hdl) {
 		SDE_ATRACE_BEGIN("msm_bus_scale_req");
-		rc = icc_set_bw(reg_bus->reg_bus_hdl,
-				kBps_to_icc(div_u64(ab_quota, 1000)),
-				kBps_to_icc(div_u64(ib_quota, 1000)));
+		rc = icc_set_bw(reg_bus->reg_bus_hdl, Bps_to_icc(ab_quota),
+				Bps_to_icc(ib_quota));
 		SDE_ATRACE_END("msm_bus_scale_req");
 	}
 
@@ -586,6 +588,90 @@ static int sde_power_reg_bus_update(struct sde_power_reg_bus_handle *reg_bus,
 	return rc;
 }
 
+int sde_power_mmrm_set_clk_limit(struct dss_clk *clk,
+	struct sde_power_handle *phandle, unsigned long requested_clk)
+{
+	int ret;
+
+	clk->mmrm.mmrm_requested_clk = requested_clk;
+
+	SDE_EVT32_VERBOSE(SDE_EVTLOG_FUNC_ENTRY,
+		clk->mmrm.mmrm_requested_clk);
+	ret = sde_power_event_trigger_locked(phandle,
+		SDE_POWER_EVENT_MMRM_CALLBACK);
+	if (ret) {
+		/* no crtc's present, we cannot process the cb */
+		pr_err("error cannot process mmrm cb\n");
+		goto exit;
+	}
+
+	SDE_EVT32_VERBOSE(SDE_EVTLOG_FUNC_CASE1,
+		clk->mmrm.mmrm_requested_clk);
+	/* wait for the request to reduce the clk */
+	ret = wait_event_timeout(clk->mmrm.mmrm_cb_wq,
+		clk->mmrm.mmrm_requested_clk == 0,
+		SDE_MMRM_CB_TIMEOUT_JIFFIES);
+	if (!ret) {
+		/* requested clk was not reduced, fail cb */
+		ret = -EPERM;
+		/* Clear the request */
+		clk->mmrm.mmrm_requested_clk = 0;
+		pr_err("error cannot process mmrm cb clk request\n");
+	} else {
+		ret = 0; // Succeed, clk was reduced
+	}
+
+exit:
+	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT, ret);
+	return ret;
+}
+
+int sde_power_mmrm_callback(
+	struct mmrm_client_notifier_data *notifier_data)
+{
+	struct dss_clk_mmrm_cb *mmrm_cb_data =
+		(struct dss_clk_mmrm_cb *)notifier_data->pvt_data;
+	struct sde_power_handle *phandle =
+		(struct sde_power_handle *)mmrm_cb_data->phandle;
+	struct dss_clk *clk = mmrm_cb_data->clk;
+	int ret = -EPERM;
+
+	if (notifier_data->cb_type == MMRM_CLIENT_RESOURCE_VALUE_CHANGE) {
+		unsigned long requested_clk =
+			notifier_data->cb_data.val_chng.new_val;
+
+		ret = sde_power_mmrm_set_clk_limit(clk, phandle, requested_clk);
+		if (ret)
+			pr_err("mmrm callback error reducing clk:%lu ret:%d\n",
+				requested_clk, ret);
+	}
+
+	return ret;
+}
+
+u64 sde_power_mmrm_get_requested_clk(struct sde_power_handle *phandle,
+	char *clock_name)
+{
+	struct dss_module_power *mp;
+	u64 rate = -EINVAL;
+	int i;
+
+	if (!phandle) {
+		pr_err("invalid input power handle\n");
+		return -EINVAL;
+	}
+	mp = &phandle->mp;
+
+	for (i = 0; i < mp->num_clk; i++) {
+		if (!strcmp(mp->clk_config[i].clk_name, clock_name)) {
+			rate = mp->clk_config[i].mmrm.mmrm_requested_clk;
+			break;
+		}
+	}
+
+	return rate;
+}
+
 int sde_power_resource_init(struct platform_device *pdev,
 	struct sde_power_handle *phandle)
 {
@@ -599,6 +685,9 @@ int sde_power_resource_init(struct platform_device *pdev,
 	}
 	mp = &phandle->mp;
 	phandle->dev = &pdev->dev;
+
+	/* event init must happen before mmrm register */
+	INIT_LIST_HEAD(&phandle->event_list);
 
 	rc = sde_power_parse_dt_clock(pdev, mp);
 	if (rc) {
@@ -625,6 +714,14 @@ int sde_power_resource_init(struct platform_device *pdev,
 		goto clkget_err;
 	}
 
+	rc = msm_dss_mmrm_register(&pdev->dev, mp,
+		sde_power_mmrm_callback, (void *)phandle,
+		&phandle->mmrm_enable);
+	if (rc) {
+		pr_err("mmrm register failed rc=%d\n", rc);
+		goto clkmmrm_err;
+	}
+
 	rc = msm_dss_clk_set_rate(mp->clk_config, mp->num_clk);
 	if (rc) {
 		pr_err("clock set rate failed rc=%d\n", rc);
@@ -637,10 +734,6 @@ int sde_power_resource_init(struct platform_device *pdev,
 		goto bus_err;
 	}
 
-	sde_power_parse_ib_votes(pdev, phandle);
-
-	INIT_LIST_HEAD(&phandle->event_list);
-
 	phandle->rsc_client = NULL;
 	phandle->rsc_client_init = false;
 
@@ -651,16 +744,20 @@ int sde_power_resource_init(struct platform_device *pdev,
 bus_err:
 	sde_power_bus_unregister(phandle);
 clkset_err:
+	msm_dss_mmrm_deregister(&pdev->dev, mp);
+clkmmrm_err:
 	msm_dss_put_clk(mp->clk_config, mp->num_clk);
 clkget_err:
 	msm_dss_get_vreg(&pdev->dev, mp->vreg_config, mp->num_vreg, 0);
 vreg_err:
 	if (mp->vreg_config)
 		devm_kfree(&pdev->dev, mp->vreg_config);
+	mp->vreg_config = NULL;
 	mp->num_vreg = 0;
 parse_vreg_err:
 	if (mp->clk_config)
 		devm_kfree(&pdev->dev, mp->clk_config);
+	mp->clk_config = NULL;
 	mp->num_clk = 0;
 end:
 	return rc;
@@ -691,6 +788,8 @@ void sde_power_resource_deinit(struct platform_device *pdev,
 
 	sde_power_bus_unregister(phandle);
 
+	msm_dss_mmrm_deregister(&pdev->dev, mp);
+
 	msm_dss_put_clk(mp->clk_config, mp->num_clk);
 
 	msm_dss_get_vreg(&pdev->dev, mp->vreg_config, mp->num_vreg, 0);
@@ -706,6 +805,32 @@ void sde_power_resource_deinit(struct platform_device *pdev,
 
 	if (phandle->rsc_client)
 		sde_rsc_client_destroy(phandle->rsc_client);
+}
+
+static void sde_power_mmrm_reserve(struct sde_power_handle *phandle)
+{
+	int i;
+	struct dss_module_power *mp = &phandle->mp;
+	u64 rate = phandle->mmrm_reserve.clk_rate;
+
+	if (!phandle->mmrm_enable)
+		return;
+
+	for (i = 0; i < mp->num_clk; i++) {
+		if (!strcmp(mp->clk_config[i].clk_name, phandle->mmrm_reserve.clk_name)) {
+			if (mp->clk_config[i].max_rate)
+				rate = min(rate, (u64)mp->clk_config[i].max_rate);
+
+			mp->clk_config[i].rate = rate;
+			mp->clk_config[i].mmrm.flags =
+				MMRM_CLIENT_DATA_FLAG_RESERVE_ONLY;
+
+			SDE_ATRACE_BEGIN("sde_clk_set_rate");
+			msm_dss_single_clk_set_rate(&mp->clk_config[i]);
+			SDE_ATRACE_END("sde_clk_set_rate");
+			break;
+		}
+	}
 }
 
 int sde_power_scale_reg_bus(struct sde_power_handle *phandle,
@@ -756,7 +881,7 @@ int sde_power_resource_enable(struct sde_power_handle *phandle, bool enable)
 		sde_power_event_trigger_locked(phandle,
 				SDE_POWER_EVENT_PRE_ENABLE);
 
-		for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
+		for (i = SDE_POWER_HANDLE_DBUS_ID_MNOC; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
 			if (phandle->data_bus_handle[i].data_paths_cnt > 0) {
 				rc = _sde_power_data_bus_set_quota(
 					&phandle->data_bus_handle[i],
@@ -805,6 +930,7 @@ int sde_power_resource_enable(struct sde_power_handle *phandle, bool enable)
 		SDE_EVT32_VERBOSE(enable, SDE_EVTLOG_FUNC_CASE2);
 		sde_power_rsc_update(phandle, false);
 
+		sde_power_mmrm_reserve(phandle);
 		msm_dss_enable_clk(mp->clk_config, mp->num_clk, enable);
 
 		sde_power_scale_reg_bus(phandle, VOTE_INDEX_DISABLE, true);
@@ -844,8 +970,27 @@ vreg_err:
 	return rc;
 }
 
+int sde_power_clk_reserve_rate(struct sde_power_handle *phandle, char *clock_name, u64 rate)
+{
+	if (!phandle) {
+		pr_err("invalid input power handle\n");
+		return -EINVAL;
+	} else if (!phandle->mmrm_enable) {
+		pr_debug("mmrm disabled, return early\n");
+		return 0;
+	}
+
+	mutex_lock(&phandle->phandle_lock);
+	phandle->mmrm_reserve.clk_rate = rate;
+	strscpy(phandle->mmrm_reserve.clk_name, clock_name,
+			sizeof(phandle->mmrm_reserve.clk_name));
+	mutex_unlock(&phandle->phandle_lock);
+
+	return 0;
+}
+
 int sde_power_clk_set_rate(struct sde_power_handle *phandle, char *clock_name,
-	u64 rate)
+	u64 rate, u32 flags)
 {
 	int i, rc = -EINVAL;
 	struct dss_module_power *mp;
@@ -855,8 +1000,18 @@ int sde_power_clk_set_rate(struct sde_power_handle *phandle, char *clock_name,
 		return -EINVAL;
 	}
 
+	/*
+	 * Return early if mmrm is disabled and the flags to reserve the mmrm
+	 * mmrm clock are set.
+	 */
+	if (flags && !phandle->mmrm_enable) {
+		pr_debug("mmrm disabled, return early for reserve flags\n");
+		return 0;
+	}
+
 	mutex_lock(&phandle->phandle_lock);
-	if (phandle->last_event_handled & SDE_POWER_EVENT_POST_DISABLE) {
+	if (phandle->last_event_handled & SDE_POWER_EVENT_POST_DISABLE &&
+	    !flags) {
 		pr_debug("invalid power state %u\n",
 				phandle->last_event_handled);
 		SDE_EVT32(phandle->last_event_handled, SDE_EVTLOG_ERROR);
@@ -873,7 +1028,13 @@ int sde_power_clk_set_rate(struct sde_power_handle *phandle, char *clock_name,
 				rate = mp->clk_config[i].max_rate;
 
 			mp->clk_config[i].rate = rate;
+			mp->clk_config[i].mmrm.flags = flags;
+			pr_debug("set rate clk:%s rate:%lu flags:0x%x\n",
+				clock_name, rate, flags);
+
+			SDE_ATRACE_BEGIN("sde_clk_set_rate");
 			rc = msm_dss_single_clk_set_rate(&mp->clk_config[i]);
+			SDE_ATRACE_END("sde_clk_set_rate");
 			break;
 		}
 	}
@@ -972,7 +1133,7 @@ struct sde_power_event *sde_power_handle_register_event(
 	event->event_type = event_type;
 	event->cb_fnc = cb_fnc;
 	event->usr = usr;
-	strlcpy(event->client_name, client_name, MAX_CLIENT_NAME_LEN);
+	strscpy(event->client_name, client_name, MAX_CLIENT_NAME_LEN);
 	event->active = true;
 
 	mutex_lock(&phandle->phandle_lock);

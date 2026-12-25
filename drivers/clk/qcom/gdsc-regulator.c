@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2025, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/kernel.h>
@@ -10,6 +11,7 @@
 #include <linux/err.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/debug-regulator.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
@@ -22,9 +24,15 @@
 #include <linux/mailbox_client.h>
 #include <linux/mailbox_controller.h>
 #include <linux/mailbox/qmp.h>
+#include <linux/interconnect.h>
+#include <linux/pm.h>
+#include <linux/suspend.h>
 
 #include "../../regulator/internal.h"
 #include "gdsc-debug.h"
+
+#define CREATE_TRACE_POINTS
+#include "trace-gdsc.h"
 
 /* GDSCR */
 #define PWR_ON_MASK		BIT(31)
@@ -35,6 +43,10 @@
 #define HW_CONTROL_MASK		BIT(1)
 #define SW_COLLAPSE_MASK	BIT(0)
 
+/* CFG_GDSCR */
+#define POWER_DOWN_COMPLETE_MASK	BIT(15)
+#define POWER_UP_COMPLETE_MASK	BIT(16)
+
 /* Domain Address */
 #define GMEM_CLAMP_IO_MASK	BIT(0)
 #define GMEM_RESET_MASK         BIT(4)
@@ -44,14 +56,15 @@
 
 /* Register Offset */
 #define REG_OFFSET		0x0
+#define CFG_GDSCR_OFFSET	(REG_OFFSET + 0x4)
 
 /* Timeout Delay */
-#define TIMEOUT_US		100
+#define TIMEOUT_US		1500
 
-#define MBOX_TOUT_MS		100
+#define MBOX_TOUT_MS		500
 
 struct collapse_vote {
-	struct regmap	*regmap;
+	struct regmap	**regmap;
 	u32		vote_bit;
 };
 
@@ -62,7 +75,7 @@ struct gdsc {
 	struct regmap           *regmap;
 	struct regmap           *domain_addr;
 	struct regmap           *hw_ctrl;
-	struct regmap           *sw_reset;
+	struct regmap           **sw_resets;
 	struct regmap           *acd_reset;
 	struct regmap           *acd_misc_reset;
 	struct collapse_vote	collapse_vote;
@@ -70,6 +83,7 @@ struct gdsc {
 	struct mbox_client	mbox_client;
 	struct mbox_chan	*mbox;
 	struct reset_control	**reset_clocks;
+	struct icc_path		**paths;
 	bool			toggle_logic;
 	bool			retain_ff_enable;
 	bool			resets_asserted;
@@ -80,18 +94,24 @@ struct gdsc {
 	bool			is_gdsc_hw_ctrl_mode;
 	bool			is_root_clk_voted;
 	bool			reset_aon;
+	bool			pm_ops;
 	int			clock_count;
 	int			reset_count;
 	int			root_clk_idx;
+	int			sw_reset_count;
+	int			path_count;
+	int			collapse_count;
+	u32			clk_dis_wait_val;
 	u32			gds_timeout;
 	bool			skip_disable_before_enable;
 	bool			skip_disable;
 	bool			bypass_skip_disable;
+	bool			cfg_gdscr;
 };
 
 enum gdscr_status {
-	ENABLED,
 	DISABLED,
+	ENABLED,
 };
 
 static inline u32 gdsc_mb(struct gdsc *gds)
@@ -106,26 +126,42 @@ static int poll_gdsc_status(struct gdsc *sc, enum gdscr_status status)
 {
 	struct regmap *regmap;
 	int count = sc->gds_timeout;
-	u32 val;
+	u32 val, reg_offset;
 
-	if (sc->hw_ctrl)
+	if (sc->hw_ctrl && !sc->cfg_gdscr)
 		regmap = sc->hw_ctrl;
 	else
 		regmap = sc->regmap;
 
+	if (sc->cfg_gdscr)
+		reg_offset = CFG_GDSCR_OFFSET;
+	else
+		reg_offset = REG_OFFSET;
+
 	for (; count > 0; count--) {
-		regmap_read(regmap, REG_OFFSET, &val);
-		val &= PWR_ON_MASK;
+		regmap_read(regmap, reg_offset, &val);
 
 		switch (status) {
 		case ENABLED:
-			if (val)
-				return 0;
+			if (sc->cfg_gdscr)
+				val &= POWER_UP_COMPLETE_MASK;
+			else
+				val &= PWR_ON_MASK;
 			break;
 		case DISABLED:
-			if (!val)
-				return 0;
+			if (sc->cfg_gdscr) {
+				val &= POWER_DOWN_COMPLETE_MASK;
+			} else {
+				val &= PWR_ON_MASK;
+				val = !val;
+			}
 			break;
+		}
+
+		if (val) {
+			trace_gdsc_time(sc->rdesc.name, status,
+					sc->gds_timeout - count, 0);
+			return 0;
 		}
 		/*
 		 * There is no guarantee about the delay needed for the enable
@@ -137,22 +173,73 @@ static int poll_gdsc_status(struct gdsc *sc, enum gdscr_status status)
 		udelay(1);
 	}
 
+	trace_gdsc_time(sc->rdesc.name, status,
+			sc->gds_timeout - count, 1);
 	return -ETIMEDOUT;
+}
+
+static int check_gdsc_status(struct gdsc *sc, struct device *pdev,
+			     enum gdscr_status state)
+{
+	u32 regval, hw_ctrl_regval;
+	int ret;
+	static const char * const gdsc_states[] = {
+			"disable",
+			"enable",
+	};
+
+	if (!sc || !sc->regmap || !pdev)
+		return -EINVAL;
+
+	ret = poll_gdsc_status(sc, state);
+	if (ret) {
+		regmap_read(sc->regmap, REG_OFFSET, &regval);
+		if (sc->hw_ctrl) {
+			regmap_read(sc->hw_ctrl, REG_OFFSET,
+				    &hw_ctrl_regval);
+			dev_warn(pdev, "%s %s state (after %d us timeout): 0x%x, GDS_HW_CTRL: 0x%x. Re-polling.\n",
+				 sc->rdesc.name, gdsc_states[state], sc->gds_timeout,
+				 regval, hw_ctrl_regval);
+
+			ret = poll_gdsc_status(sc, state);
+			if (ret) {
+				regmap_read(sc->regmap, REG_OFFSET,
+					    &regval);
+				regmap_read(sc->hw_ctrl, REG_OFFSET,
+					    &hw_ctrl_regval);
+				dev_err(pdev, "%s %s final state (after additional %d us timeout): 0x%x, GDS_HW_CTRL: 0x%x\n",
+					sc->rdesc.name, gdsc_states[state], sc->gds_timeout,
+					regval, hw_ctrl_regval);
+				return ret;
+			}
+		} else {
+			dev_err(pdev, "%s %s timed out: 0x%x\n",
+				sc->rdesc.name, gdsc_states[state], regval);
+
+			udelay(sc->gds_timeout);
+			regmap_read(sc->regmap, REG_OFFSET, &regval);
+			dev_err(pdev, "%s %s final state: 0x%x (%d us timeout)\n",
+				sc->rdesc.name, gdsc_states[state], regval, sc->gds_timeout);
+			return ret;
+		}
+	}
+	return ret;
 }
 
 static int gdsc_init_is_enabled(struct gdsc *sc)
 {
 	struct regmap *regmap;
 	uint32_t regval, mask;
-	int ret;
+	int ret, i;
 
 	if (!sc->toggle_logic) {
 		sc->is_gdsc_enabled = !sc->resets_asserted;
 		return 0;
 	}
 
-	if (sc->collapse_vote.regmap) {
-		regmap = sc->collapse_vote.regmap;
+	if (sc->collapse_count) {
+		for (i = 0; i < sc->collapse_count; i++)
+			regmap = sc->collapse_vote.regmap[i];
 		mask = BIT(sc->collapse_vote.vote_bit);
 	} else {
 		regmap = sc->regmap;
@@ -164,6 +251,10 @@ static int gdsc_init_is_enabled(struct gdsc *sc)
 		return ret;
 
 	sc->is_gdsc_enabled = !(regval & mask);
+
+	if (sc->is_gdsc_enabled && sc->retain_ff_enable)
+		regmap_update_bits(sc->regmap, REG_OFFSET,
+			RETAIN_FF_ENABLE_MASK, RETAIN_FF_ENABLE_MASK);
 
 	return 0;
 }
@@ -220,7 +311,7 @@ static int gdsc_qmp_enable(struct gdsc *sc)
 static int gdsc_enable(struct regulator_dev *rdev)
 {
 	struct gdsc *sc = rdev_get_drvdata(rdev);
-	uint32_t regval, hw_ctrl_regval = 0x0;
+	u32 regval;
 	int i, ret = 0;
 
 	if (sc->skip_disable_before_enable)
@@ -233,22 +324,30 @@ static int gdsc_enable(struct regulator_dev *rdev)
 
 	regmap_read(sc->regmap, REG_OFFSET, &regval);
 	if (regval & HW_CONTROL_MASK) {
-		dev_warn(&rdev->dev, "Invalid enable while %s is under HW control, reg:0x%x\n",
-				sc->rdesc.name, regval);
+		dev_warn(&rdev->dev, "Invalid enable while %s is under HW control\n",
+				sc->rdesc.name);
 		return -EBUSY;
 	}
 
 	if (sc->toggle_logic) {
-		if (sc->sw_reset) {
-			regmap_read(sc->sw_reset, REG_OFFSET, &regval);
-			regval |= BCR_BLK_ARES_BIT;
-			regmap_write(sc->sw_reset, REG_OFFSET, regval);
+		for (i = 0; i < sc->path_count; i++) {
+			ret = icc_set_bw(sc->paths[i], 1, 1);
+			if (ret) {
+				dev_err(&rdev->dev, "Failed to vote BW for %d, ret=%d\n", i, ret);
+				return ret;
+			}
+		}
+
+		if (sc->sw_reset_count) {
+			for (i = 0; i < sc->sw_reset_count; i++)
+				regmap_set_bits(sc->sw_resets[i], REG_OFFSET,
+						BCR_BLK_ARES_BIT);
 
 			if (sc->acd_reset)
-				regmap_write(sc->acd_reset, REG_OFFSET, regval);
+				regmap_set_bits(sc->acd_reset, REG_OFFSET, BCR_BLK_ARES_BIT);
 
 			if (sc->acd_misc_reset)
-				regmap_write(sc->acd_misc_reset, REG_OFFSET, regval);
+				regmap_set_bits(sc->acd_misc_reset, REG_OFFSET, BCR_BLK_ARES_BIT);
 
 			/*
 			 * BLK_ARES should be kept asserted for at least 100 us
@@ -259,14 +358,15 @@ static int gdsc_enable(struct regulator_dev *rdev)
 			gdsc_mb(sc);
 			udelay(100);
 
-			regval &= ~BCR_BLK_ARES_BIT;
-			regmap_write(sc->sw_reset, REG_OFFSET, regval);
+			for (i = 0; i < sc->sw_reset_count; i++)
+				regmap_clear_bits(sc->sw_resets[i], REG_OFFSET,
+						  BCR_BLK_ARES_BIT);
 
 			if (sc->acd_reset)
-				regmap_write(sc->acd_reset, REG_OFFSET, regval);
+				regmap_clear_bits(sc->acd_reset, REG_OFFSET, BCR_BLK_ARES_BIT);
 
 			if (sc->acd_misc_reset)
-				regmap_write(sc->acd_misc_reset, REG_OFFSET, regval);
+				regmap_clear_bits(sc->acd_misc_reset, REG_OFFSET, BCR_BLK_ARES_BIT);
 
 			/* Make sure de-assert goes through before continuing */
 			gdsc_mb(sc);
@@ -311,10 +411,11 @@ static int gdsc_enable(struct regulator_dev *rdev)
 			ret = gdsc_qmp_enable(sc);
 			if (ret < 0)
 				return ret;
-		} else if (sc->collapse_vote.regmap) {
-			regmap_update_bits(sc->collapse_vote.regmap, REG_OFFSET,
-					   BIT(sc->collapse_vote.vote_bit),
-					   ~BIT(sc->collapse_vote.vote_bit));
+		} else if (sc->collapse_count) {
+			for (i = 0; i < sc->collapse_count; i++)
+				regmap_update_bits(sc->collapse_vote.regmap[i], REG_OFFSET,
+						BIT(sc->collapse_vote.vote_bit),
+						~BIT(sc->collapse_vote.vote_bit));
 		} else {
 			regmap_read(sc->regmap, REG_OFFSET, &regval);
 			regval &= ~SW_COLLAPSE_MASK;
@@ -325,41 +426,9 @@ static int gdsc_enable(struct regulator_dev *rdev)
 		gdsc_mb(sc);
 		udelay(1);
 
-		ret = poll_gdsc_status(sc, ENABLED);
-		if (ret) {
-			regmap_read(sc->regmap, REG_OFFSET, &regval);
-
-			if (sc->hw_ctrl) {
-				regmap_read(sc->hw_ctrl, REG_OFFSET,
-						&hw_ctrl_regval);
-				dev_warn(&rdev->dev, "%s state (after %d us timeout): 0x%x, GDS_HW_CTRL: 0x%x. Re-polling.\n",
-					sc->rdesc.name, sc->gds_timeout,
-					regval, hw_ctrl_regval);
-
-				ret = poll_gdsc_status(sc, ENABLED);
-				if (ret) {
-					regmap_read(sc->regmap, REG_OFFSET,
-								&regval);
-					regmap_read(sc->hw_ctrl, REG_OFFSET,
-							&hw_ctrl_regval);
-					dev_err(&rdev->dev, "%s final state (after additional %d us timeout): 0x%x, GDS_HW_CTRL: 0x%x\n",
-						sc->rdesc.name, sc->gds_timeout,
-						regval, hw_ctrl_regval);
-					return ret;
-				}
-			} else {
-				dev_err(&rdev->dev, "%s enable timed out: 0x%x\n",
-					sc->rdesc.name,
-					regval);
-				udelay(sc->gds_timeout);
-
-				regmap_read(sc->regmap, REG_OFFSET, &regval);
-				dev_err(&rdev->dev, "%s final state: 0x%x (%d us after timeout)\n",
-					sc->rdesc.name, regval,
-					sc->gds_timeout);
-				return ret;
-			}
-		}
+		ret = check_gdsc_status(sc, &rdev->dev, ENABLED);
+		if (ret)
+			return ret;
 
 		if (sc->retain_ff_enable && !(regval & RETAIN_FF_ENABLE_MASK)) {
 			regval |= RETAIN_FF_ENABLE_MASK;
@@ -412,7 +481,7 @@ static int gdsc_disable(struct regulator_dev *rdev)
 		 * checking it's enable count, so it won't get disabled while in the
 		 * middle of GDSC operations
 		 */
-		if (ww_mutex_trylock(&parent_rdev->mutex))
+		if (ww_mutex_trylock(&parent_rdev->mutex, NULL))
 			lock = true;
 
 		if (!parent_rdev->use_count) {
@@ -437,17 +506,18 @@ static int gdsc_disable(struct regulator_dev *rdev)
 		 * handle this during system sleep.
 		 */
 	} else if (sc->toggle_logic) {
-		if (sc->sw_reset) {
+		if (sc->sw_reset_count) {
 			if (sc->acd_misc_reset)
-				regmap_update_bits(sc->acd_misc_reset, REG_OFFSET,
-					BCR_BLK_ARES_BIT, BCR_BLK_ARES_BIT);
+				regmap_set_bits(sc->acd_misc_reset, REG_OFFSET,
+					BCR_BLK_ARES_BIT);
 		}
 
 		/* Disable gdsc */
-		if (sc->collapse_vote.regmap) {
-			regmap_update_bits(sc->collapse_vote.regmap, REG_OFFSET,
-					   BIT(sc->collapse_vote.vote_bit),
-					   BIT(sc->collapse_vote.vote_bit));
+		if (sc->collapse_count) {
+			for (i = 0; i < sc->collapse_count; i++)
+				regmap_update_bits(sc->collapse_vote.regmap[i], REG_OFFSET,
+						BIT(sc->collapse_vote.vote_bit),
+						BIT(sc->collapse_vote.vote_bit));
 		} else {
 			regmap_read(sc->regmap, REG_OFFSET, &regval);
 			regval |= SW_COLLAPSE_MASK;
@@ -464,14 +534,11 @@ static int gdsc_disable(struct regulator_dev *rdev)
 			 * right after it was disabled does not put it in a
 			 * weird state.
 			 */
-			udelay(TIMEOUT_US);
+			udelay(100);
 		} else {
-			ret = poll_gdsc_status(sc, DISABLED);
-			if (ret) {
-				regmap_read(sc->regmap, REG_OFFSET, &regval);
-				dev_err(&rdev->dev, "%s disable timed out: 0x%x\n",
-					sc->rdesc.name, regval);
-			}
+			ret = check_gdsc_status(sc, &rdev->dev, DISABLED);
+			if (ret)
+				goto done;
 		}
 
 		if (sc->domain_addr) {
@@ -480,6 +547,13 @@ static int gdsc_disable(struct regulator_dev *rdev)
 			regmap_write(sc->domain_addr, REG_OFFSET, regval);
 		}
 
+		for (i = 0; i < sc->path_count; i++) {
+			ret = icc_set_bw(sc->paths[i], 0, 0);
+			if (ret) {
+				dev_err(&rdev->dev, "Failed to unvote BW for %d: %d\n", i, ret);
+				goto done;
+			}
+		}
 	} else {
 		for (i = sc->reset_count - 1; i >= 0; i--)
 			reset_control_assert(sc->reset_clocks[i]);
@@ -562,9 +636,6 @@ static int gdsc_set_mode(struct regulator_dev *rdev, unsigned int mode)
 		 * continuing.  This is needed to avoid an unclocked access
 		 * of the GDSC control register for GDSCs whose register access
 		 * is gated by the parent supply enable state in hardware.
-		 * Explicit parent supply locking ensures that the parent enable
-		 * state cannot change after checking due to a race with another
-		 * consumer.
 		 */
 		ww_mutex_lock(&parent_rdev->mutex, NULL);
 
@@ -622,12 +693,9 @@ static int gdsc_set_mode(struct regulator_dev *rdev, unsigned int mode)
 		 * starts to use SW mode.
 		 */
 		if (sc->is_gdsc_enabled) {
-			ret = poll_gdsc_status(sc, ENABLED);
-			if (ret) {
-				dev_err(&rdev->dev, "%s enable timed out\n",
-					sc->rdesc.name);
+			ret = check_gdsc_status(sc, &rdev->dev, ENABLED);
+			if (ret)
 				goto done;
-			}
 		}
 		sc->is_gdsc_hw_ctrl_mode = false;
 		break;
@@ -636,10 +704,6 @@ static int gdsc_set_mode(struct regulator_dev *rdev, unsigned int mode)
 		break;
 	}
 
-	regmap_read(sc->regmap, REG_OFFSET, &regval);
-	dev_dbg(&rdev->dev, "%s: %s mode:%u, hw_ctl:%u, reg:0x%x\n",
-			__func__, sc->rdesc.name, mode, sc->is_gdsc_hw_ctrl_mode, regval);
-
 done:
 	if (rdev->supply)
 		ww_mutex_unlock(&parent_rdev->mutex);
@@ -647,7 +711,7 @@ done:
 	return ret;
 }
 
-static struct regulator_ops gdsc_ops = {
+static const struct regulator_ops gdsc_ops = {
 	.is_enabled = gdsc_is_enabled,
 	.enable = gdsc_enable,
 	.disable = gdsc_disable,
@@ -695,7 +759,7 @@ void gdsc_debug_print_regs(struct regulator *regulator)
 	ww_mutex_unlock(&rdev->mutex);
 
 	ret = regmap_bulk_read(sc->regmap, REG_OFFSET, regvals,
-			gdsc_regmap_config.max_register ? 3 : 1);
+			       gdsc_regmap_config.max_register ? 3 : 1);
 	if (ret) {
 		pr_err("Failed to read %s registers\n", sc->rdesc.name);
 		return;
@@ -703,14 +767,57 @@ void gdsc_debug_print_regs(struct regulator *regulator)
 
 	pr_info("Dumping %s Registers:\n", sc->rdesc.name);
 	pr_info("GDSCR: 0x%.8x CFG: 0x%.8x CFG2: 0x%.8x\n",
-			regvals[0], regvals[1], regvals[2]);
+		regvals[0], regvals[1], regvals[2]);
 }
 EXPORT_SYMBOL(gdsc_debug_print_regs);
+
+static int gdsc_parse_resets(struct gdsc *sc, struct device *dev)
+{
+	struct device_node *np;
+	int i;
+
+	if (of_find_property(dev->of_node, "sw-reset", NULL)) {
+		sc->sw_reset_count = of_count_phandle_with_args(dev->of_node,
+								"sw-reset", NULL);
+		sc->sw_resets = devm_kmalloc_array(dev, sc->sw_reset_count,
+						   sizeof(*sc->sw_resets), GFP_KERNEL);
+		if (!sc->sw_resets)
+			return -ENOMEM;
+
+		for (i = 0; i < sc->sw_reset_count; i++) {
+			np = of_parse_phandle(dev->of_node, "sw-reset", i);
+			if (!np)
+				return -ENODEV;
+
+			sc->sw_resets[i] = syscon_node_to_regmap(np);
+			of_node_put(np);
+			if (IS_ERR(sc->sw_resets[i]))
+				return PTR_ERR(sc->sw_resets[i]);
+		}
+	}
+
+	if (of_find_property(dev->of_node, "acd-reset", NULL)) {
+		sc->acd_reset = syscon_regmap_lookup_by_phandle(dev->of_node,
+								"acd-reset");
+		if (IS_ERR(sc->acd_reset))
+			return PTR_ERR(sc->acd_reset);
+	}
+
+	if (of_find_property(dev->of_node, "acd-misc-reset", NULL)) {
+		sc->acd_misc_reset = syscon_regmap_lookup_by_phandle(dev->of_node,
+							"acd-misc-reset");
+		if (IS_ERR(sc->acd_misc_reset))
+			return PTR_ERR(sc->acd_misc_reset);
+	}
+
+	return 0;
+}
 
 static int gdsc_parse_dt_data(struct gdsc *sc, struct device *dev,
 				struct regulator_init_data **init_data)
 {
-	int ret;
+	struct device_node *np;
+	int ret, i;
 
 	*init_data = of_get_regulator_init_data(dev, dev->of_node, &sc->rdesc);
 	if (*init_data == NULL)
@@ -731,26 +838,10 @@ static int gdsc_parse_dt_data(struct gdsc *sc, struct device *dev,
 			return PTR_ERR(sc->domain_addr);
 	}
 
-	if (of_find_property(dev->of_node, "sw-reset", NULL)) {
-		sc->sw_reset = syscon_regmap_lookup_by_phandle(dev->of_node,
-								"sw-reset");
-		if (IS_ERR(sc->sw_reset))
-			return PTR_ERR(sc->sw_reset);
-	}
+	ret = gdsc_parse_resets(sc, dev);
+	if (ret)
+		return ret;
 
-	if (of_find_property(dev->of_node, "acd-reset", NULL)) {
-		sc->acd_reset = syscon_regmap_lookup_by_phandle(dev->of_node,
-								"acd-reset");
-		if (IS_ERR(sc->acd_reset))
-			return PTR_ERR(sc->acd_reset);
-	}
-
-	if (of_find_property(dev->of_node, "acd-misc-reset", NULL)) {
-		sc->acd_misc_reset = syscon_regmap_lookup_by_phandle(dev->of_node,
-							"acd-misc-reset");
-		if (IS_ERR(sc->acd_misc_reset))
-			return PTR_ERR(sc->acd_misc_reset);
-	}
 	if (of_find_property(dev->of_node, "hw-ctrl-addr", NULL)) {
 		sc->hw_ctrl = syscon_regmap_lookup_by_phandle(dev->of_node,
 								"hw-ctrl-addr");
@@ -772,6 +863,16 @@ static int gdsc_parse_dt_data(struct gdsc *sc, struct device *dev,
 		return sc->clock_count;
 	}
 
+	sc->path_count = of_property_count_strings(dev->of_node,
+						   "interconnect-names");
+	if (sc->path_count == -EINVAL) {
+		sc->path_count = 0;
+	} else if (sc->path_count < 0) {
+		dev_err(dev, "Failed to get interconnect names, ret=%d\n",
+			sc->path_count);
+		return sc->path_count;
+	}
+
 	sc->root_en = of_property_read_bool(dev->of_node,
 						"qcom,enable-root-clk");
 	sc->force_root_en = of_property_read_bool(dev->of_node,
@@ -785,22 +886,32 @@ static int gdsc_parse_dt_data(struct gdsc *sc, struct device *dev,
 	sc->skip_disable_before_enable = of_property_read_bool(dev->of_node,
 					"qcom,skip-disable-before-sw-enable");
 
+	sc->cfg_gdscr = of_property_read_bool(dev->of_node,
+					      "qcom,support-cfg-gdscr");
+
 	if (of_find_property(dev->of_node, "qcom,collapse-vote", NULL)) {
-		ret = of_property_count_u32_elems(dev->of_node,
-						  "qcom,collapse-vote");
-		if (ret != 2) {
-			dev_err(dev, "qcom,collapse-vote needs two values\n");
-			return -EINVAL;
+		/* Decrement the collapse count by 1 */
+		sc->collapse_count = of_property_count_u32_elems(dev->of_node,
+					"qcom,collapse-vote") - 1;
+
+		sc->collapse_vote.regmap = devm_kmalloc_array(dev, sc->collapse_count,
+					sizeof(*(sc->collapse_vote).regmap), GFP_KERNEL);
+		if (!sc->collapse_vote.regmap)
+			return -ENOMEM;
+
+		for (i = 0; i < sc->collapse_count; i++) {
+			np = of_parse_phandle(dev->of_node, "qcom,collapse-vote", i);
+			if (!np)
+				return -ENODEV;
+
+			sc->collapse_vote.regmap[i] = syscon_node_to_regmap(np);
+			of_node_put(np);
+			if (IS_ERR(sc->collapse_vote.regmap[i]))
+				return PTR_ERR(sc->collapse_vote.regmap[i]);
 		}
 
-		sc->collapse_vote.regmap =
-			syscon_regmap_lookup_by_phandle(dev->of_node,
-							"qcom,collapse-vote");
-		if (IS_ERR(sc->collapse_vote.regmap))
-			return PTR_ERR(sc->collapse_vote.regmap);
-		ret = of_property_read_u32_index(dev->of_node,
-						 "qcom,collapse-vote", 1,
-						 &sc->collapse_vote.vote_bit);
+		ret = of_property_read_u32_index(dev->of_node, "qcom,collapse-vote",
+						sc->collapse_count, &sc->collapse_vote.vote_bit);
 		if (ret || sc->collapse_vote.vote_bit > 31) {
 			dev_err(dev, "qcom,collapse-vote vote_bit error\n");
 			return ret;
@@ -839,6 +950,7 @@ static int gdsc_parse_dt_data(struct gdsc *sc, struct device *dev,
 				REGULATOR_CHANGE_MODE;
 		(*init_data)->constraints.valid_modes_mask |=
 				REGULATOR_MODE_NORMAL | REGULATOR_MODE_FAST;
+		sc->pm_ops = true;
 	}
 
 	return 0;
@@ -859,7 +971,6 @@ static int gdsc_get_resources(struct gdsc *sc, struct platform_device *pdev)
 	sc->gdscr = devm_ioremap(dev, res->start, resource_size(res));
 	if (sc->gdscr == NULL)
 		return -ENOMEM;
-
 
 	if (of_property_read_bool(dev->of_node, "qcom,no-config-gdscr"))
 		gdsc_regmap_config.max_register = 0;
@@ -895,6 +1006,26 @@ static int gdsc_get_resources(struct gdsc *sc, struct platform_device *pdev)
 			sc->root_clk_idx = i;
 	}
 
+	sc->paths = devm_kcalloc(dev, sc->path_count, sizeof(*sc->paths), GFP_KERNEL);
+	if (sc->path_count && !sc->paths)
+		return -ENOMEM;
+
+	for (i = 0; i < sc->path_count; i++) {
+		const char *name;
+
+		of_property_read_string_index(dev->of_node, "interconnect-names", i,
+					      &name);
+
+		sc->paths[i] = of_icc_get(dev, name);
+		if (IS_ERR(sc->paths[i])) {
+			ret = PTR_ERR(sc->paths[i]);
+			if (ret != -EPROBE_DEFER)
+				dev_err(dev, "Failed to get path %s, ret=%d\n",
+					name, ret);
+			return ret;
+		}
+	}
+
 	if ((sc->root_en || sc->force_root_en) && (sc->root_clk_idx == -1)) {
 		dev_err(dev, "Failed to get root clock name\n");
 		return -EINVAL;
@@ -927,6 +1058,54 @@ static int gdsc_get_resources(struct gdsc *sc, struct platform_device *pdev)
 	return 0;
 }
 
+static int restore_hw_trig_clk_dis(struct device *dev)
+{
+	struct gdsc *sc = dev_get_drvdata(dev);
+	uint32_t regval;
+	int ret;
+
+	if (sc->rdev->supply) {
+		ret = regulator_enable(sc->rdev->supply);
+		if (ret) {
+			dev_err(&sc->rdev->dev, "reg enable failed\n");
+			return ret;
+		}
+	}
+
+	regmap_read(sc->regmap, REG_OFFSET, &regval);
+	if (sc->is_gdsc_hw_ctrl_mode)
+		regval |= HW_CONTROL_MASK;
+
+	if (sc->clk_dis_wait_val) {
+		regval &= ~(CLK_DIS_WAIT_MASK);
+		regval |= sc->clk_dis_wait_val;
+	}
+
+	ret = regmap_write(sc->regmap, REG_OFFSET, regval);
+
+	if (sc->rdev->supply)
+		regulator_disable(sc->rdev->supply);
+
+	return ret;
+}
+
+static int gdsc_pm_resume_early(struct device *dev)
+{
+	if (pm_suspend_target_state == PM_SUSPEND_MEM)
+		return restore_hw_trig_clk_dis(dev);
+	return 0;
+}
+
+static int gdsc_pm_restore_early(struct device *dev)
+{
+	return restore_hw_trig_clk_dis(dev);
+}
+
+static const struct dev_pm_ops gdsc_pm_ops = {
+	.resume_early = gdsc_pm_resume_early,
+	.restore_early = gdsc_pm_restore_early,
+};
+
 static int gdsc_probe(struct platform_device *pdev)
 {
 	static atomic_t gdsc_count = ATOMIC_INIT(-1);
@@ -956,7 +1135,6 @@ static int gdsc_probe(struct platform_device *pdev)
 	regmap_read(sc->regmap, REG_OFFSET, &regval);
 	regval &= ~(HW_CONTROL_MASK | SW_OVERRIDE_MASK);
 
-
 	if (of_find_property(pdev->dev.of_node, "mboxes", NULL)) {
 		sc->mbox_client.dev = &pdev->dev;
 		sc->mbox_client.tx_block = true;
@@ -966,24 +1144,24 @@ static int gdsc_probe(struct platform_device *pdev)
 		sc->mbox = mbox_request_channel(&sc->mbox_client, 0);
 		if (IS_ERR(sc->mbox)) {
 			ret = PTR_ERR(sc->mbox);
+			dev_err(&pdev->dev, "mailbox channel request failed, ret=%d\n",
+					ret);
 			if (ret == -EAGAIN)
 				ret = -EPROBE_DEFER;
-			if (ret != -EPROBE_DEFER)
-				dev_err(&pdev->dev, "mailbox channel request failed, ret=%d\n",
-						ret);
 			sc->mbox = NULL;
 			goto err;
 		}
 	}
 
-
 	if (!of_property_read_u32(pdev->dev.of_node, "qcom,clk-dis-wait-val",
 				  &clk_dis_wait_val)) {
 		clk_dis_wait_val = clk_dis_wait_val << CLK_DIS_WAIT_SHIFT;
+		sc->clk_dis_wait_val = clk_dis_wait_val;
 
 		/* Configure wait time between states. */
 		regval &= ~(CLK_DIS_WAIT_MASK);
 		regval |= clk_dis_wait_val;
+		sc->pm_ops = true;
 	}
 
 	regmap_write(sc->regmap, REG_OFFSET, regval);
@@ -992,12 +1170,9 @@ static int gdsc_probe(struct platform_device *pdev)
 		regval &= ~SW_COLLAPSE_MASK;
 		regmap_write(sc->regmap, REG_OFFSET, regval);
 
-		ret = poll_gdsc_status(sc, ENABLED);
-		if (ret) {
-			dev_err(dev, "%s enable timed out: 0x%x\n",
-				sc->rdesc.name, regval);
+		ret = check_gdsc_status(sc, dev, ENABLED);
+		if (ret)
 			goto err;
-		}
 	}
 
 	ret = gdsc_init_is_enabled(sc);
@@ -1013,6 +1188,9 @@ static int gdsc_probe(struct platform_device *pdev)
 			sc->rdesc.name, ret);
 		goto err;
 	}
+
+	if (sc->pm_ops)
+		pdev->dev.driver->pm = &gdsc_pm_ops;
 
 	sc->rdesc.id = atomic_inc_return(&gdsc_count);
 	sc->rdesc.ops = &gdsc_ops;
@@ -1039,6 +1217,11 @@ static int gdsc_probe(struct platform_device *pdev)
 			ret);
 		goto err;
 	}
+
+	ret = devm_regulator_debug_register(dev, sc->rdev);
+	if (ret)
+		dev_err(dev, "failed to register debug regulator, ret=%d\n",
+			ret);
 
 	platform_set_drvdata(pdev, sc);
 
@@ -1075,3 +1258,6 @@ static void __exit gdsc_exit(void)
 	platform_driver_unregister(&gdsc_driver);
 }
 module_exit(gdsc_exit);
+
+MODULE_DESCRIPTION("GDSC regulator control library");
+MODULE_LICENSE("GPL v2");

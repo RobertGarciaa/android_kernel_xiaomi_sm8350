@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Copyright (c) 2017, 2019-2020, The Linux Foundation. All rights reserved. */
+/*
+ * Copyright (c) 2017, 2019-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
+ */
 
 #include <linux/bitops.h>
 #include <linux/err.h>
@@ -11,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/types.h>
+#include <linux/regulator/debug-regulator.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
@@ -84,7 +88,7 @@ static int refgen_is_enabled(struct regulator_dev *rdev)
 	return 1;
 }
 
-static struct regulator_ops refgen_ops = {
+static const struct regulator_ops refgen_ops = {
 	.enable		= refgen_enable,
 	.disable	= refgen_disable,
 	.is_enabled	= refgen_is_enabled,
@@ -120,7 +124,7 @@ static int refgen_kona_is_enabled(struct regulator_dev *rdev)
 	return (val & REFGEN_PWRDWN_CTRL5_MASK) == REFGEN_PWRDWN_CTRL5_ENABLE;
 }
 
-static struct regulator_ops refgen_kona_ops = {
+static const struct regulator_ops refgen_kona_ops = {
 	.enable		= refgen_kona_enable,
 	.disable	= refgen_kona_disable,
 	.is_enabled	= refgen_kona_is_enabled,
@@ -209,6 +213,10 @@ static int refgen_probe(struct platform_device *pdev)
 	if (rc)
 		dev_err(dev, "failed to register proxy consumer, rc=%d\n", rc);
 
+	rc = devm_regulator_debug_register(dev, vreg->rdev);
+	if (rc)
+		dev_err(dev, "failed to register debug regulator, rc=%d\n", rc);
+
 	return 0;
 }
 
@@ -233,5 +241,5 @@ static void __exit refgen_exit(void)
 }
 module_exit(refgen_exit);
 
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("refgen regulator driver");

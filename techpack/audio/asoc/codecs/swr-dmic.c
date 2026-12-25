@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2019-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/module.h>
@@ -26,7 +27,7 @@
 #include <sound/tlv.h>
 #include <asoc/msm-cdc-pinctrl.h>
 #include <asoc/msm-cdc-supply.h>
-#include <dt-bindings/sound/audio-codec-port-types.h>
+#include <bindings/audio-codec-port-types.h>
 #include "wcd938x/wcd938x.h"
 #include "swr-dmic.h"
 
@@ -129,7 +130,7 @@ static int swr_dmic_tx_master_port_get(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component =
-				snd_soc_kcontrol_component(kcontrol);
+				snd_kcontrol_chip(kcontrol);
 	struct swr_dmic_priv *swr_dmic = NULL;
 	int ret = 0;
 	unsigned int slave_port_idx = SWR_DMIC_MAX_PORTS;
@@ -171,7 +172,7 @@ static int swr_dmic_tx_master_port_put(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component =
-				snd_soc_kcontrol_component(kcontrol);
+				snd_kcontrol_chip(kcontrol);
 	struct swr_dmic_priv *swr_dmic = NULL;
 	int ret = 0;
 	unsigned int slave_port_idx = SWR_DMIC_MAX_PORTS, idx = 0;
@@ -360,7 +361,7 @@ static int swr_dmic_codec_probe(struct snd_soc_component *component)
 	struct swr_dmic_priv *swr_dmic =
 			snd_soc_component_get_drvdata(component);
 	struct snd_soc_dapm_context *dapm =
-			snd_soc_component_get_dapm(component);
+			snd_soc_component_to_dapm(component);
 	char w_name[MAX_NAME_LEN];
 
 	if (!swr_dmic)
@@ -373,39 +374,39 @@ static int swr_dmic_codec_probe(struct snd_soc_component *component)
 	}
 
 	memset(w_name, 0, sizeof(w_name));
-	strlcpy(w_name, component->name_prefix, sizeof(w_name));
+	strscpy(w_name, component->name_prefix, sizeof(w_name));
 	strlcat(w_name, " ", sizeof(w_name));
 	strlcat(w_name, swr_dmic->dai_driver->capture.stream_name,
 				sizeof(w_name));
 	snd_soc_dapm_ignore_suspend(dapm, w_name);
 
 	memset(w_name, 0, sizeof(w_name));
-	strlcpy(w_name, component->name_prefix, sizeof(w_name));
+	strscpy(w_name, component->name_prefix, sizeof(w_name));
 	strlcat(w_name, " SWR_DMIC", sizeof(w_name));
 	snd_soc_dapm_ignore_suspend(dapm, w_name);
 
 	memset(w_name, 0, sizeof(w_name));
-	strlcpy(w_name, component->name_prefix, sizeof(w_name));
+	strscpy(w_name, component->name_prefix, sizeof(w_name));
 	strlcat(w_name, " SMIC_PORT_EN", sizeof(w_name));
 	snd_soc_dapm_ignore_suspend(dapm, w_name);
 
 	memset(w_name, 0, sizeof(w_name));
-	strlcpy(w_name, component->name_prefix, sizeof(w_name));
+	strscpy(w_name, component->name_prefix, sizeof(w_name));
 	strlcat(w_name, " SWR_DMIC_OUTPUT", sizeof(w_name));
 	snd_soc_dapm_ignore_suspend(dapm, w_name);
 
 	memset(w_name, 0, sizeof(w_name));
-	strlcpy(w_name, component->name_prefix, sizeof(w_name));
+	strscpy(w_name, component->name_prefix, sizeof(w_name));
 	strlcat(w_name, " VA_SWR_DMIC", sizeof(w_name));
 	snd_soc_dapm_ignore_suspend(dapm, w_name);
 
 	memset(w_name, 0, sizeof(w_name));
-	strlcpy(w_name, component->name_prefix, sizeof(w_name));
+	strscpy(w_name, component->name_prefix, sizeof(w_name));
 	strlcat(w_name, " SMIC_VA_PORT_EN", sizeof(w_name));
 	snd_soc_dapm_ignore_suspend(dapm, w_name);
 
 	memset(w_name, 0, sizeof(w_name));
-	strlcpy(w_name, component->name_prefix, sizeof(w_name));
+	strscpy(w_name, component->name_prefix, sizeof(w_name));
 	strlcat(w_name, " SWR_DMIC_VA_OUTPUT", sizeof(w_name));
 	snd_soc_dapm_ignore_suspend(dapm, w_name);
 
@@ -681,7 +682,7 @@ static int swr_dmic_probe(struct swr_device *pdev)
 		ret = -ENOMEM;
 		goto dev_err;
 	}
-	strlcpy(prefix_name, swr_dmic_name_prefix_of, sizeof(prefix_name));
+	strscpy(prefix_name, swr_dmic_name_prefix_of, sizeof(prefix_name));
 	component->name_prefix = prefix_name;
 
 	return 0;

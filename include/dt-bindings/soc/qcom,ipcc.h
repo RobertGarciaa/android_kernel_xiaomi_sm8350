@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef __DT_BINDINGS_QCOM_IPCC_H
@@ -13,8 +14,8 @@
 #define IPCC_MPROC_SIGNAL_PING		3
 #define IPCC_MPROC_SIGNAL_MAX		4 /* Used by driver only */
 
-#define IPCC_COMPUTE_L0_SIGNAL_MAX	32 /* Used by driver only */
-#define IPCC_COMPUTE_L1_SIGNAL_MAX	32 /* Used by driver only */
+#define IPCC_COMPUTE_L0_SIGNAL_MAX					32 /* Used by driver only */
+#define IPCC_COMPUTE_L1_SIGNAL_MAX					32 /* Used by driver only */
 
 /* Client IDs */
 #define IPCC_CLIENT_AOP			0
@@ -34,7 +35,15 @@
 #define IPCC_CLIENT_PCIE1		14
 #define IPCC_CLIENT_PCIE2		15
 #define IPCC_CLIENT_SPSS		16
+#define IPCC_CLIENT_NSP1                18
+#define IPCC_CLIENT_TME			23
 #define IPCC_CLIENT_WPSS		24
-#define IPCC_CLIENT_MAX			25 /* Used by driver only */
-
+#define IPCC_CLIENT_SAIL0               27
+#define IPCC_CLIENT_SAIL1               28
+#define IPCC_CLIENT_SAIL2               29
+#define IPCC_CLIENT_SAIL3               30
+#define IPCC_CLIENT_SOCCP		46
+#define IPCC_CLIENT_BROADCAST	0xF000
+#define IPCC_CLIENT_MAX			47 /* Used by driver only */
+#define IPCC_CLIENT_GPDSP0		31
 #endif

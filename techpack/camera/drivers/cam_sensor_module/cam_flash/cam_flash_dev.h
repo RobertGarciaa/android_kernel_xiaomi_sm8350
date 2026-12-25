@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2017-2021,The Linux Foundation. All rights reserved.
  */
 
 #ifndef _CAM_FLASH_DEV_H_
@@ -19,7 +19,7 @@
 #include <media/cam_sensor.h>
 #include <media/cam_req_mgr.h>
 
-#if IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2)
+#if IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2) || IS_REACHABLE(CONFIG_BACKLIGHT_QCOM_SPMI_WLED)
 #include <linux/leds-qpnp-flash.h>
 #elif IS_REACHABLE(CONFIG_LEDS_QTI_FLASH)
 #include <linux/leds-qti-flash.h>
@@ -47,6 +47,9 @@
 #define CAM_FLASH_PACKET_OPCODE_SET_OPS              1
 #define CAM_FLASH_PACKET_OPCODE_NON_REALTIME_SET_OPS 2
 #define CAM_FLASH_PACKET_OPCODE_STREAM_OFF           3
+
+#define QUERY_CURRENT 1
+#define QUERY_CURRENT_VAL (1 << 2)
 
 struct cam_flash_ctrl;
 
@@ -153,6 +156,9 @@ struct cam_flash_private_soc {
 	uint32_t     torch_max_current[CAM_FLASH_MAX_LED_TRIGGERS];
 	bool         is_wled_flash;
 	uint32_t     flash_type;
+#ifdef CONFIG_CAMERA_FLASH_PWM
+    uint32_t     flash_gpio_enable;
+#endif
 };
 
 struct cam_flash_func_tbl {
@@ -239,7 +245,10 @@ int cam_flash_pmic_flush_request(struct cam_flash_ctrl *fctrl,
 	enum cam_flash_flush_type, uint64_t req_id);
 void cam_flash_shutdown(struct cam_flash_ctrl *fctrl);
 int cam_flash_release_dev(struct cam_flash_ctrl *fctrl);
-
+#ifdef CONFIG_CAMERA_FLASH_IIC_COMPATIBLE
+int cam_flash_fill_i2c_default_setting(struct cam_flash_ctrl *fctrl, uint32_t slave_addr);
+int cam_flash_fill_vreg_setting(struct cam_flash_ctrl *fctrl);
+#endif
 /**
  * @brief : API to register FLASH hw to platform framework.
  * @return struct platform_device pointer on on success, or ERR_PTR() on error.

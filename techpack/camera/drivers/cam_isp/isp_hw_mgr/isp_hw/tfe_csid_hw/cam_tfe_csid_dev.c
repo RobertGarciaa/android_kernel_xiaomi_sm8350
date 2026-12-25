@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2019-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/slab.h>
@@ -10,7 +11,10 @@
 #include "cam_tfe_csid_dev.h"
 #include "cam_tfe_csid_hw_intf.h"
 #include "cam_debug_util.h"
+#include "cam_cpas_api.h"
 #include "camera_main.h"
+#include <dt-bindings/msm-camera.h>
+#include "cam_mem_mgr_api.h"
 
 static struct cam_hw_intf *cam_tfe_csid_hw_list[CAM_TFE_CSID_HW_NUM_MAX] = {
 	0, 0, 0};
@@ -32,26 +36,36 @@ static int cam_tfe_csid_component_bind(struct device *dev,
 
 	CAM_DBG(CAM_ISP, "probe called");
 
-	csid_hw_intf = kzalloc(sizeof(*csid_hw_intf), GFP_KERNEL);
+	/* get tfe csid hw index */
+	rc = of_property_read_u32(pdev->dev.of_node, "cell-index", &csid_dev_idx);
+	if (rc) {
+		CAM_ERR(CAM_ISP, "Failed to read cell-index of TFE CSID HW, rc: %d", rc);
+		goto err;
+	}
+
+	if (!cam_cpas_is_feature_supported(CAM_CPAS_ISP_FUSE, BIT(csid_dev_idx), NULL)) {
+		CAM_DBG(CAM_ISP, "CSID[%d] not supported based on fuse", csid_dev_idx);
+		goto err;
+	}
+
+	csid_hw_intf = CAM_MEM_ZALLOC(sizeof(*csid_hw_intf), GFP_KERNEL);
 	if (!csid_hw_intf) {
 		rc = -ENOMEM;
 		goto err;
 	}
 
-	csid_hw_info = kzalloc(sizeof(struct cam_hw_info), GFP_KERNEL);
+	csid_hw_info = CAM_MEM_ZALLOC(sizeof(struct cam_hw_info), GFP_KERNEL);
 	if (!csid_hw_info) {
 		rc = -ENOMEM;
 		goto free_hw_intf;
 	}
 
-	csid_dev = kzalloc(sizeof(struct cam_tfe_csid_hw), GFP_KERNEL);
+	csid_dev = CAM_MEM_ZALLOC(sizeof(struct cam_tfe_csid_hw), GFP_KERNEL);
 	if (!csid_dev) {
 		rc = -ENOMEM;
 		goto free_hw_info;
 	}
 
-	/* get tfe csid hw index */
-	of_property_read_u32(pdev->dev.of_node, "cell-index", &csid_dev_idx);
 	/* get tfe csid hw information */
 	match_dev = of_match_device(pdev->dev.driver->of_match_table,
 		&pdev->dev);
@@ -95,11 +109,14 @@ static int cam_tfe_csid_component_bind(struct device *dev,
 	return 0;
 
 free_dev:
-	kfree(csid_dev);
+	CAM_MEM_FREE(csid_dev);
+	csid_dev = NULL;
 free_hw_info:
-	kfree(csid_hw_info);
+	CAM_MEM_FREE(csid_hw_info);
+	csid_hw_info = NULL;
 free_hw_intf:
-	kfree(csid_hw_intf);
+	CAM_MEM_FREE(csid_hw_intf);
+	csid_hw_intf = NULL;
 err:
 	return rc;
 }
@@ -122,9 +139,12 @@ void cam_tfe_csid_component_unbind(struct device *dev,
 	cam_tfe_csid_hw_deinit(csid_dev);
 
 	/*release the csid device memory */
-	kfree(csid_dev);
-	kfree(csid_hw_info);
-	kfree(csid_hw_intf);
+	CAM_MEM_FREE(csid_dev);
+	csid_dev = NULL;
+	CAM_MEM_FREE(csid_hw_info);
+	csid_hw_info = NULL;
+	CAM_MEM_FREE(csid_hw_intf);
+	csid_hw_intf = NULL;
 }
 
 const static struct component_ops cam_tfe_csid_component_ops = {

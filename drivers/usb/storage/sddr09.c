@@ -47,7 +47,7 @@
 MODULE_DESCRIPTION("Driver for SanDisk SDDR-09 SmartMedia reader");
 MODULE_AUTHOR("Andries Brouwer <aeb@cwi.nl>, Robert Baruch <autophile@starband.net>");
 MODULE_LICENSE("GPL");
-MODULE_IMPORT_NS(USB_STORAGE);
+MODULE_IMPORT_NS("USB_STORAGE");
 
 static int usb_stor_sddr09_dpcm_init(struct us_data *us);
 static int sddr09_transport(struct scsi_cmnd *srb, struct us_data *us);
@@ -63,7 +63,7 @@ static int usb_stor_sddr09_init(struct us_data *us);
 { USB_DEVICE_VER(id_vendor, id_product, bcdDeviceMin, bcdDeviceMax), \
   .driver_info = (flags) }
 
-static struct usb_device_id sddr09_usb_ids[] = {
+static const struct usb_device_id sddr09_usb_ids[] = {
 #	include "unusual_sddr09.h"
 	{ }		/* Terminating entry */
 };
@@ -85,7 +85,7 @@ MODULE_DEVICE_TABLE(usb, sddr09_usb_ids);
 	.initFunction = init_function,	\
 }
 
-static struct us_unusual_dev sddr09_unusual_dev_list[] = {
+static const struct us_unusual_dev sddr09_unusual_dev_list[] = {
 #	include "unusual_sddr09.h"
 	{ }		/* Terminating entry */
 };
@@ -144,7 +144,7 @@ static inline char *nand_flash_manufacturer(int manuf_id) {
  * 256 MB NAND flash has a 5-byte ID with 2nd byte 0xaa, 0xba, 0xca or 0xda.
  */
 
-static struct nand_flash_dev nand_flash_ids[] = {
+static const struct nand_flash_dev nand_flash_ids[] = {
 	/* NAND flash */
 	{ 0x6e, 20, 8, 4, 8, 2},	/* 1 MB */
 	{ 0xe8, 20, 8, 4, 8, 2},	/* 1 MB */
@@ -169,7 +169,7 @@ static struct nand_flash_dev nand_flash_ids[] = {
 	{ 0,}
 };
 
-static struct nand_flash_dev *
+static const struct nand_flash_dev *
 nand_find_id(unsigned char id) {
 	int i;
 
@@ -752,7 +752,7 @@ sddr09_read_data(struct us_data *us,
 	// a bounce buffer and move the data a piece at a time between the
 	// bounce buffer and the actual transfer buffer.
 
-	len = min(sectors, (unsigned int) info->blocksize) * info->pagesize;
+	len = min_t(unsigned int, sectors, info->blocksize) * info->pagesize;
 	buffer = kmalloc(len, GFP_NOIO);
 	if (!buffer)
 		return -ENOMEM;
@@ -997,7 +997,7 @@ sddr09_write_data(struct us_data *us,
 	 * at a time between the bounce buffer and the actual transfer buffer.
 	 */
 
-	len = min(sectors, (unsigned int) info->blocksize) * info->pagesize;
+	len = min_t(unsigned int, sectors, info->blocksize) * info->pagesize;
 	buffer = kmalloc(len, GFP_NOIO);
 	if (!buffer) {
 		kfree(blockbuffer);
@@ -1133,14 +1133,12 @@ sddr09_reset(struct us_data *us) {
 }
 #endif
 
-static struct nand_flash_dev *
+static const struct nand_flash_dev *
 sddr09_get_cardinfo(struct us_data *us, unsigned char flags) {
-	struct nand_flash_dev *cardinfo;
+	const struct nand_flash_dev *cardinfo;
 	unsigned char deviceID[4];
 	char blurbtxt[256];
 	int result;
-	size_t size = sizeof(blurbtxt);
-	int len;
 
 	usb_stor_dbg(us, "Reading capacity...\n");
 
@@ -1152,11 +1150,10 @@ sddr09_get_cardinfo(struct us_data *us, unsigned char flags) {
 		return NULL;
 	}
 
-	scnprintf(blurbtxt, size, "sddr09: Found Flash card, ID = %4ph", deviceID);
+	sprintf(blurbtxt, "sddr09: Found Flash card, ID = %4ph", deviceID);
 
 	/* Byte 0 is the manufacturer */
-	len = strlen(blurbtxt);
-	scnprintf(blurbtxt + len, size - len,
+	sprintf(blurbtxt + strlen(blurbtxt),
 		": Manuf. %s",
 		nand_flash_manufacturer(deviceID[0]));
 
@@ -1168,34 +1165,29 @@ sddr09_get_cardinfo(struct us_data *us, unsigned char flags) {
 		 * 17301504 raw bytes, of which 16384000 are
 		 * usable for user data.
 		 */
-		len = strlen(blurbtxt);
-		scnprintf(blurbtxt + len, size - len,
+		sprintf(blurbtxt + strlen(blurbtxt),
 			", %d MB", 1<<(cardinfo->chipshift - 20));
 	} else {
-		len = strlen(blurbtxt);
-		scnprintf(blurbtxt + len, size - len,
+		sprintf(blurbtxt + strlen(blurbtxt),
 			", type unrecognized");
 	}
 
 	/* Byte 2 is code to signal availability of 128-bit ID */
 	if (deviceID[2] == 0xa5) {
-		len = strlen(blurbtxt);
-		scnprintf(blurbtxt + len, size - len,
+		sprintf(blurbtxt + strlen(blurbtxt),
 			", 128-bit ID");
 	}
 
 	/* Byte 3 announces the availability of another read ID command */
 	if (deviceID[3] == 0xc0) {
-		len = strlen(blurbtxt);
-		scnprintf(blurbtxt + len, size - len,
+		sprintf(blurbtxt + strlen(blurbtxt),
 			", extra cmd");
 	}
 
-	if (flags & SDDR09_WP) {
-		len = strlen(blurbtxt);
-		scnprintf(blurbtxt + len, size - len,
+	if (flags & SDDR09_WP)
+		sprintf(blurbtxt + strlen(blurbtxt),
 			", WP");
-	}
+
 	printk(KERN_WARNING "%s\n", blurbtxt);
 
 	return cardinfo;
@@ -1546,20 +1538,19 @@ static int sddr09_transport(struct scsi_cmnd *srb, struct us_data *us)
 {
 	static unsigned char sensekey = 0, sensecode = 0;
 	static unsigned char havefakesense = 0;
-	int result, i, len;
-	size_t size;
+	int result, i;
 	unsigned char *ptr = us->iobuf;
 	unsigned long capacity;
 	unsigned int page, pages;
 
 	struct sddr09_card_info *info;
 
-	static unsigned char inquiry_response[8] = {
+	static const unsigned char inquiry_response[8] = {
 		0x00, 0x80, 0x00, 0x02, 0x1F, 0x00, 0x00, 0x00
 	};
 
 	/* note: no block descriptor support */
-	static unsigned char mode_page_01[19] = {
+	static const unsigned char mode_page_01[19] = {
 		0x00, 0x0F, 0x00, 0x0, 0x0, 0x0, 0x00,
 		0x01, 0x0A,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
@@ -1593,7 +1584,7 @@ static int sddr09_transport(struct scsi_cmnd *srb, struct us_data *us)
 	}
 
 	if (srb->cmnd[0] == READ_CAPACITY) {
-		struct nand_flash_dev *cardinfo;
+		const struct nand_flash_dev *cardinfo;
 
 		sddr09_get_wp(us, info);	/* read WP bit */
 
@@ -1710,11 +1701,9 @@ static int sddr09_transport(struct scsi_cmnd *srb, struct us_data *us)
 	srb->cmnd[1] = LUNBITS;
 
 	ptr[0] = 0;
-	size = sizeof(ptr);
-	for (i = 0; i < 12; i++) {
-		len = strlen(ptr);
-		scnprintf(ptr+len, size-len, "%02X ", srb->cmnd[i]);
-	}
+	for (i=0; i<12; i++)
+		sprintf(ptr+strlen(ptr), "%02X ", srb->cmnd[i]);
+
 	usb_stor_dbg(us, "Send control for command %s\n", ptr);
 
 	result = sddr09_send_scsi_command(us, srb->cmnd, 12);
@@ -1741,7 +1730,7 @@ static int sddr09_transport(struct scsi_cmnd *srb, struct us_data *us)
 
 		return (result == USB_STOR_XFER_GOOD ?
 			USB_STOR_TRANSPORT_GOOD : USB_STOR_TRANSPORT_ERROR);
-	}
+	} 
 
 	return USB_STOR_TRANSPORT_GOOD;
 }

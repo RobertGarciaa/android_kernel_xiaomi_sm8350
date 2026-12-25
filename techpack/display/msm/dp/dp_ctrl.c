@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- * Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/types.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <drm/drm_fixed.h>
+#include <linux/version.h>
 
 #include "dp_ctrl.h"
 #include "dp_debug.h"
 #include "sde_dbg.h"
-#include "dp_pll.h"
 
 #define DP_MST_DEBUG(fmt, ...) DP_DEBUG(fmt, ##__VA_ARGS__)
 
@@ -165,10 +165,15 @@ trigger_idle:
  * configuration, output format and sink/panel timing information.
  */
 static void dp_ctrl_configure_source_link_params(struct dp_ctrl_private *ctrl,
-		bool enable, bool skip_op)
+		bool enable)
 {
-	if (skip_op) {
-		DP_DEBUG("configuring source link params skipped\n");
+	if (!ctrl->power->clk_status(ctrl->power, DP_LINK_PM)) {
+		DP_WARN("DP link clocks are off\n");
+		return;
+	}
+
+	if (!ctrl->power->clk_status(ctrl->power, DP_CORE_PM)) {
+		DP_WARN("DP core clocks are off\n");
 		return;
 	}
 
@@ -205,12 +210,12 @@ static int dp_ctrl_update_sink_vx_px(struct dp_ctrl_private *ctrl)
 	u8 size = min_t(u8, sizeof(buf), ctrl->link->link_params.lane_count);
 	u32 max_level_reached = 0;
 
-	if (v_level == DP_LINK_VOLTAGE_MAX) {
+	if (v_level == ctrl->link->phy_params.max_v_level) {
 		DP_DEBUG("max voltage swing level reached %d\n", v_level);
 		max_level_reached |= DP_TRAIN_MAX_SWING_REACHED;
 	}
 
-	if (p_level == DP_LINK_PRE_EMPHASIS_MAX) {
+	if (p_level == ctrl->link->phy_params.max_p_level) {
 		DP_DEBUG("max pre-emphasis level reached %d\n", p_level);
 		max_level_reached |= DP_TRAIN_MAX_PRE_EMPHASIS_REACHED;
 	}
@@ -369,7 +374,11 @@ static int dp_ctrl_link_training_1(struct dp_ctrl_private *ctrl)
 		if (ret)
 			break;
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+		drm_dp_link_train_clock_recovery_delay(ctrl->aux->drm_aux, ctrl->panel->dpcd);
+#else
 		drm_dp_link_train_clock_recovery_delay(ctrl->panel->dpcd);
+#endif
 
 		ret = dp_ctrl_read_link_status(ctrl, link_status);
 		if (ret)
@@ -381,8 +390,8 @@ static int dp_ctrl_link_training_1(struct dp_ctrl_private *ctrl)
 		else
 			break;
 
-		if (ctrl->link->phy_params.v_level == DP_LINK_VOLTAGE_MAX) {
-			pr_err_ratelimited("max v_level reached\n");
+		if (ctrl->link->phy_params.v_level == ctrl->link->phy_params.max_v_level) {
+			DP_ERR_RATELIMITED_V("max v_level reached\n");
 			break;
 		}
 
@@ -454,7 +463,11 @@ static int dp_ctrl_link_rate_down_shift(struct dp_ctrl_private *ctrl)
 static void dp_ctrl_clear_training_pattern(struct dp_ctrl_private *ctrl)
 {
 	dp_ctrl_update_sink_pattern(ctrl, 0);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+	drm_dp_link_train_channel_eq_delay(ctrl->aux->drm_aux, ctrl->panel->dpcd);
+#else
 	drm_dp_link_train_channel_eq_delay(ctrl->panel->dpcd);
+#endif
 }
 
 static int dp_ctrl_link_training_2(struct dp_ctrl_private *ctrl)
@@ -500,7 +513,11 @@ static int dp_ctrl_link_training_2(struct dp_ctrl_private *ctrl)
 		if (ret)
 			break;
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+		drm_dp_link_train_channel_eq_delay(ctrl->aux->drm_aux, ctrl->panel->dpcd);
+#else
 		drm_dp_link_train_channel_eq_delay(ctrl->panel->dpcd);
+#endif
 
 		ret = dp_ctrl_read_link_status(ctrl, link_status);
 		if (ret)
@@ -538,7 +555,7 @@ skip_training:
 	return ret;
 }
 
-static int dp_ctrl_link_train(struct dp_ctrl_private *ctrl, bool skip_op)
+static int dp_ctrl_link_train(struct dp_ctrl_private *ctrl)
 {
 	int ret = 0;
 	u8 const encoding = 0x1, downspread = 0x00;
@@ -552,12 +569,7 @@ static int dp_ctrl_link_train(struct dp_ctrl_private *ctrl, bool skip_op)
 		ctrl->link->link_params.bw_code);
 	link_info.capabilities = ctrl->panel->link_info.capabilities;
 
-	if (skip_op) {
-		DP_DEBUG("link training skipped\n");
-		return 0;
-	}
-
-	ret = drm_dp_link_configure(ctrl->aux->drm_aux, &link_info);
+	ret = dp_link_configure(ctrl->aux->drm_aux, &link_info);
 	if (ret)
 		goto end;
 
@@ -574,6 +586,9 @@ static int dp_ctrl_link_train(struct dp_ctrl_private *ctrl, bool skip_op)
 		ret = -EINVAL;
 		goto end;
 	}
+
+	/* disable FEC before link training */
+	ctrl->catalog->fec_config(ctrl->catalog, false);
 
 	ret = dp_ctrl_link_training_1(ctrl);
 	if (ret) {
@@ -602,7 +617,7 @@ end:
 	return ret;
 }
 
-static int dp_ctrl_setup_main_link(struct dp_ctrl_private *ctrl, bool skip_op)
+static int dp_ctrl_setup_main_link(struct dp_ctrl_private *ctrl)
 {
 	int ret = 0;
 
@@ -614,15 +629,13 @@ static int dp_ctrl_setup_main_link(struct dp_ctrl_private *ctrl, bool skip_op)
 	 * transitioned to PUSH_IDLE. In order to start transmitting a link
 	 * training pattern, we have to first to a DP software reset.
 	 */
-
-	if (!skip_op)
-		ctrl->catalog->reset(ctrl->catalog);
+	ctrl->catalog->reset(ctrl->catalog);
 
 	if (ctrl->fec_mode)
 		drm_dp_dpcd_writeb(ctrl->aux->drm_aux, DP_FEC_CONFIGURATION,
 				0x01);
 
-	ret = dp_ctrl_link_train(ctrl, skip_op);
+	ret = dp_ctrl_link_train(ctrl);
 
 end:
 	return ret;
@@ -633,14 +646,9 @@ static void dp_ctrl_set_clock_rate(struct dp_ctrl_private *ctrl,
 {
 	u32 num = ctrl->parser->mp[clk_type].num_clk;
 	struct dss_clk *cfg = ctrl->parser->mp[clk_type].clk_config;
-	struct dp_catalog *catalog;
 
-	catalog = container_of(ctrl->catalog, struct dp_catalog, ctrl);
-
-	if (catalog->hpd.is_edp) {
-		/* convert to HZ for byte2 ops */
-		rate *= 1000;
-	}
+	/* convert to HZ for byte2 ops */
+	rate *= ctrl->pll->clk_factor;
 
 	while (num && strcmp(cfg->clk_name, name)) {
 		num--;
@@ -663,7 +671,7 @@ static int dp_ctrl_enable_link_clock(struct dp_ctrl_private *ctrl)
 
 	DP_DEBUG("rate=%d\n", rate);
 
-	dp_ctrl_set_clock_rate(ctrl, "link_clk", type, rate);
+	dp_ctrl_set_clock_rate(ctrl, "link_clk_src", type, rate);
 
 	if (ctrl->pll->pll_cfg) {
 		ret = ctrl->pll->pll_cfg(ctrl->pll, rate);
@@ -692,7 +700,7 @@ static int dp_ctrl_enable_link_clock(struct dp_ctrl_private *ctrl)
 
 static void dp_ctrl_disable_link_clock(struct dp_ctrl_private *ctrl)
 {
-	int rc;
+	int rc = 0;
 
 	ctrl->power->clk_enable(ctrl->power, DP_LINK_PM, false);
 	if (ctrl->pll->pll_unprepare) {
@@ -700,7 +708,6 @@ static void dp_ctrl_disable_link_clock(struct dp_ctrl_private *ctrl)
 		if (rc < 0)
 			DP_ERR("pll unprepare failed\n");
 	}
-
 }
 
 static void dp_ctrl_select_training_pattern(struct dp_ctrl_private *ctrl,
@@ -732,7 +739,7 @@ end:
 	ctrl->training_2_pattern = pattern;
 }
 
-static int dp_ctrl_link_setup(struct dp_ctrl_private *ctrl, bool shallow, bool skip_op)
+static int dp_ctrl_link_setup(struct dp_ctrl_private *ctrl, bool shallow)
 {
 	int rc = -EINVAL;
 	bool downgrade = false;
@@ -758,7 +765,7 @@ static int dp_ctrl_link_setup(struct dp_ctrl_private *ctrl, bool shallow, bool s
 			ctrl->link->link_params.lane_count,
 			ctrl->orientation);
 
-		dp_ctrl_configure_source_link_params(ctrl, true, skip_op);
+		dp_ctrl_configure_source_link_params(ctrl, true);
 
 		if (!(--link_train_max_retries % 10)) {
 			struct dp_link_params *link = &ctrl->link->link_params;
@@ -770,7 +777,7 @@ static int dp_ctrl_link_setup(struct dp_ctrl_private *ctrl, bool shallow, bool s
 
 		dp_ctrl_select_training_pattern(ctrl, downgrade);
 
-		rc = dp_ctrl_setup_main_link(ctrl, skip_op);
+		rc = dp_ctrl_setup_main_link(ctrl);
 		if (!rc)
 			break;
 
@@ -791,10 +798,12 @@ static int dp_ctrl_link_setup(struct dp_ctrl_private *ctrl, bool shallow, bool s
 			break;
 		}
 
-		if (rc != -EAGAIN)
+		if (rc != -EAGAIN) {
 			dp_ctrl_link_rate_down_shift(ctrl);
+			ctrl->panel->init(ctrl->panel);
+		}
 
-		dp_ctrl_configure_source_link_params(ctrl, false, skip_op);
+		dp_ctrl_configure_source_link_params(ctrl, false);
 		dp_ctrl_disable_link_clock(ctrl);
 
 		/* hw recommended delays before retrying link training */
@@ -820,10 +829,10 @@ static int dp_ctrl_enable_stream_clocks(struct dp_ctrl_private *ctrl,
 
 	if (dp_panel->stream_id == DP_STREAM_0) {
 		clk_type = DP_STREAM0_PM;
-		strlcpy(clk_name, "strm0_pixel_clk", 32);
+		strscpy(clk_name, "strm0_pixel_clk", 32);
 	} else if (dp_panel->stream_id == DP_STREAM_1) {
 		clk_type = DP_STREAM1_PM;
-		strlcpy(clk_name, "strm1_pixel_clk", 32);
+		strscpy(clk_name, "strm1_pixel_clk", 32);
 	} else {
 		DP_ERR("Invalid stream:%d for clk enable\n",
 				dp_panel->stream_id);
@@ -864,7 +873,7 @@ static int dp_ctrl_disable_stream_clocks(struct dp_ctrl_private *ctrl,
 	}
 	return ret;
 }
-static int dp_ctrl_host_init(struct dp_ctrl *dp_ctrl, bool flip, bool reset, bool skip_op)
+static int dp_ctrl_host_init(struct dp_ctrl *dp_ctrl, bool flip, bool reset)
 {
 	struct dp_ctrl_private *ctrl;
 	struct dp_catalog_ctrl *catalog;
@@ -879,7 +888,7 @@ static int dp_ctrl_host_init(struct dp_ctrl *dp_ctrl, bool flip, bool reset, boo
 	ctrl->orientation = flip;
 	catalog = ctrl->catalog;
 
-	if (reset && !skip_op) {
+	if (reset) {
 		catalog->usb_reset(ctrl->catalog, flip);
 		catalog->phy_reset(ctrl->catalog);
 	}
@@ -918,7 +927,62 @@ static void dp_ctrl_send_video(struct dp_ctrl_private *ctrl)
 	ctrl->catalog->state_ctrl(ctrl->catalog, ST_SEND_VIDEO);
 }
 
-static int dp_ctrl_link_maintenance(struct dp_ctrl *dp_ctrl, bool skip_op)
+static void dp_ctrl_fec_setup(struct dp_ctrl_private *ctrl)
+{
+	u8 fec_sts = 0;
+	int i, max_retries = 3;
+	bool fec_en_detected = false;
+
+	if (!ctrl->fec_mode)
+		return;
+
+	/* FEC should be set only for the first stream */
+	if (ctrl->stream_count > 1)
+		return;
+
+	/* Need to try to enable multiple times due to BS symbols collisions */
+	for (i = 0; i < max_retries; i++) {
+		ctrl->catalog->fec_config(ctrl->catalog, ctrl->fec_mode);
+
+		/* wait for controller to start fec sequence */
+		usleep_range(900, 1000);
+
+		/* read back FEC status and check if it is enabled */
+		drm_dp_dpcd_readb(ctrl->aux->drm_aux, DP_FEC_STATUS, &fec_sts);
+		if (fec_sts & DP_FEC_DECODE_EN_DETECTED) {
+			fec_en_detected = true;
+			break;
+		}
+	}
+
+	SDE_EVT32_EXTERNAL(i, fec_en_detected);
+	DP_DEBUG("retries %d, fec_en_detected %d\n", i, fec_en_detected);
+
+	if (!fec_en_detected)
+		DP_WARN("failed to enable sink fec\n");
+}
+
+static int dp_ctrl_mst_send_act(struct dp_ctrl_private *ctrl)
+{
+	bool act_complete;
+
+	if (!ctrl->mst_mode)
+		return 0;
+
+	ctrl->catalog->trigger_act(ctrl->catalog);
+	msleep(20); /* needs 1 frame time */
+
+	ctrl->catalog->read_act_complete_sts(ctrl->catalog, &act_complete);
+
+	if (!act_complete)
+		DP_ERR("mst act trigger complete failed\n");
+	else
+		DP_MST_DEBUG("mst ACT trigger complete SUCCESS\n");
+
+	return 0;
+}
+
+static int dp_ctrl_link_maintenance(struct dp_ctrl *dp_ctrl)
 {
 	int ret = 0;
 	struct dp_ctrl_private *ctrl;
@@ -943,7 +1007,7 @@ static int dp_ctrl_link_maintenance(struct dp_ctrl *dp_ctrl, bool skip_op)
 		goto end;
 
 	ctrl->aux->state |= DP_STATE_LINK_MAINTENANCE_STARTED;
-	ret = dp_ctrl_setup_main_link(ctrl, skip_op);
+	ret = dp_ctrl_setup_main_link(ctrl);
 	ctrl->aux->state &= ~DP_STATE_LINK_MAINTENANCE_STARTED;
 
 	if (ret) {
@@ -955,13 +1019,15 @@ static int dp_ctrl_link_maintenance(struct dp_ctrl *dp_ctrl, bool skip_op)
 
 	if (ctrl->stream_count) {
 		dp_ctrl_send_video(ctrl);
+		dp_ctrl_mst_send_act(ctrl);
 		dp_ctrl_wait4video_ready(ctrl);
+		dp_ctrl_fec_setup(ctrl);
 	}
 end:
 	return ret;
 }
 
-static void dp_ctrl_process_phy_test_request(struct dp_ctrl *dp_ctrl, bool skip_op)
+static void dp_ctrl_process_phy_test_request(struct dp_ctrl *dp_ctrl)
 {
 	int ret = 0;
 	struct dp_ctrl_private *ctrl;
@@ -990,14 +1056,14 @@ static void dp_ctrl_process_phy_test_request(struct dp_ctrl *dp_ctrl, bool skip_
 	ctrl->dp_ctrl.stream_off(&ctrl->dp_ctrl, ctrl->panel);
 	ctrl->dp_ctrl.off(&ctrl->dp_ctrl);
 
-	ctrl->aux->init(ctrl->aux, ctrl->parser->aux_cfg, skip_op);
+	ctrl->aux->init(ctrl->aux, ctrl->parser->aux_cfg);
 
 	ret = ctrl->dp_ctrl.on(&ctrl->dp_ctrl, ctrl->mst_mode,
-			ctrl->fec_mode, ctrl->dsc_mode, false, skip_op);
+			ctrl->fec_mode, ctrl->dsc_mode, false);
 	if (ret)
 		DP_ERR("failed to enable DP controller\n");
 
-	ctrl->dp_ctrl.stream_on(&ctrl->dp_ctrl, ctrl->panel, skip_op);
+	ctrl->dp_ctrl.stream_on(&ctrl->dp_ctrl, ctrl->panel);
 	DP_DEBUG("end\n");
 }
 
@@ -1019,29 +1085,24 @@ static void dp_ctrl_send_phy_test_pattern(struct dp_ctrl_private *ctrl)
 
 	switch (pattern_sent) {
 	case MR_LINK_TRAINING1:
-		if (pattern_requested ==
-				DP_TEST_PHY_PATTERN_D10_2_NO_SCRAMBLING)
+		if (pattern_requested == DP_PHY_TEST_PATTERN_D10_2)
 			success = true;
 		break;
 	case MR_LINK_SYMBOL_ERM:
-		if ((pattern_requested ==
-				DP_TEST_PHY_PATTERN_SYMBOL_ERR_MEASUREMENT_CNT)
-			|| (pattern_requested ==
-				DP_TEST_PHY_PATTERN_CP2520_PATTERN_1))
+		if ((pattern_requested == DP_PHY_TEST_PATTERN_ERROR_COUNT)
+			|| (pattern_requested == DP_PHY_TEST_PATTERN_CP2520))
 			success = true;
 		break;
 	case MR_LINK_PRBS7:
-		if (pattern_requested == DP_TEST_PHY_PATTERN_PRBS7)
+		if (pattern_requested == DP_PHY_TEST_PATTERN_PRBS7)
 			success = true;
 		break;
 	case MR_LINK_CUSTOM80:
-		if (pattern_requested ==
-				DP_TEST_PHY_PATTERN_80_BIT_CUSTOM_PATTERN)
+		if (pattern_requested == DP_PHY_TEST_PATTERN_80BIT_CUSTOM)
 			success = true;
 		break;
 	case MR_LINK_TRAINING4:
-		if (pattern_requested ==
-				DP_TEST_PHY_PATTERN_CP2520_PATTERN_3)
+		if (pattern_requested == DP_PHY_TEST_PATTERN_CP2520_3)
 			success = true;
 		break;
 	default:
@@ -1063,14 +1124,14 @@ static void dp_ctrl_mst_calculate_rg(struct dp_ctrl_private *ctrl,
 	u64 lclk = 0;
 	u64 lanes = ctrl->link->link_params.lane_count;
 	u64 bpp = panel->pinfo.bpp;
-	u64 pbn = panel->pbn;
+	u64 pbn = panel->pinfo.pbn_no_overhead; // before dsc/fec overhead
 	u64 numerator, denominator, temp, temp1, temp2;
 	u32 x_int = 0, y_frac_enum = 0;
 	u64 target_strm_sym, ts_int_fixp, ts_frac_fixp, y_frac_enum_fixp;
 
 	lclk = drm_dp_bw_code_to_link_rate(ctrl->link->link_params.bw_code);
-	if (panel->pinfo.comp_info.comp_ratio > 1)
-		bpp = DSC_BPP(panel->pinfo.comp_info.dsc_info.config);
+	if (panel->pinfo.comp_info.enabled)
+		bpp = panel->pinfo.comp_info.tgt_bpp;
 
 	/* min_slot_cnt */
 	numerator = pclk * bpp * 64 * 1000;
@@ -1147,26 +1208,6 @@ static void dp_ctrl_mst_calculate_rg(struct dp_ctrl_private *ctrl,
 	DP_DEBUG("x_int: %d, y_frac_enum: %d\n", x_int, y_frac_enum);
 }
 
-static int dp_ctrl_mst_send_act(struct dp_ctrl_private *ctrl)
-{
-	bool act_complete;
-
-	if (!ctrl->mst_mode)
-		return 0;
-
-	ctrl->catalog->trigger_act(ctrl->catalog);
-	msleep(20); /* needs 1 frame time */
-
-	ctrl->catalog->read_act_complete_sts(ctrl->catalog, &act_complete);
-
-	if (!act_complete)
-		DP_ERR("mst act trigger complete failed\n");
-	else
-		DP_MST_DEBUG("mst ACT trigger complete SUCCESS\n");
-
-	return 0;
-}
-
 static void dp_ctrl_mst_stream_setup(struct dp_ctrl_private *ctrl,
 		struct dp_panel *panel)
 {
@@ -1201,46 +1242,31 @@ static void dp_ctrl_mst_stream_setup(struct dp_ctrl_private *ctrl,
 			lanes, bw_code, x_int, y_frac_enum);
 }
 
-static void dp_ctrl_fec_dsc_setup(struct dp_ctrl_private *ctrl)
+static void dp_ctrl_dsc_setup(struct dp_ctrl_private *ctrl, struct dp_panel *panel)
 {
-	u8 fec_sts = 0;
 	int rlen;
 	u32 dsc_enable;
-	int i, max_retries = 3;
-	bool fec_en_detected = false;
+	struct dp_panel_info *pinfo = &panel->pinfo;
 
 	if (!ctrl->fec_mode)
 		return;
 
-	/* Need to try to enable multiple times due to BS symbols collisions */
-	for (i = 0; i < max_retries; i++) {
-		ctrl->catalog->fec_config(ctrl->catalog, ctrl->fec_mode);
+	/* Set DP_DSC_ENABLE DPCD register if compression is enabled for SST monitor.
+	 * Set DP_DSC_ENABLE DPCD register if compression is enabled for
+	 * atleast 1 of the MST monitor.
+	 */
+	dsc_enable = (pinfo->comp_info.enabled == true) ? 1 : 0;
 
-		/* wait for controller to start fec sequence */
-		usleep_range(900, 1000);
+	if (ctrl->mst_mode && (panel->stream_id == DP_STREAM_1) && !dsc_enable)
+		return;
 
-		/* read back FEC status and check if it is enabled */
-		drm_dp_dpcd_readb(ctrl->aux->drm_aux, DP_FEC_STATUS, &fec_sts);
-		if (fec_sts & DP_FEC_DECODE_EN_DETECTED) {
-			fec_en_detected = true;
-			break;
-		}
-	}
-
-	SDE_EVT32_EXTERNAL(i, fec_en_detected);
-	DP_DEBUG("retries %d, fec_en_detected %d\n", i, fec_en_detected);
-
-	if (!fec_en_detected)
-		DP_WARN("failed to enable sink fec\n");
-
-	dsc_enable = ctrl->dsc_mode ? 1 : 0;
 	rlen = drm_dp_dpcd_writeb(ctrl->aux->drm_aux, DP_DSC_ENABLE,
 			dsc_enable);
 	if (rlen < 1)
 		DP_WARN("failed to enable sink dsc\n");
 }
 
-static int dp_ctrl_stream_on(struct dp_ctrl *dp_ctrl, struct dp_panel *panel, bool skip_op)
+static int dp_ctrl_stream_on(struct dp_ctrl *dp_ctrl, struct dp_panel *panel)
 {
 	int rc = 0;
 	bool link_ready = false;
@@ -1262,12 +1288,10 @@ static int dp_ctrl_stream_on(struct dp_ctrl *dp_ctrl, struct dp_panel *panel, bo
 		return rc;
 	}
 
-	/*Skip panel config when cont. splash is enabled*/
-	if (!skip_op) {
-		rc = panel->hw_cfg(panel, true);
-		if (rc)
-			return rc;
-	}
+	panel->pclk_on = true;
+	rc = panel->hw_cfg(panel, true);
+	if (rc)
+		return rc;
 
 	if (ctrl->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN) {
 		dp_ctrl_send_phy_test_pattern(ctrl);
@@ -1288,7 +1312,15 @@ static int dp_ctrl_stream_on(struct dp_ctrl *dp_ctrl, struct dp_panel *panel, bo
 	DP_DEBUG("mainlink %s\n", link_ready ? "READY" : "NOT READY");
 
 	/* wait for link training completion before fec config as per spec */
-	dp_ctrl_fec_dsc_setup(ctrl);
+	dp_ctrl_fec_setup(ctrl);
+	dp_ctrl_dsc_setup(ctrl, panel);
+
+	/*
+	 * Enabling TEST SINK CRC is causing blank screen on some monitors. This change is
+	 * required only for internal testing, hence disabling for commercial use. To be enabled
+	 * by dev team as required.
+	 * panel->sink_crc_enable(panel, true);
+	 */
 
 	return rc;
 }
@@ -1353,12 +1385,13 @@ static void dp_ctrl_stream_off(struct dp_ctrl *dp_ctrl, struct dp_panel *panel)
 
 	panel->hw_cfg(panel, false);
 
+	panel->pclk_on = false;
 	dp_ctrl_disable_stream_clocks(ctrl, panel);
 	ctrl->stream_count--;
 }
 
 static int dp_ctrl_on(struct dp_ctrl *dp_ctrl, bool mst_mode,
-		bool fec_mode, bool dsc_mode, bool shallow, bool skip_op)
+		bool fec_mode, bool dsc_mode, bool shallow)
 {
 	int rc = 0;
 	struct dp_ctrl_private *ctrl;
@@ -1404,13 +1437,9 @@ static int dp_ctrl_on(struct dp_ctrl *dp_ctrl, bool mst_mode,
 	ctrl->initial_lane_count = ctrl->link->link_params.lane_count;
 	ctrl->initial_bw_code = ctrl->link->link_params.bw_code;
 
-	rc = dp_ctrl_link_setup(ctrl, shallow, skip_op);
+	rc = dp_ctrl_link_setup(ctrl, shallow);
 	if (!rc)
 		ctrl->power_on = true;
-
-	/*enable stream clocks when cont. splash is enabled*/
-	if (skip_op)
-		dp_ctrl_enable_stream_clocks(ctrl, ctrl->panel);
 end:
 	return rc;
 }
@@ -1418,7 +1447,6 @@ end:
 static void dp_ctrl_off(struct dp_ctrl *dp_ctrl)
 {
 	struct dp_ctrl_private *ctrl;
-	bool skip_op = false;
 
 	if (!dp_ctrl)
 		return;
@@ -1429,8 +1457,8 @@ static void dp_ctrl_off(struct dp_ctrl *dp_ctrl)
 		return;
 
 	ctrl->catalog->fec_config(ctrl->catalog, false);
-	dp_ctrl_configure_source_link_params(ctrl, false, skip_op);
-	ctrl->catalog->reset(ctrl->catalog);
+	dp_ctrl_configure_source_link_params(ctrl, false);
+	dp_ctrl_state_ctrl(ctrl, 0);
 
 	/* Make sure DP is disabled before clk disable */
 	wmb();
@@ -1466,14 +1494,14 @@ static void dp_ctrl_isr(struct dp_ctrl *dp_ctrl)
 {
 	struct dp_ctrl_private *ctrl;
 
-	SDE_EVT32_EXTERNAL(SDE_EVTLOG_FUNC_ENTRY);
 	if (!dp_ctrl)
 		return;
 
 	ctrl = container_of(dp_ctrl, struct dp_ctrl_private, dp_ctrl);
 
 	ctrl->catalog->get_interrupt(ctrl->catalog);
-	SDE_EVT32_EXTERNAL(ctrl->catalog->isr);
+	SDE_EVT32_EXTERNAL(ctrl->catalog->isr, ctrl->catalog->isr3, ctrl->catalog->isr5,
+			ctrl->catalog->isr6);
 
 	if (ctrl->catalog->isr & DP_CTRL_INTR_READY_FOR_VIDEO)
 		dp_ctrl_video_ready(ctrl);
@@ -1486,7 +1514,6 @@ static void dp_ctrl_isr(struct dp_ctrl *dp_ctrl)
 
 	if (ctrl->catalog->isr5 & DP_CTRL_INTR_MST_DP1_VCPF_SENT)
 		dp_ctrl_idle_patterns_sent(ctrl);
-	SDE_EVT32_EXTERNAL(SDE_EVTLOG_FUNC_EXIT);
 }
 
 void dp_ctrl_set_sim_mode(struct dp_ctrl *dp_ctrl, bool en)
@@ -1499,6 +1526,30 @@ void dp_ctrl_set_sim_mode(struct dp_ctrl *dp_ctrl, bool en)
 	ctrl = container_of(dp_ctrl, struct dp_ctrl_private, dp_ctrl);
 	ctrl->sim_mode = en;
 	DP_INFO("sim_mode=%d\n", ctrl->sim_mode);
+}
+
+int dp_ctrl_setup_misr(struct dp_ctrl *dp_ctrl)
+{
+	struct dp_ctrl_private *ctrl;
+
+	if (!dp_ctrl)
+		return -EINVAL;
+
+	ctrl = container_of(dp_ctrl, struct dp_ctrl_private, dp_ctrl);
+
+	return ctrl->catalog->setup_misr(ctrl->catalog);
+}
+
+int dp_ctrl_read_misr(struct dp_ctrl *dp_ctrl, struct dp_misr40_data *data)
+{
+	struct dp_ctrl_private *ctrl;
+
+	if (!dp_ctrl)
+		return -EINVAL;
+
+	ctrl = container_of(dp_ctrl, struct dp_ctrl_private, dp_ctrl);
+
+	return ctrl->catalog->read_misr(ctrl->catalog, data);
 }
 
 struct dp_ctrl *dp_ctrl_get(struct dp_ctrl_in *in)
@@ -1551,6 +1602,8 @@ struct dp_ctrl *dp_ctrl_get(struct dp_ctrl_in *in)
 	dp_ctrl->stream_pre_off = dp_ctrl_stream_pre_off;
 	dp_ctrl->set_mst_channel_info = dp_ctrl_set_mst_channel_info;
 	dp_ctrl->set_sim_mode = dp_ctrl_set_sim_mode;
+	dp_ctrl->setup_misr = dp_ctrl_setup_misr;
+	dp_ctrl->read_misr = dp_ctrl_read_misr;
 
 	return dp_ctrl;
 error:

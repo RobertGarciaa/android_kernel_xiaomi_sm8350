@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2008-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include "kgsl_device.h"
@@ -84,6 +85,8 @@ static const struct kgsl_ioctl kgsl_ioctl_funcs[] = {
 			NULL),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_GPU_SPARSE_COMMAND,
 			NULL),
+	KGSL_IOCTL_FUNC(IOCTL_KGSL_GPUMEM_BIND_RANGES,
+			kgsl_ioctl_gpumem_bind_ranges),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_GPU_AUX_COMMAND,
 			kgsl_ioctl_gpu_aux_command),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_TIMELINE_CREATE,
@@ -98,6 +101,10 @@ static const struct kgsl_ioctl kgsl_ioctl_funcs[] = {
 			kgsl_ioctl_timeline_signal),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_TIMELINE_DESTROY,
 			kgsl_ioctl_timeline_destroy),
+	KGSL_IOCTL_FUNC(IOCTL_KGSL_GET_FAULT_REPORT,
+			kgsl_ioctl_get_fault_report),
+	KGSL_IOCTL_FUNC(IOCTL_KGSL_RECURRING_COMMAND,
+			kgsl_ioctl_recurring_command),
 };
 
 long kgsl_ioctl_copy_in(unsigned int kernel_cmd, unsigned int user_cmd,
@@ -177,10 +184,10 @@ long kgsl_ioctl(struct file *filep, unsigned int cmd, unsigned long arg)
 	 */
 
 	if (ret == -ENOIOCTLCMD) {
-		if (is_compat_task() && device->ftbl->compat_ioctl != NULL)
+		if (is_compat_task())
 			return device->ftbl->compat_ioctl(dev_priv, cmd, arg);
-		else if (device->ftbl->ioctl != NULL)
-			return device->ftbl->ioctl(dev_priv, cmd, arg);
+
+		return device->ftbl->ioctl(dev_priv, cmd, arg);
 	}
 
 	return ret;

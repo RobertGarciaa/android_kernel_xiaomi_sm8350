@@ -6,6 +6,7 @@
 #define pr_fmt(fmt) "arm-memlat-mon: " fmt
 
 #include <linux/kernel.h>
+#include <linux/of_platform.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -21,6 +22,10 @@
 #include <linux/cpu_pm.h>
 #include <linux/cpu.h>
 #include <linux/of_fdt.h>
+#include <linux/cpu_pm.h>
+#include <soc/qcom/of_common.h>
+#include <soc/qcom/qcom_llcc_pmu.h>
+
 #include "governor.h"
 #include "governor_memlat.h"
 #include <linux/perf_event.h>
@@ -207,14 +212,16 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
 			cpu_grp->read_event_cpu = -1;
 		}
 
+		cpu_data->freq = common_evs[CYC_IDX].last_delta / delta;
+
 		if (!common_evs[STALL_IDX].pevent)
 			common_evs[STALL_IDX].last_delta =
 				common_evs[CYC_IDX].last_delta;
-
-		cpu_data->freq = common_evs[CYC_IDX].last_delta / delta;
-		cpu_data->stall_pct = mult_frac(100,
-				common_evs[STALL_IDX].last_delta,
-				common_evs[CYC_IDX].last_delta);
+		else
+			cpu_data->stall_pct = common_evs[CYC_IDX].last_delta ?
+				mult_frac(100, common_evs[STALL_IDX].last_delta,
+					  common_evs[CYC_IDX].last_delta) :
+				common_evs[STALL_IDX].last_delta;
 	}
 
 	for (i = 0; i < cpu_grp->num_mons; i++) {
@@ -307,6 +314,22 @@ static int set_event(struct event_data *ev, int cpu, unsigned int event_id,
 
 	if (!event_id)
 		return 0;
+
+	attr->type = PERF_TYPE_RAW;
+	/*
+	 * The LLCC read-miss event (used by the llcc-ddr and ddr-latfloor
+	 * monitors) belongs to the LLCC PMU, not the CPU PMU. Opened as a
+	 * raw CPU event it is accepted but never counts, so those monitors
+	 * see no misses and never vote DDR up.
+	 */
+	if (event_id == QCOM_LLCC_PMU_RD_EV) {
+		u32 type = PERF_TYPE_RAW;
+
+		if (!qcom_llcc_pmu_hw_type(&type) && type != PERF_TYPE_RAW)
+			attr->type = type;
+		else
+			pr_warn_once("memlat: LLCC PMU not available, LLCC miss event won't count\n");
+	}
 
 	attr->config = event_id;
 	pevent = perf_event_create_kernel_counter(attr, cpu, NULL, NULL, NULL);
@@ -428,6 +451,8 @@ exit:
 	return ret;
 }
 
+static int memlat_hp_state;
+
 #ifdef CONFIG_HOTPLUG_CPU
 static int memlat_hp_restart_events(unsigned int cpu, bool cpu_up)
 {
@@ -531,12 +556,13 @@ static int memlat_event_cpu_hp_init(void)
 				"MEMLAT_EVENT",
 				memlat_event_hotplug_coming_up,
 				memlat_event_hotplug_going_down);
-	if (ret < 0)
+	if (ret < 0) {
 		pr_err("memlat: failed to register CPU hotplug notifier: %d\n",
 									ret);
-	else
-		ret = 0;
-	return ret;
+		return ret;
+	}
+	memlat_hp_state = ret;
+	return 0;
 }
 #else
 static int memlat_event_cpu_hp_init(void) { return 0; }
@@ -544,23 +570,21 @@ static int memlat_event_cpu_hp_init(void) { return 0; }
 static int memlat_idle_notif(struct notifier_block *nb, unsigned long action,
 							void *data)
 {
-	int ret = NOTIFY_OK;
 	int cpu = smp_processor_id();
 
+	/* An error returned here would abort the idle entry. */
 	switch (action) {
-	case IDLE_START:
+	case CPU_PM_ENTER:
 		__this_cpu_write(cpu_is_idle, true);
-		if (per_cpu(cpu_is_hp, cpu))
-			goto idle_exit;
-		else
-			ret = memlat_idle_read_events(cpu);
+		if (!per_cpu(cpu_is_hp, cpu))
+			memlat_idle_read_events(cpu);
 		break;
-	case IDLE_END:
+	case CPU_PM_ENTER_FAILED:
+	case CPU_PM_EXIT:
 		__this_cpu_write(cpu_is_idle, false);
 		break;
 	}
-idle_exit:
-	return ret;
+	return NOTIFY_OK;
 }
 static struct notifier_block memlat_event_idle_nb = {
 	.notifier_call = memlat_idle_notif,
@@ -584,18 +608,18 @@ static int start_hwmon(struct memlat_hwmon *hw)
 	if (should_init_cpu_grp) {
 		mutex_lock(&notify_lock);
 		if (!hp_idle_register_cnt) {
-			get_online_cpus();
+			cpus_read_lock();
 			for_each_cpu(cpu, cpu_possible_mask) {
 				if (!cpumask_test_cpu(cpu, cpu_online_mask))
 					per_cpu(cpu_is_hp, cpu) = true;
 			}
 			ret = memlat_event_cpu_hp_init();
-			put_online_cpus();
+			cpus_read_unlock();
 			if (ret < 0) {
 				mutex_unlock(&notify_lock);
 				goto unlock_out;
 			}
-			idle_notifier_register(&memlat_event_idle_nb);
+			cpu_pm_register_notifier(&memlat_event_idle_nb);
 		}
 		hp_idle_register_cnt++;
 		mutex_unlock(&notify_lock);
@@ -689,8 +713,10 @@ static void stop_hwmon(struct memlat_hwmon *hw)
 	mutex_unlock(&cpu_grp->mons_lock);
 	mutex_lock(&notify_lock);
 	if (!hp_idle_register_cnt) {
-		cpuhp_remove_state_nocalls(CPUHP_AP_ONLINE_DYN);
-		idle_notifier_unregister(&memlat_event_idle_nb);
+		if (memlat_hp_state > 0)
+			cpuhp_remove_state_nocalls(memlat_hp_state);
+		memlat_hp_state = 0;
+		cpu_pm_unregister_notifier(&memlat_event_idle_nb);
 		for_each_cpu(cpu, cpu_possible_mask) {
 			per_cpu(cpu_is_hp, cpu) = false;
 			per_cpu(cpu_is_idle, cpu) = false;

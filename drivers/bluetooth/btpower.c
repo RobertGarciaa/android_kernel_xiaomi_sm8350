@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 /*
@@ -158,6 +159,12 @@ static struct bt_power bt_vreg_info_qca_auto = {
 	.num_vregs = 6,
 };
 
+// Regulator structure for QCC5100 BT SoC series
+static struct bt_power_vreg_data bt_vreg_info_qcc5xxx[] = {
+	{NULL, "qcom,bt-vdd-pa", 1700000, 1900000, 0, false, false,
+			{BT_VDD_PA_LDO, BT_VDD_PA_LDO_CURRENT}},
+};
+
 static struct bt_power bt_vreg_info_qca6174 = {
 	.compatible = "qcom,qca6174",
 	.vregs = bt_vregs_info_qca61x4_937x,
@@ -182,6 +189,12 @@ static struct bt_power bt_vreg_info_wcn6750 = {
 	.num_vregs = ARRAY_SIZE(bt_vregs_info_qca6xx0),
 };
 
+static struct bt_power bt_vreg_info_qcc5100 = {
+	.compatible = "qcom,qcc5100",
+	.vregs = bt_vreg_info_qcc5xxx,
+	.num_vregs = ARRAY_SIZE(bt_vreg_info_qcc5xxx),
+};
+
 static const struct of_device_id bt_power_match_table[] = {
 	{	.compatible = "qcom,qca6174", .data = &bt_vreg_info_qca6174},
 	{	.compatible = "qcom,wcn3990", .data = &bt_vreg_info_wcn399x},
@@ -189,6 +202,7 @@ static const struct of_device_id bt_power_match_table[] = {
 	{	.compatible = "qcom,qca6490", .data = &bt_vreg_info_qca6490},
 	{	.compatible = "qcom,wcn6750-bt", .data = &bt_vreg_info_wcn6750},
 	{	.compatible = "qcom,qca-auto-converged", .data = &bt_vreg_info_qca_auto},
+	{	.compatible = "qcom,qcc5100", .data = &bt_vreg_info_qcc5100},
 	{},
 };
 
@@ -328,7 +342,7 @@ static int bt_clk_enable(struct bt_power_clk_data *clk)
 		return -EINVAL;
 	/* Get the clock handle for vreg */
 	if (clk->is_enabled) {
-		pr_warning("%s: node: %p, clk->is_enabled:%d\n",
+		pr_err("%s: node: %p, clk->is_enabled:%d\n",
 			   __func__, clk->clk, clk->is_enabled);
 		return 0;
 	}
@@ -354,7 +368,7 @@ static int bt_clk_disable(struct bt_power_clk_data *clk)
 		return -EINVAL;
 	/* Get the clock handle for vreg */
 	if (!clk->is_enabled) {
-		pr_warning("%s: node: %p, clk->is_enabled:%d\n",
+		pr_err("%s: node: %p, clk->is_enabled:%d\n",
 			   __func__, clk->clk, clk->is_enabled);
 		return 0;
 	}
@@ -513,15 +527,11 @@ static int bt_configure_gpios(int on)
 		msleep(50);
 		/*  Check  if  SW_CTRL  is  asserted  */
 		if  (bt_sw_ctrl_gpio  >=  0)  {
-#ifndef CONFIG_ARCH_JLQ
 			rc  =  gpio_direction_input(bt_sw_ctrl_gpio);
 			if  (rc)  {
 				pr_err("%s:SWCTRL Dir Set Problem:%d\n",
 					__func__, rc);
-			}  else if  (!gpio_get_value(bt_sw_ctrl_gpio))  {
-#else
-			if  (!gpio_get_value(bt_sw_ctrl_gpio))  {
-#endif
+			}  else  if  (!gpio_get_value(bt_sw_ctrl_gpio))  {
 				/* SW_CTRL not asserted, assert debug GPIO */
 				if  (bt_debug_gpio  >=  0)
 					assert_dbg_gpio = 1;
@@ -565,11 +575,8 @@ static int bt_configure_gpios(int on)
 }
 
 static int bluetooth_power(int on)
-{
-	int rc = 0;
-
+{	int rc = 0;
 	pr_debug("%s: on: %d\n", __func__, on);
-
 	if (on == 1) {
 		rc = bt_power_vreg_set(BT_POWER_ENABLE);
 		if (rc < 0) {
@@ -690,7 +697,7 @@ static void bluetooth_power_rfkill_remove(struct platform_device *pdev)
 {
 	struct rfkill *rfkill;
 
-	pr_debug("%s\n", __func__);
+	pr_debug("bluetooth power rfkill remove function\n");
 
 	rfkill = platform_get_drvdata(pdev);
 	if (rfkill)
@@ -754,7 +761,7 @@ static int bt_dt_parse_clk_info(struct device *dev,
 	struct bt_power_clk_data *clk = NULL;
 	struct device_node *np = dev->of_node;
 
-	pr_debug("%s\n", __func__);
+	pr_debug("bt dt parse clk info\n");
 
 	*clk_data = NULL;
 	if (of_parse_phandle(np, "clocks", 0)) {
@@ -876,12 +883,11 @@ static void bt_power_vreg_put(void)
 }
 
 static int bt_disable_asd(void)
-{
-	int rc = 0;
+{	int rc = 0;
 	int i;
 	int num_vregs =  bt_power_pdata->num_vregs;
 	struct bt_power_vreg_data *vreg_info = NULL;
-	pr_warn("%s: Checking for ASD regulator\n", __func__);
+
 	for (i = 0; i < num_vregs; i++) {
 		vreg_info = &bt_power_pdata->vreg_info[i];
 		if (strnstr(vreg_info->name, "bt-vdd-asd", strlen(vreg_info->name))) {
@@ -898,11 +904,8 @@ static int bt_disable_asd(void)
 }
 
 static int bt_power_populate_dt_pinfo(struct platform_device *pdev)
-{
-	int rc;
-
-	pr_debug("%s\n", __func__);
-
+{	int rc;
+	pr_debug("bt power populate dt pinfo\n");
 	if (!bt_power_pdata)
 		return -ENOMEM;
 
@@ -956,12 +959,8 @@ static int bt_power_populate_dt_pinfo(struct platform_device *pdev)
 }
 
 static int bt_power_probe(struct platform_device *pdev)
-{
-	int ret = 0;
+{	int ret = 0;
 	int itr;
-
-	pr_debug("%s\n", __func__);
-
 	/* Fill whole array with -2 i.e NOT_AVAILABLE state by default
 	 * for any GPIO or Reg handle.
 	 */
@@ -1004,7 +1003,7 @@ static int bt_power_probe(struct platform_device *pdev)
 	btpdev = pdev;
 	if (btpower_get_tcs_table_info(pdev, bt_power_pdata) < 0)
 		pr_err("%s: Failed to get TCS table info\n", __func__);
-
+	pr_info("bt power probe exit\n");
 	return 0;
 
 free_pdata:
@@ -1012,21 +1011,18 @@ free_pdata:
 	return ret;
 }
 
-static int bt_power_remove(struct platform_device *pdev)
+static void bt_power_remove(struct platform_device *pdev)
 {
-	dev_dbg(&pdev->dev, "%s\n", __func__);
+	dev_dbg(&pdev->dev, "bt power remove\n");
 
 	bluetooth_power_rfkill_remove(pdev);
 	bt_power_vreg_put();
 
 	kfree(bt_power_pdata);
-
-	return 0;
 }
 
 int btpower_register_slimdev(struct device *dev)
-{
-	pr_debug("%s\n", __func__);
+{	pr_debug("btpower register slimdev\n");
 	if (!bt_power_pdata || (dev == NULL)) {
 		pr_err("%s: Failed to allocate memory\n", __func__);
 		return -EINVAL;
@@ -1034,14 +1030,14 @@ int btpower_register_slimdev(struct device *dev)
 	bt_power_pdata->slim_dev = dev;
 	return 0;
 }
-EXPORT_SYMBOL(btpower_register_slimdev);
+EXPORT_SYMBOL_GPL(btpower_register_slimdev);
 
 int btpower_get_chipset_version(void)
 {
-	pr_debug("%s\n", __func__);
+	pr_debug("btpower get chipset version\n");
 	return soc_id;
 }
-EXPORT_SYMBOL(btpower_get_chipset_version);
+EXPORT_SYMBOL_GPL(btpower_get_chipset_version);
 
 static void  set_pwr_srcs_status(struct bt_power_vreg_data *handle)
 {
@@ -1055,7 +1051,7 @@ static void  set_pwr_srcs_status(struct bt_power_vreg_data *handle)
 			(regulator_is_enabled(handle->reg))) {
 			ldo_vol = regulator_get_voltage(handle->reg);
 			PWR_SRC_STATUS_SET(ldo_index, ldo_vol);
-			pr_err("%s(%p) value(%d)\n", handle->name,
+			pr_err("%s(%d) value(%d)\n", handle->name,
 				handle, ldo_vol);
 		} else {
 			pr_err("%s:%s is_enabled: %d\n",
@@ -1146,7 +1142,6 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		/*  Check  if  SW_CTRL  is  asserted  */
 		pr_info("BT_CMD_CHECK_SW_CTRL\n");
 		if (bt_power_pdata->bt_gpio_sw_ctrl > 0) {
-#ifndef CONFIG_ARCH_JLQ
 			PWR_SRC_STATUS_SET(BT_SW_CTRL_GPIO,
 				DEFAULT_INVALID_VALUE);
 			ret  =  gpio_direction_input(
@@ -1156,9 +1151,7 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 					 __func__);
 				pr_err("%s:failed for SW_CTRL:%d\n",
 					__func__, ret);
-			} else
-#endif
-			{
+			} else {
 				PWR_SRC_STATUS_SET(BT_SW_CTRL_GPIO,
 					gpio_get_value(
 					bt_power_pdata->bt_gpio_sw_ctrl));
@@ -1231,7 +1224,7 @@ static int __init bluetooth_power_init(void)
 		goto chrdev_err;
 	}
 
-	bt_class = class_create(THIS_MODULE, "bt-dev");
+	bt_class = class_create("bt-dev");
 	if (IS_ERR(bt_class)) {
 		pr_err("%s: coudn't create class\n", __func__);
 		ret = -1;
@@ -1333,7 +1326,7 @@ static void __exit bluetooth_power_exit(void)
 	platform_driver_unregister(&bt_power_driver);
 }
 
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("MSM Bluetooth power control driver");
 
 module_init(bluetooth_power_init);

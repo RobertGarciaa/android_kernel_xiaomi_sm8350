@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #include <linux/irqdomain.h>
 #include <linux/delay.h>
@@ -17,7 +18,8 @@
 #include <linux/platform_device.h>
 #include <linux/wait.h>
 #include <linux/reboot.h>
-#include <linux/qcom_scm.h>
+#include <linux/panic_notifier.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <soc/qcom/minidump.h>
 #include <soc/qcom/watchdog.h>
 #include <linux/cpumask.h>
@@ -25,24 +27,16 @@
 #include <uapi/linux/sched/types.h>
 #include <linux/sched/clock.h>
 #include <linux/irq.h>
-#include <linux/syscore_ops.h>
 #include <linux/sort.h>
 #include <linux/kernel_stat.h>
-#include <linux/irq_cpustat.h>
 #include <linux/kallsyms.h>
 #include <linux/kdebug.h>
+#include <asm/hardirq.h>
+#include <linux/suspend.h>
+#include <linux/notifier.h>
+#include <linux/kmsg_dump.h>
 
 #define MASK_SIZE        32
-#define COMPARE_RET      -1
-
-typedef int (*compare_t) (const void *lhs, const void *rhs);
-
-#ifdef CONFIG_QCOM_INITIAL_LOGBUF
-#define BOOT_LOG_SIZE    SZ_512K
-char *boot_log_buf;
-unsigned int boot_log_buf_size;
-bool copy_early_boot_log = true;
-#endif
 
 static struct msm_watchdog_data *wdog_data;
 
@@ -57,269 +51,144 @@ static void qcom_wdt_dump_cpu_alive_mask(struct msm_watchdog_data *wdog_dd)
 }
 
 #ifdef CONFIG_QCOM_IRQ_STAT
-static int cmp_irq_info_fn(const void *a, const void *b)
+static void record_irq_count(void)
 {
-	struct qcom_irq_info *lhs = (struct qcom_irq_info *)a;
-	struct qcom_irq_info *rhs = (struct qcom_irq_info *)b;
-
-	if (lhs->total_count < rhs->total_count)
-		return 1;
-
-	if (lhs->total_count > rhs->total_count)
-		return COMPARE_RET;
-
-	return 0;
-}
-
-static void swap_irq_info_fn(void *a, void *b, int size)
-{
-	struct qcom_irq_info temp;
-	struct qcom_irq_info *lhs = (struct qcom_irq_info *)a;
-	struct qcom_irq_info *rhs = (struct qcom_irq_info *)b;
-
-	temp = *lhs;
-	*lhs = *rhs;
-	*rhs = temp;
-}
-
-static struct qcom_irq_info *search(struct qcom_irq_info *key,
-				    struct qcom_irq_info *base,
-				    size_t num, compare_t cmp)
-{
-	struct qcom_irq_info *pivot = NULL;
-	int result;
-
-	while (num > 0) {
-		pivot = base + (num >> 1);
-		result = cmp(key, pivot);
-
-		if (result == 0)
-			goto out;
-
-		if (result > 0) {
-			base = pivot + 1;
-			num--;
-		}
-
-		if (num)
-			num >>= 1;
-	}
-
-out:
-	if (pivot)
-		pr_debug("*pivot:%u key:%u\n",
-			pivot->total_count, key->total_count);
-
-	return pivot;
-}
-
-static void print_irq_stat(struct msm_watchdog_data *wdog_dd)
-{
-	int index;
-	int cpu;
-	struct qcom_irq_info *info;
-
-	pr_info("(virq:irq_count)- ");
-	for (index = 0; index < NR_TOP_HITTERS; index++) {
-		info = &wdog_dd->irq_counts[index];
-		pr_cont("%u:%u ", info->irq, info->total_count);
-	}
-	pr_cont("\n");
-
-	pr_info("(cpu:irq_count)- ");
-	for_each_possible_cpu(cpu)
-		pr_cont("%u:%u ", cpu, wdog_dd->tot_irq_count[cpu]);
-	pr_cont("\n");
-
-	pr_info("(ipi:irq_count)- ");
-	for (index = 0; index < NR_IPI; index++) {
-		info = &wdog_dd->ipi_counts[index];
-		pr_cont("%u:%u ", info->irq, info->total_count);
-	}
-	pr_cont("\n");
-}
-
-static void compute_irq_stat(struct work_struct *work)
-{
+	int irq, ipi_nr;
 	unsigned int count;
-	int index = 0, cpu, irq;
 	struct irq_desc *desc;
-	struct qcom_irq_info *pos;
-	struct qcom_irq_info *start;
-	struct qcom_irq_info key = {0};
-	unsigned int running;
-	struct msm_watchdog_data *wdog_dd = container_of(work,
-					    struct msm_watchdog_data,
-					    irq_counts_work);
 
-	size_t arr_size = ARRAY_SIZE(wdog_dd->irq_counts);
+	ipi_nr = nr_ipi_get();
 
-	/* avoid parallel execution from bark handler and queued
-	 * irq_counts_work.
-	 */
-	running = atomic_xchg(&wdog_dd->irq_counts_running, 1);
-	if (running)
-		return;
-
-	/* per irq counts */
 	rcu_read_lock();
 	for_each_irq_nr(irq) {
+		if (irq <= ipi_nr)
+			continue;
+
 		desc = irq_to_desc(irq);
 		if (!desc)
 			continue;
 
 		count = kstat_irqs_usr(irq);
-		if (!count)
+		desc->android_vendor_data1 = count;
+	}
+	rcu_read_unlock();
+}
+
+struct irq_info {
+	int irq;
+	unsigned int count;
+	struct irq_desc *desc;
+};
+
+static void compute_irq_count(void)
+{
+	int i, irq, ipi_nr;
+	unsigned int count, diff;
+	struct irq_desc *desc;
+	unsigned long time_diff;
+	struct irq_info irq_info_list[NR_TOP_HITTERS];
+	unsigned int list_min_cnt = 0, list_min_pos = 0;
+
+	ipi_nr = nr_ipi_get();
+	time_diff = (sched_clock() - wdog_data->last_pet) / 1000000;
+
+	rcu_read_lock();
+	for_each_irq_nr(irq) {
+		if (irq <= ipi_nr)
 			continue;
 
-		if (index < arr_size) {
-			wdog_dd->irq_counts[index].irq = irq;
-			wdog_dd->irq_counts[index].total_count = count;
-			for_each_possible_cpu(cpu)
-				wdog_dd->irq_counts[index].irq_counter[cpu] =
-					*per_cpu_ptr(desc->kstat_irqs, cpu);
-
-			index++;
-			if (index == arr_size)
-				sort(wdog_dd->irq_counts, arr_size,
-				     sizeof(*pos), cmp_irq_info_fn,
-				     swap_irq_info_fn);
-
+		desc = irq_to_desc(irq);
+		if (!desc)
 			continue;
-		}
 
-		key.total_count = count;
-		start = wdog_dd->irq_counts + (arr_size - 1);
-		pos = search(&key, wdog_dd->irq_counts,
-			     arr_size, cmp_irq_info_fn);
+		count = kstat_irqs_usr(irq);
+		diff = count - desc->android_vendor_data1;
 
-		if (pos && (pos->total_count >= key.total_count)) {
-			if (pos < start)
-				pos++;
-			else
-				pos = NULL;
-		}
+		if (diff > list_min_cnt) {
+			irq_info_list[list_min_pos].count = diff;
+			irq_info_list[list_min_pos].irq = irq;
+			irq_info_list[list_min_pos].desc = desc;
 
-		pr_debug("count :%u irq:%u\n", count, irq);
-		if (pos && pos < start) {
-			start--;
-			for (; start >= pos ; start--)
-				*(start + 1) = *start;
-		}
-
-		if (pos) {
-			pos->irq = irq;
-			pos->total_count = count;
-			for_each_possible_cpu(cpu)
-				pos->irq_counter[cpu] =
-					*per_cpu_ptr(desc->kstat_irqs, cpu);
+			list_min_pos = 0;
+			list_min_cnt = irq_info_list[0].count;
+			for (i = 1; i < NR_TOP_HITTERS; i++) {
+				if (irq_info_list[i].count < list_min_cnt) {
+					list_min_pos = i;
+					list_min_cnt = irq_info_list[i].count;
+				}
+			}
 		}
 	}
 	rcu_read_unlock();
 
-	/* per cpu total irq counts */
-	for_each_possible_cpu(cpu)
-		wdog_dd->tot_irq_count[cpu] = kstat_cpu_irqs_sum(cpu);
-
-	/* per IPI counts */
-	for (index = 0; index < NR_IPI; index++) {
-		wdog_dd->ipi_counts[index].total_count = 0;
-		wdog_dd->ipi_counts[index].irq = index;
-		for_each_possible_cpu(cpu) {
-			wdog_dd->ipi_counts[index].irq_counter[cpu] =
-				__IRQ_STAT(cpu, ipi_irqs[index]);
-			wdog_dd->ipi_counts[index].total_count +=
-				wdog_dd->ipi_counts[index].irq_counter[cpu];
+	pr_emerg("Top irqs in last %lu ms:\n", time_diff);
+	for (i = 0; i < NR_TOP_HITTERS; i++) {
+		count = irq_info_list[i].count;
+		if (count != 0) {
+			irq = irq_info_list[i].irq;
+			desc = irq_info_list[i].desc;
+			pr_emerg("IRQ %d [%s:%s] - %d times\n", irq,
+				(desc->irq_data.chip) ?
+				desc->irq_data.chip->name : "UNKNOWN",
+				(desc->action) ?
+				desc->action->name : "NONAME",
+				count);
 		}
 	}
-
-	print_irq_stat(wdog_dd);
-	atomic_xchg(&wdog_dd->irq_counts_running, 0);
-}
-
-static void queue_irq_counts_work(struct work_struct *irq_counts_work)
-{
-	queue_work(system_unbound_wq, irq_counts_work);
 }
 #else
-static void queue_irq_counts_work(struct work_struct *irq_counts_work) { }
-static void compute_irq_stat(struct work_struct *work) { }
+static void record_irq_count(void) { }
+static void compute_irq_count(void) { }
 #endif
 
-#ifdef CONFIG_QCOM_INITIAL_LOGBUF
-static void boot_log_init(void)
+static int qcom_wdt_hibernation_notifier(struct notifier_block *nb,
+				unsigned long event, void *dummy)
 {
-	void *start;
-	unsigned int size;
-	struct md_region md_entry;
-	uint32_t log_buf_len;
-
-	log_buf_len = log_buf_len_get();
-	if (!log_buf_len) {
-		dev_err(wdog_data->dev, "log_buf_len is zero\n");
-		goto out;
-	}
-
-	if (log_buf_len >= BOOT_LOG_SIZE)
-		size = log_buf_len;
-	else
-		size = BOOT_LOG_SIZE;
-
-	start = kzalloc(size, GFP_KERNEL);
-	if (!start)
-		goto out;
-
-	strlcpy(md_entry.name, "KBOOT_LOG", sizeof(md_entry.name));
-	md_entry.virt_addr = (uintptr_t)start;
-	md_entry.phys_addr = virt_to_phys(start);
-	md_entry.size = size;
-	if (msm_minidump_add_region(&md_entry) < 0) {
-		dev_err(wdog_data->dev, "Failed to add boot log entry\n");
-		kfree(start);
-		goto out;
-	}
-
-	boot_log_buf_size = size;
-	boot_log_buf = (char *)start;
-
-	/* Ensure boot_log_buf and boot_log_buf initialization
-	 * is visible to other CPU's
-	 */
-	smp_mb();
-
-out:
-	return;
+	if (event == PM_HIBERNATION_PREPARE)
+		wdog_data->hibernate = true;
+	else if (event == PM_POST_HIBERNATION)
+		wdog_data->hibernate = false;
+	return NOTIFY_OK;
 }
 
-static void release_boot_log_buf(void)
-{
-	if (!boot_log_buf)
-		return;
-
-	kfree(boot_log_buf);
-}
-#else
-static void boot_log_init(void) { }
-static void release_boot_log_buf(void) { }
-#endif
+static struct notifier_block qcom_wdt_notif_block = {
+	.notifier_call = qcom_wdt_hibernation_notifier,
+};
 
 #ifdef CONFIG_PM_SLEEP
 /**
- *  qcom_wdt_suspend() - Suspends qcom watchdog functionality.
+ *  qcom_wdt_pet_suspend() - Suspends qcom watchdog functionality.
  *
  *  @dev: qcom watchdog device structure
  *
  *  All watchdogs should have the ability to be suspended, this
- *  will cause the watchdog counter to be frozen.
+ *  will cause the watchdog counter to reset and HW counter will
+ *  freeze when deepest low power mode is entered.
  *
  */
-static int qcom_wdt_suspend(void)
+int qcom_wdt_pet_suspend(struct device *dev)
 {
+	struct msm_watchdog_data *wdog_data =
+			(struct msm_watchdog_data *)dev_get_drvdata(dev);
+
 	if (!wdog_data)
 		return 0;
 
+	if (wdog_data->user_pet_enabled)
+		timer_delete_sync(&wdog_data->user_pet_timer);
+
+	spin_lock(&wdog_data->freeze_lock);
+	wdog_data->freeze_in_progress = true;
+	spin_unlock(&wdog_data->freeze_lock);
 	wdog_data->ops->reset_wdt(wdog_data);
+	timer_delete_sync(&wdog_data->pet_timer);
 	if (wdog_data->wakeup_irq_enable) {
+		if (wdog_data->hibernate ||
+		    pm_suspend_target_state == PM_SUSPEND_MEM ||
+		    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+			wdog_data->ops->disable_wdt(wdog_data);
+			wdog_data->enabled = false;
+		}
 		wdog_data->last_pet = sched_clock();
 		return 0;
 	}
@@ -329,9 +198,10 @@ static int qcom_wdt_suspend(void)
 	wdog_data->last_pet = sched_clock();
 	return 0;
 }
+EXPORT_SYMBOL(qcom_wdt_pet_suspend);
 
 /**
- *  qcom_wdt_resume() - Resumes qcom watchdog after a suspend.
+ *  qcom_wdt_pet_resume() - Resumes qcom watchdog after a suspend.
  *
  *  @dev: qcom watchdog device structure
  *
@@ -339,77 +209,52 @@ static int qcom_wdt_suspend(void)
  *  This will cause the watchdog counter to be reset and resumed.
  *
  */
-static void qcom_wdt_resume(void)
-{
-	if (!wdog_data)
-		return;
-
-	if (wdog_data->wakeup_irq_enable) {
-		wdog_data->ops->reset_wdt(wdog_data);
-		wdog_data->last_pet = sched_clock();
-		return;
-	}
-
-	wdog_data->ops->enable_wdt(1, wdog_data);
-	wdog_data->ops->reset_wdt(wdog_data);
-	wdog_data->enabled = true;
-	wdog_data->last_pet = sched_clock();
-	return;
-}
-
-int qcom_wdt_pet_suspend(struct device *dev)
-{
-	struct msm_watchdog_data *wdog_dd =
-			(struct msm_watchdog_data *)dev_get_drvdata(dev);
-
-	if (!wdog_dd)
-		return 0;
-
-	wdog_dd->ops->reset_wdt(wdog_dd);
-	wdog_dd->last_pet = sched_clock();
-	spin_lock(&wdog_dd->freeze_lock);
-	wdog_dd->freeze_in_progress = true;
-	spin_unlock(&wdog_dd->freeze_lock);
-	del_timer_sync(&wdog_dd->pet_timer);
-	if (wdog_dd->user_pet_enabled)
-		del_timer_sync(&wdog_dd->user_pet_timer);
-	return 0;
-}
-EXPORT_SYMBOL(qcom_wdt_pet_suspend);
-
 int qcom_wdt_pet_resume(struct device *dev)
 {
-	struct msm_watchdog_data *wdog_dd =
+	uint32_t val;
+	struct msm_watchdog_data *wdog_data =
 			(struct msm_watchdog_data *)dev_get_drvdata(dev);
 	unsigned long delay_time = 0;
 
-	if (!wdog_dd)
+	if (!wdog_data)
 		return 0;
 
-	delay_time = msecs_to_jiffies(wdog_dd->pet_time);
-	wdog_dd->ops->reset_wdt(wdog_dd);
-	wdog_dd->last_pet = sched_clock();
-	spin_lock(&wdog_dd->freeze_lock);
-	wdog_dd->pet_timer.expires = jiffies + delay_time;
-	add_timer(&wdog_dd->pet_timer);
-	if (wdog_dd->user_pet_enabled) {
-		delay_time = msecs_to_jiffies(wdog_dd->bark_time + 3 * 1000);
-		wdog_dd->user_pet_timer.expires = jiffies + delay_time;
-		add_timer(&wdog_dd->user_pet_timer);
+	val = BIT(EN);
+	if (wdog_data->user_pet_enabled) {
+		delay_time = msecs_to_jiffies(wdog_data->bark_time + 3 * 1000);
+		wdog_data->user_pet_timer.expires = jiffies + delay_time;
+		add_timer(&wdog_data->user_pet_timer);
 	}
-	wdog_dd->freeze_in_progress = false;
-	spin_unlock(&wdog_dd->freeze_lock);
+
+	delay_time = msecs_to_jiffies(wdog_data->pet_time);
+	spin_lock(&wdog_data->freeze_lock);
+	wdog_data->pet_timer.expires = jiffies + delay_time;
+	add_timer(&wdog_data->pet_timer);
+	wdog_data->freeze_in_progress = false;
+	spin_unlock(&wdog_data->freeze_lock);
+	if (wdog_data->wakeup_irq_enable) {
+		if (wdog_data->hibernate ||
+		    pm_suspend_target_state == PM_SUSPEND_MEM ||
+		    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+			wdog_data->ops->set_bark_time(wdog_data->bark_time, wdog_data);
+			wdog_data->ops->set_bite_time(wdog_data->bark_time + 3 * 1000, wdog_data);
+			val |= BIT(UNMASKED_INT_EN);
+			wdog_data->ops->enable_wdt(val, wdog_data);
+			wdog_data->enabled = true;
+		}
+		wdog_data->ops->reset_wdt(wdog_data);
+		wdog_data->last_pet = sched_clock();
+		return 0;
+	}
+
+	wdog_data->ops->enable_wdt(val, wdog_data);
+	wdog_data->ops->reset_wdt(wdog_data);
+	wdog_data->enabled = true;
+	wdog_data->last_pet = sched_clock();
 	return 0;
 }
 EXPORT_SYMBOL(qcom_wdt_pet_resume);
 #endif
-
-static struct syscore_ops qcom_wdt_syscore_ops = {
-#ifdef CONFIG_PM_SLEEP
-	.suspend = qcom_wdt_suspend,
-	.resume = qcom_wdt_resume,
-#endif
-};
 
 static void qcom_wdt_reset_on_oops(struct msm_watchdog_data *wdog_dd,
 			int timeout)
@@ -486,9 +331,9 @@ static void qcom_wdt_disable(struct msm_watchdog_data *wdog_dd)
 						&wdog_dd->panic_blk);
 	qcom_wdt_unregister_die_notifier(wdog_dd);
 	unregister_restart_handler(&wdog_dd->restart_blk);
-	del_timer_sync(&wdog_dd->pet_timer);
+	timer_delete_sync(&wdog_dd->pet_timer);
 	if (wdog_dd->user_pet_enabled)
-		del_timer_sync(&wdog_dd->user_pet_timer);
+		timer_delete_sync(&wdog_dd->user_pet_timer);
 	wdog_dd->ops->disable_wdt(wdog_dd);
 	dev_err(wdog_dd->dev, "QCOM Apps Watchdog deactivated\n");
 }
@@ -595,7 +440,7 @@ static ssize_t qcom_wdt_user_pet_enabled_set(struct device *dev,
 	unsigned long delay_time = 0;
 	bool already_enabled = wdog_dd->user_pet_enabled;
 
-	ret = strtobool(buf, &wdog_dd->user_pet_enabled);
+	ret = kstrtobool(buf, &wdog_dd->user_pet_enabled);
 	if (ret) {
 		dev_err(wdog_dd->dev, "invalid user input\n");
 		return ret;
@@ -605,7 +450,7 @@ static ssize_t qcom_wdt_user_pet_enabled_set(struct device *dev,
 	if (wdog_dd->user_pet_enabled)
 		mod_timer(&wdog_dd->user_pet_timer, jiffies + delay_time);
 	else if (already_enabled)
-		del_timer_sync(&wdog_dd->user_pet_timer);
+		timer_delete_sync(&wdog_dd->user_pet_timer);
 
 	__qcom_wdt_user_pet(wdog_dd);
 
@@ -626,6 +471,39 @@ static ssize_t qcom_wdt_pet_time_get(struct device *dev,
 }
 
 static DEVICE_ATTR(pet_time, 0400, qcom_wdt_pet_time_get, NULL);
+
+static ssize_t wakeup_enable_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct msm_watchdog_data *wdog_dd = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", wdog_dd->wakeup_irq_enable);
+}
+static ssize_t wakeup_enable_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct msm_watchdog_data *wdog_dd = dev_get_drvdata(dev);
+	u8 enable;
+	int ret;
+
+	ret = kstrtou8(buf, 10, &enable);
+	if (ret || enable > 1) {
+		dev_err(wdog_dd->dev, "invalid user input\n");
+		return ret ? : -EINVAL;
+	}
+	mutex_lock(&wdog_dd->disable_lock);
+	/* echo 1 > wakeup_enable means wakeup irq is enabled */
+	wdog_dd->wakeup_irq_enable = enable;
+	if (wdog_dd->enabled) {
+		u8 val = BIT(EN);
+
+		if (wdog_dd->wakeup_irq_enable)
+			val |= BIT(UNMASKED_INT_EN);
+		wdog_dd->ops->enable_wdt(val, wdog_dd);
+	}
+	mutex_unlock(&wdog_dd->disable_lock);
+	return count;
+}
+static DEVICE_ATTR_ADMIN_RW(wakeup_enable);
 
 static void qcom_wdt_keep_alive_response(void *info)
 {
@@ -662,7 +540,7 @@ static void qcom_wdt_ping_other_cpus(struct msm_watchdog_data *wdog_dd)
 static void qcom_wdt_pet_task_wakeup(struct timer_list *t)
 {
 	struct msm_watchdog_data *wdog_dd =
-		from_timer(wdog_dd, t, pet_timer);
+		timer_container_of(wdog_dd, t, pet_timer);
 	wdog_dd->timer_expired = true;
 	wdog_dd->timer_fired = sched_clock();
 	wake_up(&wdog_dd->pet_complete);
@@ -670,7 +548,7 @@ static void qcom_wdt_pet_task_wakeup(struct timer_list *t)
 static void qcom_wdt_user_pet_bite(struct timer_list *t)
 {
 	struct msm_watchdog_data *wdog_dd =
-		from_timer(wdog_dd, t, user_pet_timer);
+		timer_container_of(wdog_dd, t, user_pet_timer);
 	if (!wdog_dd->user_pet_complete) {
 		dev_info(wdog_dd->dev, "QCOM Apps Watchdog user pet timeout!\n");
 		qcom_wdt_trigger_bite();
@@ -718,11 +596,11 @@ static __ref int qcom_wdt_kthread(void *arg)
 			spin_lock(&wdog_dd->freeze_lock);
 			if (!wdog_dd->freeze_in_progress)
 				mod_timer(&wdog_dd->pet_timer,
-					  jiffies + delay_time);
+					jiffies + delay_time);
 			spin_unlock(&wdog_dd->freeze_lock);
 		}
 
-		queue_irq_counts_work(&wdog_dd->irq_counts_work);
+		record_irq_count();
 	}
 	return 0;
 }
@@ -758,11 +636,10 @@ static int qcom_wdt_cpu_pm_notify(struct notifier_block *this,
  *  will be cleaned up and the watchdog device will be removed from memory.
  *
  */
-int qcom_wdt_remove(struct platform_device *pdev)
+void qcom_wdt_remove(struct platform_device *pdev)
 {
 	struct msm_watchdog_data *wdog_dd = platform_get_drvdata(pdev);
 
-	unregister_syscore_ops(&qcom_wdt_syscore_ops);
 	if (!IPI_CORES_IN_LPM)
 		cpu_pm_unregister_notifier(&wdog_dd->wdog_cpu_pm_nb);
 
@@ -776,15 +653,12 @@ int qcom_wdt_remove(struct platform_device *pdev)
 		free_percpu((void __percpu *)wdog_dd->wdog_cpu_dd);
 	irq_dispose_mapping(wdog_dd->bark_irq);
 	dev_info(wdog_dd->dev, "QCOM Apps Watchdog Exit - Deactivated\n");
-	del_timer_sync(&wdog_dd->pet_timer);
+	timer_delete_sync(&wdog_dd->pet_timer);
 	if (wdog_dd->user_pet_enabled)
-		del_timer_sync(&wdog_dd->user_pet_timer);
+		timer_delete_sync(&wdog_dd->user_pet_timer);
 	wdog_dd->timer_expired = true;
 	wdog_dd->user_pet_complete = true;
 	kthread_stop(wdog_dd->watchdog_task);
-	flush_work(&wdog_dd->irq_counts_work);
-	release_boot_log_buf();
-	return 0;
 }
 EXPORT_SYMBOL(qcom_wdt_remove);
 
@@ -797,7 +671,7 @@ void qcom_wdt_trigger_bite(void)
 {
 	if (!wdog_data)
 		return;
-	compute_irq_stat(&wdog_data->irq_counts_work);
+	compute_irq_count();
 	dev_err(wdog_data->dev, "Causing a QCOM Apps Watchdog bite!\n");
 	wdog_data->ops->show_wdt_status(wdog_data);
 	wdog_data->ops->set_bite_time(1, wdog_data);
@@ -822,20 +696,27 @@ static irqreturn_t qcom_wdt_bark_handler(int irq, void *dev_id)
 	struct msm_watchdog_data *wdog_dd = dev_id;
 	unsigned long nanosec_rem;
 	unsigned long long t = sched_clock();
+	unsigned long long tp = wdog_dd->last_pet;
 
 	nanosec_rem = do_div(t, 1000000000);
 	dev_info(wdog_dd->dev, "QCOM Apps Watchdog bark! Now = %lu.%06lu\n",
 			(unsigned long) t, nanosec_rem / 1000);
 
-	nanosec_rem = do_div(wdog_dd->last_pet, 1000000000);
+	nanosec_rem = do_div(tp, 1000000000);
 	dev_info(wdog_dd->dev, "QCOM Apps Watchdog last pet at %lu.%06lu\n",
-			(unsigned long) wdog_dd->last_pet, nanosec_rem / 1000);
+			(unsigned long) tp, nanosec_rem / 1000);
 	if (wdog_dd->do_ipi_ping)
 		qcom_wdt_dump_cpu_alive_mask(wdog_dd);
 
 	if (wdog_dd->freeze_in_progress)
 		dev_info(wdog_dd->dev, "Suspend in progress\n");
 
+#if defined(CONFIG_ARCH_QTI_VM) && !defined(MODULE)
+	/* Dump logs to shared memory for QTVM */
+	kmsg_dump(KMSG_DUMP_OOPS);
+#endif
+
+	md_dump_process();
 	qcom_wdt_trigger_bite();
 
 	return IRQ_HANDLED;
@@ -854,6 +735,7 @@ static int qcom_wdt_init_sysfs(struct msm_watchdog_data *wdog_dd)
 	int error = 0;
 
 	error |= device_create_file(wdog_dd->dev, &dev_attr_disable);
+	error |= device_create_file(wdog_dd->dev, &dev_attr_wakeup_enable);
 	if (QCOM_WATCHDOG_USERSPACE_PET) {
 		error |= device_create_file(wdog_dd->dev, &dev_attr_pet_time);
 		error |= device_create_file(wdog_dd->dev,
@@ -899,8 +781,12 @@ static int qcom_wdt_init(struct msm_watchdog_data *wdog_dd,
 			return -EINVAL;
 		}
 	}
-	INIT_WORK(&wdog_dd->irq_counts_work, compute_irq_stat);
-	atomic_set(&wdog_dd->irq_counts_running, 0);
+
+	wdog_data->hibernate = false;
+	ret = register_pm_notifier(&qcom_wdt_notif_block);
+	if (ret)
+		return ret;
+
 	delay_time = msecs_to_jiffies(wdog_dd->pet_time);
 	wdog_dd->ops->set_bark_time(wdog_dd->bark_time, wdog_dd);
 	wdog_dd->ops->set_bite_time(wdog_dd->bark_time + 3 * 1000, wdog_dd);
@@ -941,8 +827,7 @@ static int qcom_wdt_init(struct msm_watchdog_data *wdog_dd,
 			free_percpu((void __percpu *)wdog_dd->wdog_cpu_dd);
 		}
 
-		del_timer_sync(&wdog_dd->pet_timer);
-		flush_work(&wdog_dd->irq_counts_work);
+		timer_delete_sync(&wdog_dd->pet_timer);
 		dev_err(wdog_dd->dev, "Failed Initializing QCOM Apps Watchdog\n");
 		return ret;
 	}
@@ -1025,17 +910,13 @@ int qcom_wdt_register(struct platform_device *pdev,
 		goto err;
 	}
 
-	boot_log_init();
-
 	/* Add wdog info to minidump table */
-	strlcpy(md_entry.name, "KWDOGDATA", sizeof(md_entry.name));
+	strscpy(md_entry.name, "KWDOGDATA", sizeof(md_entry.name));
 	md_entry.virt_addr = (uintptr_t)wdog_dd;
 	md_entry.phys_addr = virt_to_phys(wdog_dd);
 	md_entry.size = sizeof(*wdog_dd);
 	if (msm_minidump_add_region(&md_entry) < 0)
 		dev_err(wdog_dd->dev, "Failed to add Wdt data in Minidump\n");
-
-	register_syscore_ops(&qcom_wdt_syscore_ops);
 
 	return 0;
 err:

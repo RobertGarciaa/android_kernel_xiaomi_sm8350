@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
- * Copyright (c) 2016-2020 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2016-2021 The Linux Foundation. All rights reserved.
  */
 
+#define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/kthread.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
@@ -39,6 +40,7 @@ bool sde_encoder_is_dsc_merge(struct drm_encoder *drm_enc)
 	enum sde_rm_topology_name topology;
 	struct sde_encoder_virt *sde_enc;
 	struct drm_connector *drm_conn;
+	struct sde_encoder_phys *phys_enc;
 
 	if (!drm_enc)
 		return false;
@@ -49,6 +51,10 @@ bool sde_encoder_is_dsc_merge(struct drm_encoder *drm_enc)
 
 	drm_conn = sde_enc->cur_master->connector;
 	if (!drm_conn)
+		return false;
+
+	phys_enc = sde_enc->phys_encs[0];
+	if (phys_enc && phys_enc->hw_intf && phys_enc->hw_intf->cfg.split_link_en)
 		return false;
 
 	topology = sde_connector_get_topology_name(drm_conn);
@@ -119,7 +125,6 @@ static int _dce_dsc_initial_line_calc(struct msm_display_dsc_info *dsc,
 
 	int bpc = dsc->config.bits_per_component;
 	int bpp = DSC_BPP(dsc->config);
-	int num_of_active_ss = dsc->config.slice_count;
 	bool native_422 = dsc->config.native_422;
 	bool native_420 = dsc->config.native_420;
 
@@ -131,7 +136,7 @@ static int _dce_dsc_initial_line_calc(struct msm_display_dsc_info *dsc,
 	if (dsc_cmn_mode & DSC_MODE_MULTIPLEX)
 		multiplex_mode_enable = 1;
 	if (dsc_cmn_mode & DSC_MODE_SPLIT_PANEL)
-		split_panel_enable = 0;
+		split_panel_enable = 1;
 	container_slice_width = (native_422 ?
 			dsc->config.slice_width / 2 : dsc->config.slice_width);
 	max_muxword_size = (rtl_max_bpc >= 12) ? 64 : 48;
@@ -140,7 +145,7 @@ static int _dce_dsc_initial_line_calc(struct msm_display_dsc_info *dsc,
 	mux_word_size = (bpc >= 12) ? 64 : 48;
 	compress_bpp_group = native_422 ? (2 * bpp) : bpp;
 	input_ssm_out_latency = pipeline_latency + 3 * (max_ssm_delay + 2)
-			* num_of_active_ss;
+			* dsc->num_active_ss_per_enc;
 	rtl_num_components = (native_420 || native_422) ? 4 : 3;
 	ob_data_width_4comps = (rtl_output_data_width >= (2 *
 			max_muxword_size)) ?
@@ -160,8 +165,7 @@ static int _dce_dsc_initial_line_calc(struct msm_display_dsc_info *dsc,
 		(output_rate_ratio_complement * chunk_bits) >>
 		((ob_data_width == 128) ? 7 : 6);
 	multi_hs_c = split_panel_enable * multiplex_mode_enable;
-	multi_hs_d = (num_of_active_ss > 1) * (ob_data_width >
-			compress_bpp_group);
+	multi_hs_d = (dsc->num_active_ss_per_enc > 1) * (ob_data_width > compress_bpp_group);
 	multi_hs_extra_budget_bits = multi_hs_c ?
 				chunk_bits : (multi_hs_d ? chunk_bits :
 					output_rate_extra_budget_bits);
@@ -244,7 +248,7 @@ static void _dce_dsc_pipe_cfg(struct sde_hw_dsc *hw_dsc,
 	if (mode_3d && disable_merge_3d && hw_pp->ops.reset_3d_mode) {
 		SDE_DEBUG("disabling 3d mux \n");
 		hw_pp->ops.reset_3d_mode(hw_pp);
-	} else if (mode_3d && !disable_merge_3d && hw_pp->ops.setup_3d_mode) {
+	} else if (mode_3d && disable_merge_3d && hw_pp->ops.setup_3d_mode) {
 		SDE_DEBUG("enabling 3d mux \n");
 		hw_pp->ops.setup_3d_mode(hw_pp, mode_3d);
 	}
@@ -260,7 +264,8 @@ static void _dce_vdc_pipe_cfg(struct sde_hw_vdc *hw_vdc,
 		struct sde_hw_pingpong *hw_pp,
 		struct msm_display_vdc_info *vdc,
 		enum sde_3d_blend_mode mode_3d,
-		bool disable_merge_3d, bool enable)
+		bool disable_merge_3d, bool enable,
+		bool is_video_mode)
 {
 
 	if (!vdc || !hw_vdc || !hw_pp) {
@@ -283,7 +288,7 @@ static void _dce_vdc_pipe_cfg(struct sde_hw_vdc *hw_vdc,
 	}
 
 	if (hw_vdc->ops.vdc_config)
-		hw_vdc->ops.vdc_config(hw_vdc, vdc);
+		hw_vdc->ops.vdc_config(hw_vdc, vdc, is_video_mode);
 
 	if (mode_3d && disable_merge_3d && hw_pp->ops.reset_3d_mode) {
 		SDE_DEBUG("disabling 3d mux\n");
@@ -314,7 +319,7 @@ static int _dce_dsc_setup_single(struct sde_encoder_virt *sde_enc,
 		struct msm_display_dsc_info *dsc,
 		unsigned long affected_displays, int index,
 		const struct sde_rect *roi, int dsc_common_mode,
-		bool merge_3d, bool disable_merge_3d, enum sde_3d_blend_mode mode_3d,
+		bool merge_3d, bool disable_merge_3d, bool mode_3d,
 		bool dsc_4hsmerge, bool half_panel_partial_update,
 		int ich_res)
 {
@@ -413,6 +418,7 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	int dsc_pic_width;
 	int dsc_common_mode = 0;
 	int i, rc = 0;
+	bool widebus_en;
 
 	sde_kms = sde_encoder_get_kms(&sde_enc->base);
 
@@ -427,13 +433,15 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	num_dsc = def->num_comp_enc;
 	num_intf = def->num_intf;
 	mode_3d = (num_lm > num_dsc) ? BLEND_3D_H_ROW_INT : BLEND_3D_NONE;
-	merge_3d = (mode_3d != BLEND_3D_NONE) ? true : false;
+	merge_3d = ((mode_3d != BLEND_3D_NONE) && !(enc_master->hw_intf->cfg.split_link_en)) ?
+		true : false;
 
 	dsc->half_panel_pu = _dce_check_half_panel_update(num_lm, sde_enc);
-	dsc_merge = ((num_dsc > num_intf) && !dsc->half_panel_pu) ?
+	dsc_merge = ((num_dsc > num_intf) && !dsc->half_panel_pu &&
+			!(enc_master->hw_intf->cfg.split_link_en)) ?
 			true : false;
 	disable_merge_3d = (merge_3d && dsc->half_panel_pu) ?
-			true : false;
+			false : true;
 	dsc_4hsmerge = (dsc_merge && num_dsc == 4 && num_intf == 1) ?
 			true : false;
 
@@ -473,7 +481,15 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	if (enc_master->intf_mode == INTF_MODE_VIDEO)
 		dsc_common_mode |= DSC_MODE_VIDEO;
 
-	sde_dsc_populate_dsc_private_params(dsc, intf_ip_w);
+	dsc->num_active_ss_per_enc = dsc->config.slice_count;
+	if (dsc->dsc_4hsmerge_en)
+		dsc->num_active_ss_per_enc = dsc->config.slice_count >> 2;
+	else if ((dsc_common_mode & DSC_MODE_MULTIPLEX) || (dsc->half_panel_pu))
+		dsc->num_active_ss_per_enc = dsc->config.slice_count >> 1;
+
+	widebus_en = sde_encoder_is_widebus_enabled(enc_master->parent);
+
+	sde_dsc_populate_dsc_private_params(dsc, intf_ip_w, widebus_en);
 
 	_dce_dsc_initial_line_calc(dsc, enc_ip_w, dsc_common_mode);
 
@@ -554,6 +570,7 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 	int intf_ip_w, enc_ip_w;
 	const struct sde_rm_topology_def *def;
 	int num_intf, num_vdc, num_lm;
+	bool is_video_mode = false;
 	int i;
 	int ret = 0;
 
@@ -626,6 +643,8 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 	SDE_DEBUG_DCE(sde_enc, "pic_w: %d pic_h: %d\n",
 				roi->w, roi->h);
 
+	is_video_mode = sde_encoder_check_curr_mode(&sde_enc->base, MSM_DISPLAY_VIDEO_MODE);
+
 	for (i = 0; i < num_vdc; i++) {
 		bool active = !!((1 << i) & params->affected_displays);
 
@@ -650,7 +669,8 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 		}
 
 		_dce_vdc_pipe_cfg(hw_vdc[i], hw_pp[i],
-				vdc, mode_3d, disable_merge_3d, active);
+				vdc, mode_3d, disable_merge_3d,
+				active, is_video_mode);
 
 		memset(&cfg, 0, sizeof(cfg));
 		cfg.vdc[cfg.vdc_count++] = hw_vdc[i]->idx;
@@ -764,6 +784,7 @@ static void _dce_vdc_disable(struct sde_encoder_virt *sde_enc)
 	struct sde_hw_vdc *hw_vdc = NULL;
 	struct sde_hw_ctl *hw_ctl = NULL;
 	struct sde_hw_intf_cfg_v1 cfg;
+	bool is_video_mode = false;
 
 	if (!sde_enc || !sde_enc->phys_encs[0] ||
 			!sde_enc->phys_encs[0]->connector) {
@@ -777,6 +798,7 @@ static void _dce_vdc_disable(struct sde_encoder_virt *sde_enc)
 
 	memset(&cfg, 0, sizeof(cfg));
 
+	is_video_mode = sde_encoder_check_curr_mode(&sde_enc->base, MSM_DISPLAY_VIDEO_MODE);
 	/* Disable VDC for all the pp's present in this topology */
 	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 		hw_pp = sde_enc->hw_pp[i];
@@ -784,7 +806,7 @@ static void _dce_vdc_disable(struct sde_encoder_virt *sde_enc)
 
 		_dce_vdc_pipe_cfg(hw_vdc, hw_pp, NULL,
 						BLEND_3D_NONE, false,
-						false);
+						false, is_video_mode);
 
 		if (hw_vdc) {
 			sde_enc->dirty_vdc_ids[i] = hw_vdc->idx;
@@ -943,7 +965,8 @@ void sde_encoder_dce_disable(struct sde_encoder_virt *sde_enc)
 
 	comp_type = sde_enc->mode_info.comp_info.comp_type;
 
-	if (comp_type == MSM_DISPLAY_COMPRESSION_DSC)
+	if (comp_type == MSM_DISPLAY_COMPRESSION_DSC ||
+		sde_encoder_needs_dsc_disable(&sde_enc->base))
 		_dce_dsc_disable(sde_enc);
 	else if (comp_type == MSM_DISPLAY_COMPRESSION_VDC)
 		_dce_vdc_disable(sde_enc);

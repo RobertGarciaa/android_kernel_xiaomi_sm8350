@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021-2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/thermal.h>
 #include <linux/err.h>
 #include <linux/slab.h>
 #include <linux/cpu.h>
-#include <linux/of_device.h>
+#include <linux/device.h>
 
 #define CPU_HOTPLUG_LEVEL 1
 
@@ -15,9 +17,12 @@ struct cpu_hot_cdev {
 	struct list_head node;
 	int cpu_id;
 	bool cpu_hot_state;
+	bool cpu_cur_state;
 	struct thermal_cooling_device *cdev;
 	struct device_node *np;
+	char cdev_name[THERMAL_NAME_LENGTH];
 	struct work_struct reg_work;
+	struct work_struct exec_work;
 };
 static enum cpuhp_state cpu_hp_online;
 static DEFINE_MUTEX(cpu_hot_lock);
@@ -64,9 +69,6 @@ static int cpu_hot_set_cur_state(struct thermal_cooling_device *cdev,
 				 unsigned long state)
 {
 	struct cpu_hot_cdev *cpu_hot_cdev = cdev->devdata;
-	struct device *cpu_dev;
-	int ret = 0;
-	int cpu = 0;
 
 	if (cpu_hot_cdev->cpu_id == -1)
 		return -ENODEV;
@@ -81,29 +83,11 @@ static int cpu_hot_set_cur_state(struct thermal_cooling_device *cdev,
 		return 0;
 
 	mutex_lock(&cpu_hot_lock);
-	cpu = cpu_hot_cdev->cpu_id;
 	cpu_hot_cdev->cpu_hot_state = state;
 	mutex_unlock(&cpu_hot_lock);
-	cpu_dev = get_cpu_device(cpu);
-	if (!cpu_dev) {
-		pr_err("CPU:%d cpu dev error\n", cpu);
-		return ret;
-	}
-	if (state == CPU_HOTPLUG_LEVEL) {
-		ret = device_offline(cpu_dev);
-		if (ret < 0)
-			pr_err("CPU:%d offline error:%d\n", cpu, ret);
-	} else {
-		ret = device_online(cpu_dev);
-		if (ret)
-			pr_err("CPU:%d online error:%d\n", cpu, ret);
-	}
-	if (ret == 1) {
-		/* Device is already online or offline. This is not an error */
-		ret = 0;
-	}
+	queue_work(system_highpri_wq, &cpu_hot_cdev->exec_work);
 
-	return ret;
+	return 0;
 }
 
 /**
@@ -153,29 +137,58 @@ static struct thermal_cooling_device_ops cpu_hot_cooling_ops = {
 	.set_cur_state = cpu_hot_set_cur_state,
 };
 
+static void cpu_hot_execute_cdev(struct work_struct *work)
+{
+	struct cpu_hot_cdev *cpu_hot_cdev =
+			container_of(work, struct cpu_hot_cdev, exec_work);
+	int ret = 0, cpu = 0;
+
+	mutex_lock(&cpu_hot_lock);
+	cpu = cpu_hot_cdev->cpu_id;
+	if (cpu_hot_cdev->cpu_hot_state == CPU_HOTPLUG_LEVEL) {
+		if (!cpu_hot_cdev->cpu_cur_state)
+			goto unlock_exit;
+		mutex_unlock(&cpu_hot_lock);
+		ret = remove_cpu(cpu);
+		mutex_lock(&cpu_hot_lock);
+		if (ret < 0)
+			pr_err("CPU:%d offline error:%d\n", cpu, ret);
+		else
+			cpu_hot_cdev->cpu_cur_state = false;
+	} else {
+		if (cpu_hot_cdev->cpu_cur_state)
+			goto unlock_exit;
+		mutex_unlock(&cpu_hot_lock);
+		ret = add_cpu(cpu);
+		mutex_lock(&cpu_hot_lock);
+		if (ret)
+			pr_err("CPU:%d online error:%d\n", cpu, ret);
+		else
+			cpu_hot_cdev->cpu_cur_state = true;
+	}
+unlock_exit:
+	mutex_unlock(&cpu_hot_lock);
+}
+
 static void cpu_hot_register_cdev(struct work_struct *work)
 {
 	struct cpu_hot_cdev *cpu_hot_cdev =
 			container_of(work, struct cpu_hot_cdev, reg_work);
-	char cdev_name[THERMAL_NAME_LENGTH] = "";
 	int ret = 0;
-
-	snprintf(cdev_name, THERMAL_NAME_LENGTH, "cpu-hotplug%d",
-			cpu_hot_cdev->cpu_id);
 
 	cpu_hot_cdev->cdev = thermal_of_cooling_device_register(
 					cpu_hot_cdev->np,
-					cdev_name,
+					cpu_hot_cdev->cdev_name,
 					cpu_hot_cdev,
 					&cpu_hot_cooling_ops);
 	if (IS_ERR(cpu_hot_cdev->cdev)) {
 		ret = PTR_ERR(cpu_hot_cdev->cdev);
 		pr_err("Cooling register failed for %s, ret:%d\n",
-			cdev_name, ret);
+			cpu_hot_cdev->cdev_name, ret);
 		cpu_hot_cdev->cdev = NULL;
 		return;
 	}
-	pr_debug("Cooling device [%s] registered.\n", cdev_name);
+	pr_debug("Cooling device [%s] registered.\n", cpu_hot_cdev->cdev_name);
 }
 
 static int cpu_hot_probe(struct platform_device *pdev)
@@ -185,6 +198,7 @@ static int cpu_hot_probe(struct platform_device *pdev)
 	struct device *cpu_dev;
 	struct cpu_hot_cdev *cpu_hot_cdev = NULL;
 	struct device_node *np = pdev->dev.of_node;
+	const char *alias;
 
 	INIT_LIST_HEAD(&cpu_hot_cdev_list);
 	for_each_available_child_of_node(np, subsys_np) {
@@ -196,6 +210,7 @@ static int cpu_hot_probe(struct platform_device *pdev)
 		}
 		cpu_hot_cdev->cpu_id = -1;
 		cpu_hot_cdev->cpu_hot_state = false;
+		cpu_hot_cdev->cpu_cur_state = true;
 		cpu_hot_cdev->cdev = NULL;
 		cpu_hot_cdev->np = subsys_np;
 
@@ -211,8 +226,18 @@ static int cpu_hot_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "Invalid CPU phandle\n");
 			continue;
 		}
+		ret = of_property_read_string(subsys_np,
+				"qcom,cdev-alias", &alias);
+		if (ret)
+			snprintf(cpu_hot_cdev->cdev_name, THERMAL_NAME_LENGTH, "cpu-hotplug%d",
+					cpu_hot_cdev->cpu_id);
+		else
+			strscpy(cpu_hot_cdev->cdev_name, alias,
+					THERMAL_NAME_LENGTH);
 		INIT_WORK(&cpu_hot_cdev->reg_work,
 				cpu_hot_register_cdev);
+		INIT_WORK(&cpu_hot_cdev->exec_work,
+				cpu_hot_execute_cdev);
 		list_add(&cpu_hot_cdev->node, &cpu_hot_cdev_list);
 	}
 
@@ -225,10 +250,9 @@ static int cpu_hot_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int cpu_hot_remove(struct platform_device *pdev)
+static void cpu_hot_remove(struct platform_device *pdev)
 {
 	struct cpu_hot_cdev *cpu_hot_cdev = NULL, *next = NULL;
-	struct device *cpu_dev = NULL;
 	int ret = 0;
 
 	if (cpu_hp_online) {
@@ -243,13 +267,7 @@ static int cpu_hot_remove(struct platform_device *pdev)
 		thermal_cooling_device_unregister(cpu_hot_cdev->cdev);
 		if (cpu_hot_cdev->cpu_hot_state) {
 			cpu_hot_cdev->cpu_hot_state = false;
-			cpu_dev = get_cpu_device(cpu_hot_cdev->cpu_id);
-			if (!cpu_dev) {
-				pr_err("CPU:%d cpu dev error\n",
-						cpu_hot_cdev->cpu_id);
-				goto loop_skip;
-			}
-			ret = device_online(cpu_dev);
+			ret = add_cpu(cpu_hot_cdev->cpu_id);
 			if (ret)
 				pr_err("CPU:%d online error:%d\n",
 						cpu_hot_cdev->cpu_id, ret);
@@ -258,8 +276,6 @@ loop_skip:
 		list_del(&cpu_hot_cdev->node);
 	}
 	mutex_unlock(&cpu_hot_lock);
-
-	return 0;
 }
 
 static const struct of_device_id cpu_hot_match[] = {
@@ -276,4 +292,5 @@ static struct platform_driver cpu_hot_driver = {
 	},
 };
 module_platform_driver(cpu_hot_driver);
-MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("CPU Hotplug cooling device driver");
+MODULE_LICENSE("GPL");

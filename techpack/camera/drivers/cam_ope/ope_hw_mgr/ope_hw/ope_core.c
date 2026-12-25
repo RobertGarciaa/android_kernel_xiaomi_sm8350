@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2019-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/of.h>
@@ -14,6 +14,7 @@
 #include <linux/timer.h>
 #include <linux/iopoll.h>
 #include <media/cam_ope.h>
+
 #include "cam_io_util.h"
 #include "cam_hw.h"
 #include "cam_hw_intf.h"
@@ -28,6 +29,7 @@
 #include "cam_cdm_util.h"
 #include "ope_bus_rd.h"
 #include "ope_bus_wr.h"
+#include "cam_compat.h"
 
 static int cam_ope_caps_vote(struct cam_ope_device_core_info *core_info,
 	struct cam_ope_dev_bw_update *cpas_vote)
@@ -193,7 +195,7 @@ int cam_ope_init_hw(void *device_priv,
 	}
 	ope_hw = core_info->ope_hw_info->ope_hw;
 
-	cpas_vote = kzalloc(sizeof(struct cam_ope_cpas_vote), GFP_KERNEL);
+	cpas_vote = CAM_MEM_ZALLOC(sizeof(struct cam_ope_cpas_vote), GFP_KERNEL);
 	if (!cpas_vote) {
 		CAM_ERR(CAM_ISP, "Out of memory");
 		rc = -ENOMEM;
@@ -251,7 +253,7 @@ enable_soc_resource_failed:
 	else
 		core_info->cpas_start = false;
 free_cpas_vote:
-	kzfree(cpas_vote);
+	CAM_MEM_ZFREE((void *)cpas_vote, sizeof(struct cam_ope_cpas_vote));
 	cpas_vote = NULL;
 end:
 	return rc;
@@ -493,6 +495,34 @@ static int dump_stripe_cmd(struct ope_frame_process *frm_proc,
 	return 0;
 }
 
+int cam_ope_validate_kmd_space(size_t total_buf_size,
+                                      uint32_t current_offset,
+                                      size_t bytes_to_write)
+{
+    if (current_offset >= total_buf_size || (total_buf_size - current_offset) < bytes_to_write) {
+        CAM_ERR(CAM_OPE, "OOB: Offset %u | Size %zu | Write_bytes %zu",
+                current_offset, total_buf_size, bytes_to_write);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+int ope_validate_buff_offset(size_t buf_len,
+		struct ope_cmd_buf_info *cmd_buf)
+{
+	if ((buf_len <= cmd_buf->offset) ||
+		(cmd_buf->size < cmd_buf->length) ||
+		((buf_len - cmd_buf->offset) < cmd_buf->length)) {
+		CAM_ERR(CAM_OPE, "invalid offset:0x%x, mem_hdl:0x%x buf_len:%llu",
+					cmd_buf->offset,
+					cmd_buf->mem_handle,
+					cmd_buf->length);
+
+		return -EINVAL;
+	} else
+		return 0;
+}
+
 static uint32_t *ope_create_frame_cmd_batch(struct cam_ope_hw_mgr *hw_mgr,
 	struct cam_ope_ctx *ctx_data, uint32_t req_idx,
 	uint32_t *kmd_buf, uint32_t buffered, int batch_idx,
@@ -548,21 +578,29 @@ static uint32_t *ope_create_frame_cmd_batch(struct cam_ope_hw_mgr *hw_mgr,
 		rc = cam_mem_get_io_buf(
 			frm_proc->cmd_buf[i][j].mem_handle,
 			hw_mgr->iommu_cdm_hdl, &iova_addr, &buf_len);
-		if (rc) {
+		if (rc || !iova_addr || !buf_len) {
 			CAM_ERR(CAM_OPE, "get cmd buf failed %x",
 				hw_mgr->iommu_hdl);
 			return NULL;
 		}
+		rc = ope_validate_buff_offset(buf_len, &frm_proc->cmd_buf[i][j]);
+		if (rc)
+			return NULL;
+
 		iova_addr = iova_addr + frm_proc->cmd_buf[i][j].offset;
 
 		rc = cam_mem_get_cpu_buf(
 			frm_proc->cmd_buf[i][j].mem_handle,
 			&cpu_addr, &buf_len);
-		if (rc || !cpu_addr) {
+		if (rc || !cpu_addr || !buf_len) {
 			CAM_ERR(CAM_OPE, "get cmd buf failed %x",
 				hw_mgr->iommu_hdl);
 			return NULL;
 		}
+
+		rc = ope_validate_buff_offset(buf_len, &frm_proc->cmd_buf[i][j]);
+		if (rc)
+			return NULL;
 
 		cpu_addr = cpu_addr + frm_proc->cmd_buf[i][j].offset;
 		if (frm_proc->cmd_buf[i][j].type ==
@@ -713,17 +751,22 @@ static uint32_t *ope_create_frame_cmd(struct cam_ope_hw_mgr *hw_mgr,
 					hw_mgr->iommu_hdl);
 				return NULL;
 			}
+			rc = ope_validate_buff_offset(buf_len, &frm_proc->cmd_buf[i][j]);
+			if (rc)
+				return NULL;
 			iova_addr = iova_addr + frm_proc->cmd_buf[i][j].offset;
 
 			rc = cam_mem_get_cpu_buf(
 				frm_proc->cmd_buf[i][j].mem_handle,
 				&cpu_addr, &buf_len);
-			if (rc || !cpu_addr) {
+			if (rc || !cpu_addr || !buf_len) {
 				CAM_ERR(CAM_OPE, "get cmd buf failed %x",
 					hw_mgr->iommu_hdl);
 				return NULL;
 			}
-
+			rc = ope_validate_buff_offset(buf_len, &frm_proc->cmd_buf[i][j]);
+			if (rc)
+				return NULL;
 			cpu_addr = cpu_addr + frm_proc->cmd_buf[i][j].offset;
 			if (frm_proc->cmd_buf[i][j].type ==
 				OPE_CMD_BUF_TYPE_DIRECT) {
@@ -828,19 +871,25 @@ static uint32_t *ope_create_stripe_cmd(struct cam_ope_hw_mgr *hw_mgr,
 		rc = cam_mem_get_io_buf(frm_proc->cmd_buf[i][k].mem_handle,
 			hw_mgr->iommu_cdm_hdl,
 			&iova_addr, &buf_len);
-		if (rc) {
+		if (rc  || !buf_len || !iova_addr) {
 			CAM_DBG(CAM_OPE, "get cmd buf fail %x",
 				hw_mgr->iommu_hdl);
 			return NULL;
 		}
+		rc = ope_validate_buff_offset(buf_len, &frm_proc->cmd_buf[i][k]);
+		if (rc)
+			return NULL;
 		iova_addr = iova_addr + frm_proc->cmd_buf[i][k].offset;
 		rc = cam_mem_get_cpu_buf(frm_proc->cmd_buf[i][k].mem_handle,
 			&cpu_addr, &buf_len);
-		if (rc || !cpu_addr) {
+		if (rc || !cpu_addr || !buf_len) {
 			CAM_DBG(CAM_OPE, "get cmd buf fail %x",
 				hw_mgr->iommu_hdl);
 			return NULL;
 		}
+		rc = ope_validate_buff_offset(buf_len, &frm_proc->cmd_buf[i][k]);
+		if (rc)
+			return NULL;
 		cpu_addr = cpu_addr + frm_proc->cmd_buf[i][k].offset;
 
 		if (frm_proc->cmd_buf[i][k].type == OPE_CMD_BUF_TYPE_DIRECT) {

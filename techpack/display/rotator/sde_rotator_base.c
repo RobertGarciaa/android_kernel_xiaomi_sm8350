@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2012, 2015-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2012, 2015-2020, The Linux Foundation. All rights reserved.
  */
 #define pr_fmt(fmt)	"%s: " fmt, __func__
 
@@ -79,7 +80,7 @@ u32 sde_apply_comp_ratio_factor(u32 quota,
 	return quota;
 }
 
-#define RES_1080p	(1088*1920)
+#define RES_1080p		(1088*1920)
 #define RES_UHD		(3840*2160)
 #define RES_WQXGA	(2560*1600)
 #define XIN_HALT_TIMEOUT_US	0x4000
@@ -265,7 +266,9 @@ u32 sde_mdp_get_ot_limit(u32 width, u32 height, u32 pixfmt, u32 fps, u32 is_rd)
 			ot_lim = 16;
 		}
 	} else if (IS_SDE_MAJOR_SAME(mdata->mdss_version,
-				SDE_MDP_HW_REV_600) || is_yuv) {
+				SDE_MDP_HW_REV_600) ||
+				IS_SDE_MAJOR_SAME(mdata->mdss_version,
+				SDE_MDP_HW_REV_870) || is_yuv) {
 		if (res <= (RES_1080p * 30))
 			ot_lim = 2;
 		else if (res <= (RES_1080p * 60))
@@ -443,7 +446,7 @@ struct reg_bus_client *sde_reg_bus_vote_client_create(char *client_name)
 		return ERR_PTR(-ENOMEM);
 
 	mutex_lock(&sde_res->reg_bus_lock);
-	strlcpy(client->name, client_name, MAX_CLIENT_NAME_LEN);
+	strscpy(client->name, client_name, MAX_CLIENT_NAME_LEN);
 	client->usecase_ndx = VOTE_INDEX_DISABLE;
 	client->id = id;
 	SDEROT_DBG("bus vote client %s created:%pK id :%d\n", client_name,
@@ -507,10 +510,10 @@ int sde_update_reg_bus_vote(struct reg_bus_client *bus_client, u32 usecase_ndx)
 	}
 
 	if (ret) {
-		SDEROT_ERR("rotator: reg_bus_hdl set failed ab=%llu, ib=%llu\n",
+		pr_err("rotator: reg_bus_hdl set failed ab=%llu, ib=%llu\n",
 		       reg_bus_value->ab, reg_bus_value->ib);
 		if (sde_res->reg_bus_usecase_ndx == VOTE_INDEX_DISABLE)
-			SDEROT_ERR("rotator: reg_bus_hdl was disabled\n");
+			pr_err("rotator: reg_bus_hdl was disabled\n");
 	} else {
 		sde_res->reg_bus_usecase_ndx = max_usecase_ndx;
 	}
@@ -841,7 +844,7 @@ static int sde_mdp_bus_scale_register(struct sde_rot_data_type *mdata)
 	mdata->reg_bus_hdl = of_icc_get(&mdata->pdev->dev, "qcom,sde-reg-bus");
 
 	if (mdata->reg_bus_hdl == NULL) {
-		SDEROT_ERR("rotator: reg bus dt node missing\n");
+		pr_err("rotator: reg bus dt node missing\n");
 		return 0;
 	} else if (IS_ERR(mdata->reg_bus_hdl)) {
 		SDEROT_ERR("reg bus handle parsing failed\n");

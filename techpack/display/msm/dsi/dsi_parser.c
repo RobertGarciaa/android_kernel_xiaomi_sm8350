@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/delay.h>
@@ -206,7 +206,7 @@ static void dsi_parser_get_int_value(struct dsi_parser_prop *prop,
 		char *to_int, *tmp;
 		char item[SZ_128];
 
-		strlcpy(item, prop->items[i], SZ_128);
+		strscpy(item, prop->items[i], SZ_128);
 
 		tmp = item;
 
@@ -250,7 +250,7 @@ static bool dsi_parser_parse_prop(struct device *dev,
 	if (!prop->raw)
 		goto end;
 
-	strlcpy(prop->raw, buf, buf_len + 1);
+	strscpy(prop->raw, buf, buf_len + 1);
 
 	found = true;
 
@@ -573,7 +573,50 @@ int dsi_parser_read_u32(const struct device_node *np,
 	if (!prop->value)
 		goto end;
 
-	strlcpy(item, prop->value, SZ_128);
+	strscpy(item, prop->value, SZ_128);
+	property = item;
+	to_int = strsep(&property, "x");
+
+	if (!property) {
+		property = to_int;
+		base = 10;
+	} else {
+		base = 16;
+	}
+
+	rc = kstrtoint(property, base, out_value);
+	if (rc) {
+		DSI_ERR("prop=%s error(%d) converting %s, base=%d\n",
+			propname, rc, property, base);
+		goto end;
+	}
+
+	DSI_DEBUG("%s=%d\n", propname, *out_value);
+end:
+	return rc;
+}
+
+int dsi_parser_read_u32_index(const struct device_node *np,
+			const char *propname, u32 index, u32 *out_value)
+{
+	struct dsi_parser_node *node = (struct dsi_parser_node *)np;
+	struct dsi_parser_prop *prop;
+	char *property, *to_int, item[SZ_128];
+	int rc = 0, base;
+
+	prop = dsi_parser_search_property(node, propname);
+	if (!prop) {
+		DSI_DEBUG("%s not found\n", propname);
+		rc = -EINVAL;
+		goto end;
+	}
+
+	if (index >= prop->len) {
+		rc = -EINVAL;
+		goto end;
+	}
+
+	strscpy(item, prop->items[index], SZ_128);
 	property = item;
 	to_int = strsep(&property, "x");
 
@@ -616,7 +659,7 @@ int dsi_parser_read_u32_array(const struct device_node *np,
 		char item[SZ_128];
 		char *to_int, *tmp;
 
-		strlcpy(item, prop->items[i], SZ_128);
+		strscpy(item, prop->items[i], SZ_128);
 
 		tmp = item;
 
@@ -854,8 +897,13 @@ end:
 	return -EINVAL;
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+int dsi_parser_get_named_gpio(const struct device_node *np,
+				const char *propname, int index)
+#else
 int dsi_parser_get_named_gpio(struct device_node *np,
 				const char *propname, int index)
+#endif
 {
 	int gpio = -EINVAL;
 
@@ -882,6 +930,7 @@ void *dsi_parser_get_head_node(void *in,
 	buf = parser->buf;
 
 	memcpy(buf, data, size);
+	buf[size] = '\0';
 
 	strreplace(buf, '\n', ' ');
 	strreplace(buf, '\t', '*');
@@ -1228,7 +1277,7 @@ void *dsi_parser_get(struct device *dev)
 
 	parser->dev = dev;
 
-	strlcpy(parser->file_name, "dsi_prop", sizeof(parser->file_name));
+	strscpy(parser->file_name, "dsi_prop", sizeof(parser->file_name));
 
 	return parser;
 end:

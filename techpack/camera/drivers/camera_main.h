@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef CAMERA_MAIN_H
@@ -27,7 +28,7 @@ extern struct platform_driver isp_driver;
 #ifdef CONFIG_SPECTRA_TFE
 extern struct platform_driver cam_csid_ppi100_driver;
 extern struct platform_driver cam_tfe_driver;
-extern struct platform_driver cam_tfe_csid530_driver;
+extern struct platform_driver cam_tfe_csid_driver;
 #endif
 #ifdef CONFIG_SPECTRA_SENSOR
 extern struct platform_driver cam_res_mgr_driver;
@@ -37,9 +38,9 @@ extern struct platform_driver cam_actuator_platform_driver;
 extern struct platform_driver cam_sensor_platform_driver;
 extern struct platform_driver cam_eeprom_platform_driver;
 extern struct platform_driver cam_ois_platform_driver;
-#if IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2) || \
-	IS_REACHABLE(CONFIG_LEDS_QTI_FLASH)
 extern struct platform_driver cam_flash_platform_driver;
+#ifdef CONFIG_AF_NOISE_ELIMINATION
+extern struct platform_driver mot_actuator_platform_driver;
 #endif
 #endif
 #ifdef CONFIG_SPECTRA_ICP
@@ -85,7 +86,7 @@ static struct platform_driver *const cam_component_drivers[] = {
 #ifdef CONFIG_SPECTRA_TFE
 	&cam_csid_ppi100_driver,
 	&cam_tfe_driver,
-	&cam_tfe_csid530_driver,
+	&cam_tfe_csid_driver,
 #endif
 #ifdef CONFIG_SPECTRA_ISP
 	&cam_top_tpg_driver,
@@ -105,9 +106,9 @@ static struct platform_driver *const cam_component_drivers[] = {
 	&cam_sensor_platform_driver,
 	&cam_eeprom_platform_driver,
 	&cam_ois_platform_driver,
-#if IS_REACHABLE(CONFIG_LEDS_QPNP_FLASH_V2) || \
-	IS_REACHABLE(CONFIG_LEDS_QTI_FLASH)
 	&cam_flash_platform_driver,
+#ifdef CONFIG_AF_NOISE_ELIMINATION
+	&mot_actuator_platform_driver,
 #endif
 #endif
 #ifdef CONFIG_SPECTRA_ICP

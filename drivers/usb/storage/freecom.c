@@ -11,7 +11,7 @@
  *
  * This driver was developed with information provided in FREECOM's USB
  * Programmers Reference Guide.  For further information contact Freecom
- * (http://www.freecom.de/)
+ * (https://www.freecom.de/)
  */
 
 #include <linux/module.h>
@@ -29,7 +29,7 @@
 MODULE_DESCRIPTION("Driver for Freecom USB/IDE adaptor");
 MODULE_AUTHOR("David Brown <usb-storage@davidb.org>");
 MODULE_LICENSE("GPL");
-MODULE_IMPORT_NS(USB_STORAGE);
+MODULE_IMPORT_NS("USB_STORAGE");
 
 #ifdef CONFIG_USB_STORAGE_DEBUG
 static void pdump(struct us_data *us, void *ibuffer, int length);
@@ -119,7 +119,7 @@ static int init_freecom(struct us_data *us);
 { USB_DEVICE_VER(id_vendor, id_product, bcdDeviceMin, bcdDeviceMax), \
   .driver_info = (flags) }
 
-static struct usb_device_id freecom_usb_ids[] = {
+static const struct usb_device_id freecom_usb_ids[] = {
 #	include "unusual_freecom.h"
 	{ }		/* Terminating entry */
 };
@@ -141,7 +141,7 @@ MODULE_DEVICE_TABLE(usb, freecom_usb_ids);
 	.initFunction = init_function,	\
 }
 
-static struct us_unusual_dev freecom_unusual_dev_list[] = {
+static const struct us_unusual_dev freecom_unusual_dev_list[] = {
 #	include "unusual_freecom.h"
 	{ }		/* Terminating entry */
 };
@@ -431,7 +431,6 @@ static int freecom_transport(struct scsi_cmnd *srb, struct us_data *us)
 			     us->srb->sc_data_direction);
 		/* Return fail, SCSI seems to handle this better. */
 		return USB_STOR_TRANSPORT_FAILED;
-		break;
 	}
 
 	return USB_STOR_TRANSPORT_GOOD;
@@ -494,12 +493,12 @@ static void pdump(struct us_data *us, void *ibuffer, int length)
 	unsigned char *buffer = (unsigned char *) ibuffer;
 	int i, j;
 	int from, base;
-	size_t size = sizeof(line);
+
 	offset = 0;
 	for (i = 0; i < length; i++) {
 		if ((i & 15) == 0) {
 			if (i > 0) {
-				offset += scnprintf(line+offset, size-offset, " - ");
+				offset += sprintf (line+offset, " - ");
 				for (j = i - 16; j < i; j++) {
 					if (buffer[j] >= 32 && buffer[j] <= 126)
 						line[offset++] = buffer[j];
@@ -510,11 +509,11 @@ static void pdump(struct us_data *us, void *ibuffer, int length)
 				usb_stor_dbg(us, "%s\n", line);
 				offset = 0;
 			}
-			offset += scnprintf(line+offset, size-offset, "%08x:", i);
+			offset += sprintf (line+offset, "%08x:", i);
 		} else if ((i & 7) == 0) {
-			offset += scnprintf(line+offset, size-offset, " -");
+			offset += sprintf (line+offset, " -");
 		}
-		offset += scnprintf(line+offset, size-offset, " %02x", buffer[i] & 0xff);
+		offset += sprintf (line+offset, " %02x", buffer[i] & 0xff);
 	}
 
 	/* Add the last "chunk" of data. */
@@ -522,10 +521,10 @@ static void pdump(struct us_data *us, void *ibuffer, int length)
 	base = ((length - 1) / 16) * 16;
 
 	for (i = from + 1; i < 16; i++)
-		offset += scnprintf(line+offset, size-offset, "   ");
+		offset += sprintf (line+offset, "   ");
 	if (from < 8)
-		offset += scnprintf(line+offset, size-offset, "  ");
-	offset += scnprintf(line+offset, size-offset, " - ");
+		offset += sprintf (line+offset, "  ");
+	offset += sprintf (line+offset, " - ");
 
 	for (i = 0; i <= from; i++) {
 		if (buffer[base+i] >= 32 && buffer[base+i] <= 126)
@@ -535,7 +534,6 @@ static void pdump(struct us_data *us, void *ibuffer, int length)
 	}
 	line[offset] = 0;
 	usb_stor_dbg(us, "%s\n", line);
-	offset = 0;
 }
 #endif
 
