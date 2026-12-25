@@ -306,6 +306,10 @@ enum dsi_cmd_set_type {
 	DSI_CMD_SET_HBM_OFF,
 	DSI_CMD_SET_DC_ON,
 	DSI_CMD_SET_DC_OFF,
+	DSI_CMD_SET_MI_DOZE_HBM,
+	DSI_CMD_SET_MI_DOZE_HBM_NOLP,
+	DSI_CMD_SET_MI_DOZE_LBM,
+	DSI_CMD_SET_MI_DOZE_LBM_NOLP,
 	DSI_CMD_SET_MAX
 };
 
@@ -544,6 +548,7 @@ struct dsi_host_common_cfg {
 	u32 byte_intf_clk_div;
 	u32 dma_sched_line;
 	u32 dma_sched_window;
+	u32 clk_strength;
 	u32 vpadding;
 	bool line_insertion_enable;
 };

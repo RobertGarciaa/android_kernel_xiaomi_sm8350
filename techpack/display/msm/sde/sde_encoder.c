@@ -5359,6 +5359,7 @@ end:
 
 void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool config_changed)
 {
+	static bool first_run = true;
 	struct sde_encoder_virt *sde_enc;
 	struct sde_encoder_phys *phys;
 	struct sde_kms *sde_kms;
@@ -5411,6 +5412,21 @@ void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool config_changed)
 	if (sde_enc->autorefresh_solver_disable &&
 			!_sde_encoder_is_autorefresh_enabled(sde_enc))
 		_sde_encoder_update_rsc_client(drm_enc, true);
+
+	if (cmpxchg(&first_run, true, false) && sde_enc->crtc &&
+	    sde_enc->crtc->state &&
+	    drm_mode_vrefresh(&sde_enc->crtc->state->mode) != 60 &&
+	    sde_enc->cur_master && sde_enc->cur_master->connector) {
+		struct sde_connector *conn = to_sde_connector(sde_enc->cur_master->connector);
+		struct drm_event event = {
+			.type = DRM_EVENT_PANEL_DEAD,
+			.length = sizeof(bool),
+		};
+
+		conn->panel_dead = true;
+		msm_mode_object_event_notify(&conn->base.base,
+				conn->base.dev, &event, (u8 *)&conn->panel_dead);
+	}
 
 	SDE_ATRACE_END("encoder_kickoff");
 }

@@ -23,7 +23,9 @@
 #include "dsi_clk.h"
 #include "dsi_pwr.h"
 #include "sde_dbg.h"
+#include <drm/mi_disp_notifier.h>
 #include "dsi_parser.h"
+#include "mi_dsi_display.h"
 
 #define to_dsi_display(x) container_of(x, struct dsi_display, host)
 #define INT_BASE_10 10
@@ -1360,6 +1362,8 @@ int dsi_display_set_power(struct drm_connector *connector,
 		int power_mode, void *disp)
 {
 	struct dsi_display *display = disp;
+	struct mi_disp_notifier notify_data;
+	int disp_id;
 	int rc = 0;
 
 	if (!display || !display->panel) {
@@ -1367,17 +1371,28 @@ int dsi_display_set_power(struct drm_connector *connector,
 		return -EINVAL;
 	}
 
+	disp_id = mi_get_disp_id(display);
+	notify_data.data = &power_mode;
+	notify_data.disp_id = disp_id;
+
 	switch (power_mode) {
 	case SDE_MODE_DPMS_LP1:
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EARLY_EVENT, &notify_data);
 		rc = dsi_panel_set_lp1(display->panel);
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EVENT, &notify_data);
 		break;
 	case SDE_MODE_DPMS_LP2:
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EARLY_EVENT, &notify_data);
 		rc = dsi_panel_set_lp2(display->panel);
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EVENT, &notify_data);
 		break;
 	case SDE_MODE_DPMS_ON:
 		if ((display->panel->power_mode == SDE_MODE_DPMS_LP1) ||
-			(display->panel->power_mode == SDE_MODE_DPMS_LP2))
+			(display->panel->power_mode == SDE_MODE_DPMS_LP2)) {
+			mi_disp_notifier_call_chain(MI_DISP_DPMS_EARLY_EVENT, &notify_data);
 			rc = dsi_panel_set_nolp(display->panel);
+			mi_disp_notifier_call_chain(MI_DISP_DPMS_EVENT, &notify_data);
+		}
 		break;
 	case SDE_MODE_DPMS_OFF:
 	default:
@@ -5733,6 +5748,88 @@ static int dsi_display_init_ctrl(struct dsi_display *display)
  * @data:       Pointer to private data
  * Returns:     Zero on success
  */
+static int dsi_display_get_fps(struct dsi_display *display, u32 *fps)
+{
+	struct dsi_display_mode *cur_mode;
+	int ret = 0;
+
+	if (!display || !display->panel)
+		return -EINVAL;
+
+	mutex_lock(&display->display_lock);
+	cur_mode = display->panel->cur_mode;
+	if (cur_mode)
+		*fps = cur_mode->timing.refresh_rate;
+	else
+		ret = -EINVAL;
+	mutex_unlock(&display->display_lock);
+
+	return ret;
+}
+
+static ssize_t dynamic_fps_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	u32 fps = 0;
+	int rc;
+
+	if (!display) {
+		struct platform_device *pdev = to_platform_device(dev);
+		display = platform_get_drvdata(pdev);
+	}
+	if (!display)
+		return -EINVAL;
+
+	rc = dsi_display_get_fps(display, &fps);
+	if (rc)
+		return scnprintf(buf, PAGE_SIZE, "null\n");
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", fps);
+}
+static DEVICE_ATTR_RO(dynamic_fps);
+
+static struct attribute *mi_display_attrs[] = {
+	&dev_attr_dynamic_fps.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mi_display);
+
+static void dsi_mi_display_init(struct dsi_display *display)
+{
+	int disp_id = mi_get_disp_id(display);
+
+	if (IS_ERR_OR_NULL(display->class)) {
+		display->class = class_create("mi_display");
+		if (IS_ERR(display->class)) {
+			DSI_ERR("class_create failed, rc=%ld\n", PTR_ERR(display->class));
+			display->class = NULL;
+			return;
+		}
+	}
+	if (IS_ERR_OR_NULL(display->dev)) {
+		display->dev = device_create_with_groups(display->class,
+				&display->pdev->dev, 0, display,
+				mi_display_groups, "disp-DSI-%d", disp_id);
+		if (IS_ERR(display->dev)) {
+			DSI_ERR("device_create_with_groups failed, rc=%ld\n", PTR_ERR(display->dev));
+			display->dev = NULL;
+		}
+	}
+}
+
+static void dsi_mi_display_deinit(struct dsi_display *display)
+{
+	if (display->dev) {
+		device_unregister(display->dev);
+		display->dev = NULL;
+	}
+	if (display->class) {
+		class_destroy(display->class);
+		display->class = NULL;
+	}
+}
+
 static int dsi_display_bind(struct device *dev,
 		struct device *master,
 		void *data)
@@ -5913,6 +6010,7 @@ static int dsi_display_bind(struct device *dev,
 
 
 	msm_register_vm_event(master, dev, &vm_event_ops, (void *)display);
+	dsi_mi_display_init(display);
 
 	goto error;
 
@@ -5986,6 +6084,7 @@ static void dsi_display_unbind(struct device *dev,
 
 	atomic_set(&display->clkrate_change_pending, 0);
 	(void)dsi_display_debugfs_deinit(display);
+	dsi_mi_display_deinit(display);
 
 	mutex_unlock(&display->display_lock);
 }
@@ -6124,6 +6223,8 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 
 	if (!strcmp(display->display_type, "secondary"))
 		index = DSI_SECONDARY;
+
+	display->display_selection_type = index;
 
 	boot_disp = &boot_displays[index];
 	node = pdev->dev.of_node;
@@ -7982,6 +8083,17 @@ int dsi_display_set_mode(struct dsi_display *display,
 	SDE_EVT32(adj_mode.priv_info->mdp_transfer_time_us,
 			timing.h_active, timing.v_active, timing.refresh_rate,
 			adj_mode.priv_info->clk_rate_hz);
+
+	if (display->panel->cur_mode->timing.refresh_rate != timing.refresh_rate) {
+		struct mi_disp_notifier notify_data;
+		int fps = timing.refresh_rate;
+
+		notify_data.data = &fps;
+		notify_data.disp_id = mi_get_disp_id(display);
+		mi_disp_notifier_call_chain(MI_DISP_FPS_CHANGE_EVENT, &notify_data);
+		if (display->dev)
+			sysfs_notify(&display->dev->kobj, NULL, "dynamic_fps");
+	}
 
 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
 error:

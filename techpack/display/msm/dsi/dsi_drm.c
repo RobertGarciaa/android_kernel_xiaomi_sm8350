@@ -13,7 +13,9 @@
 #include "sde_connector.h"
 #include "dsi_drm.h"
 #include "sde_trace.h"
+#include <drm/mi_disp_notifier.h>
 #include "sde_dbg.h"
+#include "mi_dsi_display.h"
 #include "msm_drv.h"
 #include "sde_encoder.h"
 
@@ -205,6 +207,15 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	if (bridge->encoder->crtc->state->active_changed)
 		atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
 
+	{
+		struct mi_disp_notifier notify_data;
+		int power_mode = sde_connector_get_lp(c_bridge->display->drm_conn);
+
+		notify_data.data = &power_mode;
+		notify_data.disp_id = mi_get_disp_id(c_bridge->display);
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EARLY_EVENT, &notify_data);
+	}
+
 	/* By this point mode should have been validated through mode_fixup */
 	rc = dsi_display_set_mode(c_bridge->display,
 			&(c_bridge->dsi_mode), 0x0);
@@ -237,6 +248,14 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		DSI_ERR("[%d] DSI display enable failed, rc=%d\n",
 				c_bridge->id, rc);
 		(void)dsi_display_unprepare(c_bridge->display);
+	}
+	{
+		struct mi_disp_notifier notify_data;
+		int power_mode = sde_connector_get_lp(c_bridge->display->drm_conn);
+
+		notify_data.data = &power_mode;
+		notify_data.disp_id = mi_get_disp_id(c_bridge->display);
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EVENT, &notify_data);
 	}
 	SDE_ATRACE_END("dsi_display_enable");
 
@@ -330,7 +349,20 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		return;
 	}
 
+	if (!c_bridge || !c_bridge->display || !c_bridge->display->panel) {
+		DSI_ERR("Incorrect bridge details\n");
+		return;
+	}
+
 	display = c_bridge->display;
+	{
+		struct mi_disp_notifier notify_data;
+		int power_mode = sde_connector_get_lp(display->drm_conn);
+
+		notify_data.data = &power_mode;
+		notify_data.disp_id = mi_get_disp_id(display);
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EARLY_EVENT, &notify_data);
+	}
 
 	SDE_ATRACE_BEGIN("dsi_bridge_post_disable");
 	SDE_ATRACE_BEGIN("dsi_display_disable");
@@ -352,6 +384,14 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		       c_bridge->id, rc);
 		SDE_ATRACE_END("dsi_bridge_post_disable");
 		return;
+	}
+	{
+		struct mi_disp_notifier notify_data;
+		int power_mode = sde_connector_get_lp(display->drm_conn);
+
+		notify_data.data = &power_mode;
+		notify_data.disp_id = mi_get_disp_id(display);
+		mi_disp_notifier_call_chain(MI_DISP_DPMS_EVENT, &notify_data);
 	}
 	SDE_ATRACE_END("dsi_bridge_post_disable");
 }

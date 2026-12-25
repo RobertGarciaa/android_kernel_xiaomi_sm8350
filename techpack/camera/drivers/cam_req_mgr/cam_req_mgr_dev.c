@@ -29,7 +29,7 @@
 #include "cam_cpas_hw.h"
 #include "cam_mem_mgr_api.h"
 
-#define CAM_REQ_MGR_EVENT_MAX 30
+#define CAM_REQ_MGR_EVENT_MAX 120
 
 static struct cam_req_mgr_device g_dev;
 struct kmem_cache *g_cam_req_mgr_timer_cachep;

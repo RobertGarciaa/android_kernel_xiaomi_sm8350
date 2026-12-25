@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/qmi.h>
+#include <linux/hwid.h>
 
 #include "bus.h"
 #include "debug.h"
@@ -26,7 +27,11 @@
 #define BIN_BDF_FILE_NAME_GF		"bdwlang.bin"
 #define BIN_BDF_FILE_NAME_PREFIX	"bdwlan.b"
 #define BIN_BDF_FILE_NAME_GF_PREFIX	"bdwlang.b"
+#define ELF_BDF_FILE_NAME_K9		"bd_k9.elf"
+#define ELF_BDF_FILE_NAME_K9_GLOBAL	"bd_k9gl.elf"
+#define ELF_BDF_FILE_NAME_K9_JAPAN	"bd_k9jp.elf"
 #define REGDB_FILE_NAME			"regdb.bin"
+#define REGDB_FILE_NAME_XIAOMI		"regdb_xiaomi.bin"
 #define HDS_FILE_NAME			"hds.bin"
 #define CHIP_ID_GF_MASK			0x10
 
@@ -724,12 +729,25 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 				    filename_tmp, filename_len);
 		/* Board ID will be equal or less than 0xFF in GF mask case */
 		} else if (plat_priv->board_info.board_id == 0xFF) {
-			if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK)
+			if (get_hw_version_platform() == HARDWARE_PROJECT_K9) {
+				u32 hw_country_ver = get_hw_country_version();
+
+				if (hw_country_ver == (u32)CountryGlobal)
+					snprintf(filename_tmp, filename_len,
+						 ELF_BDF_FILE_NAME_K9_GLOBAL);
+				else if (hw_country_ver == (u32)CountryJapan)
+					snprintf(filename_tmp, filename_len,
+						 ELF_BDF_FILE_NAME_K9_JAPAN);
+				else
+					snprintf(filename_tmp, filename_len,
+						 ELF_BDF_FILE_NAME_K9);
+			} else if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK) {
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME_GF);
-			else
+			} else {
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME);
+			}
 		} else if (plat_priv->board_info.board_id < 0xFF) {
 			if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK)
 				snprintf(filename_tmp, filename_len,
@@ -777,7 +795,11 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 		}
 		break;
 	case CNSS_BDF_REGDB:
-		snprintf(filename_tmp, filename_len, REGDB_FILE_NAME);
+		if (get_hw_version_platform() > 0)
+			snprintf(filename_tmp, filename_len,
+				 REGDB_FILE_NAME_XIAOMI);
+		else
+			snprintf(filename_tmp, filename_len, REGDB_FILE_NAME);
 		break;
 	case CNSS_BDF_HDS:
 		snprintf(filename_tmp, filename_len, HDS_FILE_NAME);
@@ -3755,7 +3777,7 @@ int cnss_qmi_get_dms_mac(struct cnss_plat_data *plat_priv)
 	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
 		cnss_pr_err("QMI_DMS_GET_MAC_ADDRESS_REQ_V01 failed, result: %d, err: %d\n",
 			    resp.resp.result, resp.resp.error);
-		ret = -resp.resp.result;
+		ret = -EAGAIN;
 		goto out;
 	}
 	if (!resp.mac_address_valid ||

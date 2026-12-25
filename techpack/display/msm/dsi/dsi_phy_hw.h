@@ -133,6 +133,7 @@ struct dsi_phy_cfg {
 	struct dsi_lane_map lane_map;
 	bool force_clk_lane_hs;
 	enum dsi_phy_type phy_type;
+	unsigned long clk_strength;
 	unsigned long bit_clk_rate_hz;
 	struct dsi_split_link_config split_link;
 	u32 data_lanes;

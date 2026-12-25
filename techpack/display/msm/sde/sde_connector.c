@@ -156,12 +156,17 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 		brightness = c_conn->thermal_max_brightness;
 
 	display->panel->bl_config.brightness = brightness;
-	/* map UI brightness into driver backlight level with rounding */
-	bl_lvl = mult_frac(brightness, display->panel->bl_config.bl_max_level,
-			display->panel->bl_config.brightness_max_level);
+	if (brightness && display->panel->bl_config.brightness_max_level > 1) {
+		int bl_min = display->panel->bl_config.bl_min_level ?: 1;
+		int bl_range = display->panel->bl_config.bl_max_level - bl_min;
 
-	if (!bl_lvl && brightness)
-		bl_lvl = 1;
+		bl_lvl = bl_min + DIV_ROUND_CLOSEST((brightness - 1) * bl_range,
+				display->panel->bl_config.brightness_max_level - 1);
+	} else if (brightness) {
+		bl_lvl = display->panel->bl_config.bl_max_level;
+	} else {
+		bl_lvl = 0;
+	}
 
 	if (display->panel->bl_config.bl_remap &&
 			bl_lvl < ARRAY_SIZE(bl_lut)) {
@@ -1205,6 +1210,9 @@ void sde_connector_helper_bridge_disable(struct drm_connector *connector)
 	}
 
 	c_conn->allow_bl_update = false;
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI &&
+	    display && display->panel)
+		display->panel->bl_config.allow_bl_update = false;
 }
 
 void sde_connector_helper_bridge_post_disable(struct drm_connector *connector)
@@ -1241,6 +1249,9 @@ void sde_connector_helper_bridge_enable(struct drm_connector *connector)
 		sde_encoder_wait_for_event(c_conn->encoder,
 				MSM_ENC_TX_COMPLETE);
 	c_conn->allow_bl_update = true;
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI &&
+	    display && display->panel)
+		display->panel->bl_config.allow_bl_update = true;
 
 	if (!sde_in_trusted_vm(sde_kms) && c_conn->bl_device && !display->poms_pending) {
 		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;

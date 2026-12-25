@@ -21,6 +21,7 @@ LINUX_INC +=	-I$(DISPLAY_ROOT) \
 	-I$(DISPLAY_ROOT)/msm/dp \
 	-I$(DISPLAY_ROOT)/msm/dsi \
 	-I$(DISPLAY_ROOT)/msm/sde \
+	-I$(DISPLAY_ROOT)/msm/mi_disp \
 	-I$(DISPLAY_ROOT)/include/uapi/display \
 
 CDEFINES +=	-DANI_LITTLE_BYTE_ENDIAN \
@@ -210,5 +211,7 @@ msm_drm-$(CONFIG_DRM_MSM) += msm_atomic.o \
 			     msm_gem_prime.o \
 			     msm_gem_vma.o \
 			     msm_smmu.o \
-			     msm_prop.o
+			     msm_prop.o \
+			     mi_disp/mi_disp_notifier.o \
+			     mi_disp/mi_dsi_display.o
 

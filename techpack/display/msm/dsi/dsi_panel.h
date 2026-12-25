@@ -141,6 +141,8 @@ struct dsi_backlight_config {
 	u32 brightness_default_level;
 	/* level last sent to the panel, also while HBM/FOD HBM holds it */
 	u32 real_bl_level;
+	bool allow_bl_update;
+	u32 unset_bl_level;
 	/* digital dimming backlight LUT */
 	struct drm_msm_dimming_bl_lut *dimming_bl_lut;
 	u32 dimming_min_bl;
@@ -254,6 +256,12 @@ struct brightness_alpha_pair {
 	u8 alpha;
 };
 
+enum dsi_doze_mode_type {
+	DSI_DOZE_MODE_NOLP,
+	DSI_DOZE_MODE_LP_LBM,
+	DSI_DOZE_MODE_LP_HBM,
+};
+
 struct dsi_panel {
 	const char *name;
 	const char *type;
@@ -329,6 +337,9 @@ struct dsi_panel {
 	u8 fod_dim_alpha;
 	struct dsi_panel_calib_data calib_data;
 	struct dsi_panel_i2c_config i2c_config;
+	enum dsi_doze_mode_type doze_mode_active;
+	enum dsi_doze_mode_type doze_mode_requested;
+	bool aod_nolp_command_enabled;
 };
 
 static inline bool dsi_panel_ulps_feature_enabled(struct dsi_panel *panel)
