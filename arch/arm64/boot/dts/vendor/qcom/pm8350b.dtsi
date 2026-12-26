@@ -64,6 +64,7 @@
 			qcom,lra-period-us = <6667>;
 			qcom,drv-sig-shape = <WF_SINE>;
 			qcom,brake-sig-shape = <WF_SINE>;
+			qcom,brake-disable = <1>;
 			status = "disabled";
 
 			hap_swr_slave_reg: qcom,hap-swr-slave-reg {
@@ -205,6 +206,7 @@
 				regulator-max-microvolt = <6600000>;
 				qcom,swire-control;
 				regulator-allow-set-load;
+				qcom,ibb-enable-force-ccm-wa;
 			};
 		};
 
