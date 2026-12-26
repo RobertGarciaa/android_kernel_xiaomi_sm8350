@@ -1078,6 +1078,7 @@ static int haptics_get_closeloop_lra_period(
 	u8 val[2], rc_clk_cal;
 	bool auto_res_done;
 	u64 tmp;
+	u32 f0_min, f0_max, f0_default, f0_cnt;
 	int rc;
 
 	/* read RC_CLK_CAL enabling mode */
@@ -1213,6 +1214,24 @@ static int haptics_get_closeloop_lra_period(
 		tmp = div_u64(tmp, last_good_tlra_cl_sts);
 		tmp = div_u64(tmp, 293);
 		config->rc_clk_cal_count = div_u64(tmp, config->t_lra_us);
+
+		if (in_boot &&
+		    !of_property_read_u32(chip->dev->of_node, "qcom,lra-f0-min", &f0_min) &&
+		    !of_property_read_u32(chip->dev->of_node, "qcom,lra-f0-max", &f0_max) &&
+		    !of_property_read_u32(chip->dev->of_node, "qcom,lra-f0-default", &f0_default) &&
+		    !of_property_read_u32(chip->dev->of_node, "qcom,lra-f0-cal-count", &f0_cnt) &&
+		    f0_default) {
+			u32 xbl_f0 = USEC_PER_SEC / config->cl_t_lra_us;
+
+			if (xbl_f0 > f0_max || xbl_f0 < f0_min) {
+				dev_warn(chip->dev,
+					 "xbl f0 abnormal: %u (cal %#x), use default %u (cal %#x) for range %u-%u\n",
+					 xbl_f0, config->rc_clk_cal_count,
+					 f0_default, f0_cnt, f0_min, f0_max);
+				config->cl_t_lra_us = USEC_PER_SEC / f0_default;
+				config->rc_clk_cal_count = f0_cnt;
+			}
+		}
 	} else {
 		dev_err(chip->dev, "Can't get close-loop LRA period in rc_clk_cal mode %u\n",
 				rc_clk_cal);
@@ -1662,7 +1681,8 @@ static int haptics_open_loop_drive_config(struct haptics_chip *chip, bool en)
 		 * In the case of charger firmware enabling hBoost, force-VREG-ready will be
 		 * set/reset based on the VMAX_CLAMP notification.
 		 */
-		if (chip->clamped_vmax_mv == MAX_HV_VMAX_MV) {
+		if (!is_haptics_external_powered(chip) &&
+		    chip->clamped_vmax_mv == MAX_HV_VMAX_MV) {
 			rc = haptics_force_vreg_ready(chip, true);
 			if (rc < 0)
 				return rc;

@@ -1175,6 +1175,14 @@ config REGULATOR_QCOM_USB_VBUS
 	  Say M here if you want to include support for enabling the VBUS output
 	  as a module. The module will be named "qcom_usb_vbus_regulator".
 
+config REGULATOR_QPNP_AMOLED
+	tristate "QTI QPNP AMOLED regulator driver"
+	depends on SPMI || COMPILE_TEST
+	help
+	  This driver supports the QPNP AMOLED regulators (OLEDB, AB, IBB)
+	  found on Qualcomm PMICs such as PM8350B, including the IBB forced
+	  CCM workaround.
+
 config REGULATOR_RAA215300
 	tristate "Renesas RAA215300 driver"
 	select REGMAP_I2C
