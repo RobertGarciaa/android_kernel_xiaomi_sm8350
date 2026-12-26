@@ -28,4 +28,31 @@ config HAPTIC_POWER_ON
 	help
 	  Enable it when haptic power on.
 
+config SND_SOC_TFA98XX
+	bool "NXP TFA98xx speaker amplifier driver"
+	default n
+
+config AUDIO_XIAOMI_RENOIR
+	bool "Xiaomi renoir audio & TFADSP configuration"
+	default n
+
+config ELUS_PROXIMITY
+	bool "Elliptic Labs ultrasound proximity support"
+	default n
+
+config MIUS_PROXIMITY
+	bool "Xiaomi MIUS ultrasound proximity support"
+	default n
+
+config MIUS_IIO
+	bool "Xiaomi ultrasound proximity IIO buffer driver"
+	depends on IIO
+	select IIO_BUFFER
+	select IIO_TRIGGER
+	default n
+
+config MMHARDWARE_DETECTION
+	bool "Xiaomi multimedia hardware detection sysfs"
+	default n
+
 endif

@@ -62,6 +62,13 @@ LINUXINCLUDE    += \
                 -I$(LEGACY_PATH)/include/asoc \
                 -I$(LEGACY_PATH)/include
 
+ifeq ($(CONFIG_ELUS_PROXIMITY), y)
+LINUXINCLUDE    += -I$(LEGACY_PATH)/include/elliptic
+endif
+ifeq ($(CONFIG_MIUS_PROXIMITY), y)
+LINUXINCLUDE    += -I$(LEGACY_PATH)/include/mius
+endif
+
 ifeq ($(CONFIG_QTI_QUIN_GVM), y)
 ifeq ($(QTI_TECHPACK_KERNEL_6_1), true)
 LINUXINCLUDE    += \

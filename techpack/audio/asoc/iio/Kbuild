@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_MIUS_IIO) += us_prox_dlkm.o
+us_prox_dlkm-y := kefifo_buf.o us_prox.o

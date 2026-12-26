@@ -95,6 +95,15 @@ static inline void voice_mhi_exit(void)
 }
 #endif
 
+#ifdef CONFIG_ELUS_PROXIMITY
+int elliptic_driver_init(void);
+void elliptic_driver_exit(void);
+#endif
+#ifdef CONFIG_MIUS_PROXIMITY
+int mius_driver_init(void);
+void mius_driver_exit(void);
+#endif
+
 #ifdef CONFIG_DIGITAL_CDC_RSC_MGR
 void digital_cdc_rsc_mgr_init(void);
 void digital_cdc_rsc_mgr_exit(void);

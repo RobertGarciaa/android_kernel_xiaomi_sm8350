@@ -31,6 +31,7 @@
 #include <dsp/audio_notifier.h>
 #include <ipc/apr.h>
 #include <ipc/apr_tal.h>
+#include <linux/mmhardware_sysfs.h>
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/qcom_rproc.h>
 #include <trace/events/rproc_qcom.h>
@@ -328,6 +329,9 @@ static void apr_adsp_up(void)
 			pr_info("M - ADSP Ready\n");
 		#endif
 		apr_set_q6_state(APR_SUBSYS_LOADED);
+#ifdef CONFIG_MMHARDWARE_DETECTION
+		register_kobj_under_mmsysfs(MM_HW_ADSP, MM_HARDWARE_SYSFS_ADSP_FOLDER);
+#endif
 
 		spin_lock(&apr_priv->apr_lock);
 		if (apr_priv->is_initial_boot)
