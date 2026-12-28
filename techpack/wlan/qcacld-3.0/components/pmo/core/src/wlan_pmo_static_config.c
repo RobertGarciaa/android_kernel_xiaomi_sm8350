@@ -25,6 +25,12 @@
 #include "wlan_pmo_main.h"
 #include "wlan_pmo_wow.h"
 #include "wlan_pmo_obj_mgmt_public_struct.h"
+#include <linux/moduleparam.h>
+
+/* Rate limit RAs in firmware even when APF is on; read when Wi-Fi connects */
+static bool ra_limit_with_apf = true;
+module_param(ra_limit_with_apf, bool, 0644);
+MODULE_PARM_DESC(ra_limit_with_apf, "Rate limit router advertisements in firmware even with APF on");
 
 static const uint8_t arp_ptrn[] = {0x08, 0x06};
 static const uint8_t arp_mask[] = {0xff, 0xff};
@@ -381,11 +387,14 @@ void pmo_register_wow_default_patterns(struct wlan_objmgr_vdev *vdev)
 		}
 
 		/*
-		 * No need for configuring RA filter while APF is enabled, since
-		 * APF internally handles RA filtering.
+		 * APF drops an RA only while its filter for that router is
+		 * still valid, and Android ages the filter with the shortest
+		 * lifetime in the RA. Rate-limit RAs in firmware even with
+		 * APF enabled so routers with short RDNSS lifetimes do not
+		 * repeatedly wake the device in standby.
 		 */
 		if (psoc_ctx->psoc_cfg.ra_ratelimit_enable &&
-		    !pmo_intersect_apf(psoc_ctx)) {
+		    (ra_limit_with_apf || !pmo_intersect_apf(psoc_ctx))) {
 			pmo_debug("Config STA RA wow pattern vdev_id %d",
 				  vdev_id);
 			pmo_tgt_send_ra_filter_req(vdev);

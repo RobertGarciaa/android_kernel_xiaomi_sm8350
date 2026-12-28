@@ -21,6 +21,7 @@ struct qcom_reboot_reason {
 	struct notifier_block panic_nb;
 	struct notifier_block restart_nb;
 	struct nvmem_cell *nvmem_cell;
+	bool in_panic;
 };
 
 struct poweroff_reason {
@@ -89,6 +90,13 @@ static int qcom_restart_reason_reboot(struct notifier_block *this,
 		struct qcom_reboot_reason, restart_nb);
 	struct poweroff_reason *reason;
 
+	if (reboot->in_panic) {
+		nvmem_cell_write(reboot->nvmem_cell,
+				 &reasons[RESTART_REASON_PANIC].pon_reason,
+				 sizeof(reasons[RESTART_REASON_PANIC].pon_reason));
+		return NOTIFY_DONE;
+	}
+
 	if (!cmd)
 		return NOTIFY_OK;
 
@@ -111,9 +119,12 @@ static int panic_prep_restart(struct notifier_block *this,
 	struct qcom_reboot_reason *reboot = container_of(this,
 		struct qcom_reboot_reason, panic_nb);
 
-	nvmem_cell_write(reboot->nvmem_cell,
-			&reasons[RESTART_REASON_PANIC].pon_reason,
-			sizeof(reasons[RESTART_REASON_PANIC].pon_reason));
+	/*
+	 * Defer the nvmem write until restart_handler (after kmsg_dump) so we
+	 * never call kzalloc(GFP_KERNEL)/SPMI in atomic panic context before
+	 * ramoops/pstore has captured the crash log.
+	 */
+	reboot->in_panic = true;
 	return NOTIFY_DONE;
 }
 
