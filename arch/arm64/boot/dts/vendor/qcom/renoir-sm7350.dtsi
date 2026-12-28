@@ -118,6 +118,7 @@ And public attribution of xiaomi platforms(like K9 and so and)
 		debounce-time = <30>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&ant2_ctrl_irq &ant5_ctrl_irq>;
+		status = "disabled";
 	};
 };
 

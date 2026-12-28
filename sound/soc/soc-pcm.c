@@ -1587,8 +1587,13 @@ int dpcm_add_paths(struct snd_soc_pcm_runtime *fe, int stream,
 	struct snd_pcm_substream *fe_substream = snd_soc_dpcm_get_substream(fe, stream);
 	int i, new = 0, err;
 
-	/* don't connect if FE is not running */
-	if (!fe_substream->runtime && !fe->fe_compr)
+	/*
+	 * don't connect if FE is not running. fe_substream is NULL when the
+	 * FE PCM stream has not been opened yet; vendor ASoC code updates DAPM
+	 * routes from a kcontrol write before that (e.g. tx_macro_put_dec_enum
+	 * during call setup), so guard it instead of dereferencing NULL.
+	 */
+	if (!fe_substream || (!fe_substream->runtime && !fe->fe_compr))
 		return new;
 
 	/* Create any new FE <--> BE connections */

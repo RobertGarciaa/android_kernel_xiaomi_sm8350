@@ -204,6 +204,11 @@ static void qcom_glink_smem_release(struct device *dev)
 	kfree(dev);
 }
 
+static const struct device_type glink_smem_dev_type = {
+	.name = "qcom_glink_smem",
+	.pm = &glink_native_pm_ops,
+};
+
 struct qcom_glink *qcom_glink_smem_register(struct device *parent,
 					    struct device_node *node)
 {
@@ -222,6 +227,7 @@ struct qcom_glink *qcom_glink_smem_register(struct device *parent,
 
 	dev->parent = parent;
 	dev->of_node = node;
+	dev->type = &glink_smem_dev_type;
 	dev->release = qcom_glink_smem_release;
 	dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
 	ret = device_register(dev);

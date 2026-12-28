@@ -8965,6 +8965,21 @@ int dsi_display_enable(struct dsi_display *display)
 		DSI_DEBUG("cont splash enabled, display enable not required\n");
 		dsi_display_panel_id_notification(display);
 
+		/*
+		 * Bootloader leaves the panel in its default 60 Hz mode during
+		 * cont-splash, while Android's first modeset may target 90 Hz.
+		 * Send the active mode's timing-switch DCS command so the panel
+		 * DDIC TE matches cur_mode immediately after boot.
+		 */
+		if (!display->trusted_vm_env) {
+			mutex_lock(&display->display_lock);
+			rc = dsi_panel_switch(display->panel);
+			if (rc)
+				DSI_ERR("[%s] failed to switch DSI panel mode, rc=%d\n",
+					display->name, rc);
+			mutex_unlock(&display->display_lock);
+		}
+
 		return 0;
 	}
 

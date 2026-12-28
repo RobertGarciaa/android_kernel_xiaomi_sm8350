@@ -102,6 +102,17 @@ static const struct iio_trigger_ops us_sensor_trigger_ops = {
 	//.owner = THIS_MODULE,
 };
 
+/*
+ * The MIUS data path pushes samples from us_afe_callback(), so the trigger
+ * interrupt is never raised. IIO still requests the poll function's IRQ when
+ * a triggered buffer is enabled, and request_threaded_irq() rejects a NULL
+ * handler/thread pair, so provide a no-op handler.
+ */
+static irqreturn_t us_prox_trigger_handler(int irq, void *p)
+{
+	return IRQ_HANDLED;
+}
+
 int us_setup_trigger_sensor(struct iio_dev *indio_dev)
 {
 	struct iio_trigger *trigger;
@@ -254,7 +265,7 @@ static int us_proximity_iio_setup(struct us_prox_data *data)
 
 	priv_data = iio_priv(idev);
 	*priv_data = data;
-	ret = us_trigger_buffer_setup(idev, NULL, NULL,
+	ret = us_trigger_buffer_setup(idev, us_prox_trigger_handler, NULL,
 					&us_buffer_setup_ops);
 	if (ret < 0)
 		goto free_iio_p;

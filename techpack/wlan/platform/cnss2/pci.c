@@ -2356,7 +2356,8 @@ retry_mhi_suspend:
 			ret = cnss_mhi_pm_fast_resume(pci_priv, true);
 			cnss_pci_allow_l1(&pci_priv->pci_dev->dev);
 		} else {
-			if (pci_priv->device_id == QCA6390_DEVICE_ID)
+			if (pci_priv->device_id == QCA6390_DEVICE_ID ||
+			    pci_priv->device_id == QCA6490_DEVICE_ID)
 				ret = cnss_mhi_pm_force_resume(pci_priv);
 			else
 				ret = mhi_pm_resume(pci_priv->mhi_ctrl);

@@ -217,8 +217,11 @@ static int kgsl_memdesc_add_range(struct kgsl_mem_entry *target,
 				 */
 				temp = bind_range_create(last + 1, cur->range.last,
 					cur->entry);
-				/* FIXME: Uhoh, this would be bad */
-				BUG_ON(IS_ERR(temp));
+				if (IS_ERR(temp)) {
+					ret = PTR_ERR(temp);
+					interval_tree_insert(node, &memdesc->ranges);
+					goto error;
+				}
 
 				interval_tree_insert(&temp->range,
 					&memdesc->ranges);

@@ -10,3 +10,80 @@
 	qcom,board-id = <34 0>;
 	xiaomi,board-id = <6 0>;
 };
+
+&reserved_memory {
+	ramoops@b0000000 {
+		compatible = "ramoops";
+		reg = <0x0 0xb0000000 0x0 0x400000>;
+		no-map;
+		record-size = <0x40000>;
+		console-size = <0x100000>;
+		pmsg-size = <0x100000>;
+		mem-type = <0>;
+		ecc-size = <16>;
+	};
+};
+
+/*
+ * Disable unbound/unused nodes so fw_devlink sync_state() completes on
+ * gcc-shima, dispcc-shima, rpmh-regulator-*, mc_virt, aggre2_noc, and
+ * mmss_noc — unblocking hardware CXSD/AOSD deep sleep and DDR scaling.
+ */
+&sde_dp {
+	status = "disabled";
+};
+
+&debugcc {
+	status = "disabled";
+};
+
+&pm8350b_amoled_ecm {
+	status = "disabled";
+};
+
+&spmi_debug_bus {
+	status = "disabled";
+};
+
+&replicator_qdss {
+	status = "disabled";
+};
+
+&replicator_swao {
+	status = "disabled";
+};
+
+&{/soc/pil_scm_pas} {
+	status = "disabled";
+};
+
+&{/soc/qcom,venus@aab0000} {
+	status = "disabled";
+};
+
+&{/soc/qcom,evass@abb0000} {
+	status = "disabled";
+};
+
+/* Unused on QCA6490 (uses cnss_wlan_mem; avoids overlap with pil_cdsp_mem) */
+&pil_wlan_mem {
+	status = "disabled";
+};
+
+&qupv3_se5_i2c {
+	nq@64 {
+		status = "disabled";
+	};
+};
+
+&{/soc/qcom,pmic_glink_log/qcom,spmi_glink_debug/spmi@1/qcom,smb1394-debug@b} {
+	status = "disabled";
+};
+
+&{/soc/qcom,pmic_glink_log/qcom,spmi_glink_debug/spmi@1/qcom,smb1394-debug@c} {
+	status = "disabled";
+};
+
+&tdm_hsif0_tx {
+	status = "disabled";
+};
