@@ -53,6 +53,9 @@
 #include <linux/workqueue.h>
 #include <linux/wait.h>
 #include <linux/time.h>
+#include <linux/rtc.h>
+#include <linux/pinctrl/consumer.h>
+#include <uapi/linux/time_types.h>
 #include <linux/jiffies.h>
 #include <linux/fs.h>
 #include <linux/proc_fs.h>
@@ -155,8 +158,8 @@ struct tp_raw {
 };
 
 struct tp_frame {
-	struct timeval tv0;
-	struct timeval tv;
+	struct __kernel_old_timeval tv0;
+	struct __kernel_old_timeval tv;
 	char tp_raw[sizeof(struct tp_raw)];
 };
 

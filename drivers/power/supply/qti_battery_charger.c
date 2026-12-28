@@ -142,13 +142,14 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 		if (!rc) {
 			pr_err("Error, timed out sending message\n");
 			mutex_unlock(&bcdev->rw_lock);
+			return -ETIMEDOUT;
 		}
 
 		rc = 0;
 	}
 	mutex_unlock(&bcdev->rw_lock);
 
-	return 0;
+	return rc;
 }
 
 int write_property_id(struct battery_chg_dev *bcdev,
@@ -694,6 +695,7 @@ static int usb_psy_set_icl(struct battery_chg_dev *bcdev, u32 prop_id, int val)
 	rc = read_property_id(bcdev, pst, USB_ADAP_TYPE);
 	if (rc < 0) {
 		pr_err("Failed to read prop USB_ADAP_TYPE, rc=%d\n", rc);
+		return rc;
 	}
 
 	/* Allow this only for SDP or USB_PD and not for other charger types */
@@ -1206,6 +1208,7 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 	if (IS_ERR(bcdev->psy_list[PSY_TYPE_BATTERY].psy)) {
 		rc = PTR_ERR(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
 		pr_err("Failed to register battery power supply, rc=%d\n", rc);
+		return rc;
 	}
 	psy = bcdev->psy_list[PSY_TYPE_BATTERY].psy;
 #if defined(CONFIG_BQ_FUEL_GAUGE)
@@ -1218,6 +1221,7 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 	if (IS_ERR(bcdev->psy_list[PSY_TYPE_USB].psy)) {
 		rc = PTR_ERR(bcdev->psy_list[PSY_TYPE_USB].psy);
 		pr_err("Failed to register USB power supply, rc=%d\n", rc);
+		return rc;
 	}
 
 	bcdev->psy_list[PSY_TYPE_WLS].psy =
@@ -1225,6 +1229,7 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 	if (IS_ERR(bcdev->psy_list[PSY_TYPE_WLS].psy)) {
 		rc = PTR_ERR(bcdev->psy_list[PSY_TYPE_WLS].psy);
 		pr_err("Failed to register wireless power supply, rc=%d\n", rc);
+		return rc;
 	}
 
 	return 0;
@@ -1290,7 +1295,8 @@ static int wireless_fw_send_firmware(struct battery_chg_dev *bcdev,
 		pr_debug("sending FW chunk %u\n", i + 1);
 		rc = battery_chg_fw_write(bcdev, &msg, sizeof(msg));
 		if (rc < 0)
-		}
+			return rc;
+	}
 
 	if (partial_chunk_size) {
 		msg.fw_chunk_id = i + 1;
@@ -1300,7 +1306,8 @@ static int wireless_fw_send_firmware(struct battery_chg_dev *bcdev,
 		pr_debug("sending partial FW chunk %u\n", i + 1);
 		rc = battery_chg_fw_write(bcdev, &msg, sizeof(msg));
 		if (rc < 0)
-		}
+			return rc;
+	}
 
 	return 0;
 }
@@ -1458,6 +1465,7 @@ static ssize_t wireless_fw_version_show(const struct class *c,
 	rc = battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
 	if (rc < 0) {
 		pr_err("Failed to get FW version rc=%d\n", rc);
+		return rc;
 	}
 
 	return scnprintf(buf, PAGE_SIZE, "%#x\n", bcdev->wls_fw_version);
@@ -1871,7 +1879,7 @@ static const struct attribute_group *battery_class_groups[] = {
 static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev)
 {
 	int rc;
-	struct dentry *dir, *file;
+	struct dentry *dir;
 
 	dir = debugfs_create_dir("battery_charger", NULL);
 	if (IS_ERR(dir)) {
@@ -1881,19 +1889,8 @@ static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev)
 		return;
 	}
 
-	file = debugfs_create_bool("block_tx", 0600, dir, &bcdev->block_tx);
-	if (IS_ERR(file)) {
-		rc = PTR_ERR(file);
-		pr_err("Failed to create block_tx debugfs file, rc=%d\n",
-			rc);
-		goto error;
-	}
-
+	debugfs_create_bool("block_tx", 0600, dir, &bcdev->block_tx);
 	bcdev->debugfs_dir = dir;
-
-	return;
-error:
-	debugfs_remove_recursive(dir);
 }
 #else
 static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev) { }
@@ -1958,6 +1955,7 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 					&bcdev->thermal_levels[1], len);
 	if (rc < 0) {
 		pr_err("Error in reading qcom,thermal-mitigation, rc=%d\n", rc);
+		return rc;
 	}
 
 	bcdev->num_thermal_levels = MAX_THERMAL_LEVEL;
@@ -2044,7 +2042,8 @@ static int fb_notifier_callback(struct notifier_block *nb,
 		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				XM_PROP_FB_BLANK_STATE, bcdev->blank_state);
 		if (rc < 0)
-		}
+			return rc;
+	}
 	return NOTIFY_OK;
 }
 
@@ -2129,6 +2128,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 		if (rc != -EPROBE_DEFER)
 			dev_err(dev, "Error in registering with pmic_glink %d\n",
 				rc);
+		return rc;
 	}
 
 	bcdev->initialized = true;

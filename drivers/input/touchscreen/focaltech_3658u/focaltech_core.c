@@ -89,7 +89,7 @@ void mi_touch_printk_utc(const char *level, const char *format, ...)
 	va_list args;
 
 	ktime_get_real_ts64(&ts);
-	rtc_time_to_tm(ts.tv_sec, &tm);
+	rtc_time64_to_tm(ts.tv_sec, &tm);
 
 	va_start(args, format);
 	vaf.fmt = format;
@@ -840,13 +840,13 @@ static int fts_read_raw(struct fts_ts_data *ts_data, u8 *data, u32 datalen)
 	return ret;
 }
 
-static struct timeval get_timeval(const s64 nsec)
+static struct __kernel_old_timeval get_timeval(const s64 nsec)
 {
-	struct timespec ts = ns_to_timespec(nsec);
-	struct timeval tv;
+	struct timespec64 ts = ns_to_timespec64(nsec);
+	struct __kernel_old_timeval tv;
 
 	tv.tv_sec = ts.tv_sec;
-	tv.tv_usec = (suseconds_t) ts.tv_nsec / 1000;
+	tv.tv_usec = ts.tv_nsec / 1000;
 
 	return tv;
 }
@@ -870,9 +870,9 @@ static irqreturn_t fts_irq_handler(int irq, void *data)
 #endif
 	pm_stay_awake(fts_data->dev);
 	if (fts_data->enable_touch_raw) {
-		fts_data->tp_frame.tv = get_timeval(ktime_get());
+		fts_data->tp_frame.tv = get_timeval(ktime_to_ns(ktime_get()));
 		fts_read_raw(fts_data, fts_data->tp_frame.tp_raw, read_size);
-		fts_data->tp_frame.tv0 = get_timeval(ktime_get());
+		fts_data->tp_frame.tv0 = get_timeval(ktime_to_ns(ktime_get()));
 	} else {
 		fts_irq_read_report();
 	}
@@ -1389,15 +1389,17 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
 	}
 
 	/* reset, irq gpio info */
-	pdata->reset_gpio = of_get_named_gpio_flags(np, "focaltech,reset-gpio",
-						0, &pdata->reset_gpio_flags);
-	if (pdata->reset_gpio < 0)
+	ret = of_get_named_gpio(np, "focaltech,reset-gpio", 0);
+	if (ret < 0)
 		FTS_ERROR("Unable to get reset_gpio");
+	else
+		pdata->reset_gpio = ret;
 
-	pdata->irq_gpio = of_get_named_gpio_flags(np, "focaltech,irq-gpio",
-					  0, &pdata->irq_gpio_flags);
-	if (pdata->irq_gpio < 0)
+	ret = of_get_named_gpio(np, "focaltech,irq-gpio", 0);
+	if (ret < 0)
 		FTS_ERROR("Unable to get irq_gpio");
+	else
+		pdata->irq_gpio = ret;
 
 	ret = of_property_read_u32(np, "focaltech,max-touch-number", &temp_val);
 	if (ret < 0) {

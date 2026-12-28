@@ -66,21 +66,7 @@
 };
 
 &sdhc_1 {
-	status = "ok";
-
-	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&sdc1_on>;
-	pinctrl-1 = <&sdc1_off>;
-
-	vdd-supply = <&L7B>;
-	qcom,vdd-voltage-level = <2960000 2960000>;
-	qcom,vdd-current-level = <0 570000>;
-
-	vdd-io-supply = <&S10B>;
-	qcom,vdd-io-always-on;
-	qcom,vdd-io-lpm-sup;
-	qcom,vdd-io-voltage-level = <1800000 1800000>;
-	qcom,vdd-io-current-level = <0 325000>;
+	status = "disabled";
 };
 
 &sdhc_2 {
@@ -89,6 +75,9 @@
 	pinctrl-names = "default", "sleep";
 	pinctrl-0 = <&sdc2_on>;
 	pinctrl-1 = <&sdc2_off>;
+
+	vmmc-supply = <&L9C>;
+	vqmmc-supply = <&L6C>;
 
 	vdd-supply = <&L9C>;
 	qcom,vdd-voltage-level = <2960000 2960000>;

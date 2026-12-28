@@ -3138,7 +3138,7 @@ static void goodix_ts_remove(struct platform_device *pdev)
 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
 
 	if (goodix_unregister_all_module())
-		return -EBUSY;
+		return;
 
 	goodix_ts_unregister_notifier(&core_data->ts_notifier);
 

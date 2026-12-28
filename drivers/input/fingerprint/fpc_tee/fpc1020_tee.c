@@ -41,6 +41,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/pm_wakeup.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pinctrl/qcom-pinctrl.h>
 #include <drm/drm_bridge.h>
 #ifndef FPC_DRM_INTERFACE_WA
@@ -237,14 +238,14 @@ static int request_vreg_gpio(struct fpc1020_data *fpc1020, bool enable)
 
 release_irq_gpio:
 		if (gpio_is_valid(fpc1020->irq_gpio)) {
-			devm_gpio_free(dev, fpc1020->irq_gpio);
+			gpio_free(fpc1020->irq_gpio);
 			fpc1020->irq_gpio = FPC_GPIO_NO_DEFAULT;
 			dev_info(dev, "fpc irq gpio released successfully!\n");
 		}
 
 release_vreg_gpio:
 		if (gpio_is_valid(fpc1020->vdd1v8_gpio)) {
-			devm_gpio_free(dev, fpc1020->vdd1v8_gpio);
+			gpio_free(fpc1020->vdd1v8_gpio);
 			fpc1020->vdd1v8_gpio = FPC_GPIO_NO_DEFAULT;
 			vreg_conf[0].gpio = FPC_GPIO_NO_DEFAULT;
 			dev_info(dev, "fpc vreg gpio released successfully!\n");
@@ -919,7 +920,7 @@ static int fpc1020_request_named_gpio(struct fpc1020_data *fpc1020,
 	}
 	*gpio = rc;
 
-	rc = devm_gpio_request(dev, *gpio, label);
+	rc = gpio_request(*gpio, label);
 	if (rc) {
 		dev_err(dev, "failed to request gpio %d\n", *gpio);
 		return FPC_GPIO_REQUEST_FAIL;
@@ -1084,6 +1085,7 @@ static void fpc1020_remove(struct platform_device *pdev)
 	mi_disp_unregister_client(&fpc1020->notifier);
 #endif
 	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
+	(void)request_vreg_gpio(fpc1020, false);
 	mutex_destroy(&fpc1020->lock);
 	wakeup_source_unregister(fpc1020->ttw_wl);
 	(void)vreg_setup(fpc1020, "vdd_ana", false);
