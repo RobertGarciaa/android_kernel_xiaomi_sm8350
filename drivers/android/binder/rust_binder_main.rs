@@ -318,6 +318,11 @@ fn ptr_align(value: usize) -> Option<usize> {
     Some(value.checked_add(size)? & !size)
 }
 
+fn u64_align(value: usize) -> Option<usize> {
+    let size = size_of::<u64>() - 1;
+    Some(value.checked_add(size)? & !size)
+}
+
 // SAFETY: We call register in `init`.
 static BINDER_SHRINKER: Shrinker = unsafe { Shrinker::new() };
 
@@ -356,7 +361,14 @@ impl kernel::Module for BinderModule {
         BINDER_SHRINKER.register(kernel::c_str!("android-binder"))?;
 
         // SAFETY: The module is being loaded, so we can initialize binderfs.
-        unsafe { kernel::error::to_result(binderfs::init_rust_binderfs())? };
+        let ret = unsafe { binderfs::init_rust_binderfs() };
+        if ret != 0 {
+            // SAFETY: We registered the shrinker above. Binderfs registration
+            // did not succeed, so no Binder device was exposed and no page range
+            // can use the shrinker.
+            unsafe { BINDER_SHRINKER.unregister() };
+            return Err(Error::from_errno(ret));
+        }
 
         Ok(Self {
             _netlink: Some(netlink),
@@ -446,7 +458,10 @@ unsafe extern "C" fn rust_binder_open(
     match unsafe { BinderfsProcFile::new(inode, process.task.pid()) } {
         Ok(Some(file)) => process.inner.lock().binderfs_file = Some(file),
         Ok(None) => { /* pid already exists */ }
-        Err(err) => return err.to_errno(),
+        Err(err) => {
+            process.ctx.deregister_process(&process);
+            return err.to_errno();
+        }
     }
 
     // SAFETY: This file is associated with Rust binder, so we own the `private_data` field.

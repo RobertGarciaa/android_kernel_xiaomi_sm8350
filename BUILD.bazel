@@ -219,9 +219,11 @@ filegroup(
         "gki/aarch64/symbols/mtk",
         "gki/aarch64/symbols/nvidia",
         "gki/aarch64/symbols/oplus",
+        "gki/aarch64/symbols/paragon",
         "gki/aarch64/symbols/pixel",
         "gki/aarch64/symbols/pixel_watch",
         "gki/aarch64/symbols/qcom",
+        "gki/aarch64/symbols/rockchip",
         "gki/aarch64/symbols/transsion",
         "gki/aarch64/symbols/trusty",
         "gki/aarch64/symbols/type_visibility",
@@ -272,6 +274,7 @@ common_kernel(
     additional_kmi_symbol_lists = [":aarch64_additional_kmi_symbol_lists"],
     arch = "arm64",
     build_gki_artifacts = True,
+    clang_autofdo_profile = ":gki/aarch64/afdo/kernel.afdo",
     ddk_headers_archive = ":kernel_aarch64_ddk_headers_archive",
     ddk_module_headers = [":all_headers_aarch64"],
     defconfig = "arch/arm64/configs/gki_defconfig",
@@ -331,9 +334,7 @@ common_kernel(
     additional_kmi_symbol_lists = [":x86_64_additional_kmi_symbol_lists"],
     arch = "x86_64",
     build_gki_artifacts = True,
-    # We use aarch64 here because it's readily available and improves performance.
-    # See b/500458317 for more on x86_64 collection efforts.
-    clang_autofdo_profile = ":gki/aarch64/afdo/kernel.afdo",
+    clang_autofdo_profile = ":gki/x86_64/afdo/kernel.afdo",
     ddk_headers_archive = ":kernel_x86_64_ddk_headers_archive",
     ddk_module_headers = [":all_headers_x86_64"],
     defconfig = "arch/x86/configs/gki_defconfig",
@@ -1713,10 +1714,12 @@ ddk_headers(
 ddk_headers(
     name = "all_headers_allowlist_aarch64",
     hdrs = [
+        "drivers/dma-buf/heaps/recycle_helper.h",
         "drivers/dma/dmaengine.h",
         "drivers/extcon/extcon.h",
         "drivers/opp/opp.h",
         "drivers/pci/controller/dwc/pcie-designware.h",
+        "drivers/pci/controller/pci-host-common.h",
         "drivers/pci/pci.h",
         "drivers/thermal/thermal_core.h",
         "drivers/thermal/thermal_debugfs.h",
@@ -1742,9 +1745,11 @@ ddk_headers(
         "arch/arm64/include",
         "arch/arm64/include/uapi",
         "drivers/dma",
+        "drivers/dma-buf/heaps",
         "drivers/extcon",
         "drivers/opp",
         "drivers/pci",
+        "drivers/pci/controller",
         "drivers/pci/controller/dwc",
         "drivers/thermal",
         "drivers/ufs",
@@ -1777,6 +1782,7 @@ ddk_headers(
 ddk_headers(
     name = "all_headers_allowlist_x86_64",
     hdrs = [
+        "drivers/dma-buf/heaps/recycle_helper.h",
         ":all_headers_allowlist_common_globs",
         ":all_headers_allowlist_x86_64_globs",
         ":ipu6_headers",
@@ -1787,6 +1793,7 @@ ddk_headers(
     linux_includes = [
         "arch/x86/include",
         "arch/x86/include/uapi",
+        "drivers/dma-buf/heaps",
         "include",
         "include/uapi",
     ],
@@ -3062,6 +3069,44 @@ cc_binary_with_abi(
 )
 
 cc_binary_with_abi(
+    name = "kselftest_dmabuf_heap_recycle",
+    srcs = [
+        "include/uapi/linux/dma-buf.h",
+        "include/uapi/linux/dma-heap.h",
+        "include/uapi/linux/wrapfd.h",
+        "tools/testing/selftests/dmabuf-heaps/dmabuf-heap-recycle.c",
+    ],
+    copts = _KSELFTEST_COPTS,
+    includes = [
+        "include/uapi",
+        "tools/include",
+        "tools/testing/selftests",
+    ],
+    linkopts = ["-static"],
+    path_prefix = _KSELFTEST_DIR,
+    visibility = ["//visibility:private"],
+    deps = [":kselftest_headers_lib"],
+)
+
+cc_binary_with_abi(
+    name = "kselftest_dmabuf_heap_recycle_bench",
+    srcs = [
+        "include/uapi/linux/dma-heap.h",
+        "tools/testing/selftests/dmabuf-heaps/dmabuf-heap-recycle-bench.c",
+    ],
+    copts = _KSELFTEST_COPTS,
+    includes = [
+        "include/uapi",
+        "tools/include",
+        "tools/testing/selftests",
+    ],
+    linkopts = ["-static"],
+    path_prefix = _KSELFTEST_DIR,
+    visibility = ["//visibility:private"],
+    deps = [":kselftest_headers_lib"],
+)
+
+cc_binary_with_abi(
     name = "kselftest_wrapfd_test",
     srcs = [
         "include/uapi/linux/wrapfd.h",
@@ -3117,6 +3162,7 @@ pkg_filegroup(
         ":kselftest_breakpoints_breakpoint_test_x86_64",
         ":kselftest_capabilities_test_execve_x86_64",
         ":kselftest_capabilities_validate_cap_x86_64",
+        ":kselftest_dmabuf_heap_recycle_x86_64",
         ":kselftest_fuse_bpf_test_x86_64",
         ":kselftest_futex_futex_requeue_pi_mismatched_ops_x86_64",
         ":kselftest_futex_futex_requeue_pi_signal_restart_x86_64",
@@ -3406,6 +3452,7 @@ pkg_filegroup(
         ":kselftest_breakpoints_breakpoint_test_arm64",
         ":kselftest_capabilities_test_execve_arm64",
         ":kselftest_capabilities_validate_cap_arm64",
+        ":kselftest_dmabuf_heap_recycle_arm64",
         ":kselftest_fuse_bpf_test_arm64",
         ":kselftest_futex_futex_requeue_arm64",
         ":kselftest_futex_futex_requeue_pi_arm64",

@@ -799,6 +799,28 @@ void __mod_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx,
 }
 EXPORT_SYMBOL_GPL(__mod_lruvec_state);
 
+/**
+ * mod_lruvec_state_memcg_only - update only memcg lruvec memory statistics
+ * @lruvec: the lruvec
+ * @idx: the stat item
+ * @val: delta to add to the counter, can be negative
+ *
+ * Unlike mod_lruvec_state(), this updates the per-cgroup and per-lruvec
+ * counters but leaves the per-node counter untouched.
+ */
+void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+				 enum node_stat_item idx, int val)
+{
+	unsigned long flags;
+
+	if (mem_cgroup_disabled())
+		return;
+
+	local_irq_save(flags);
+	mod_memcg_lruvec_state(lruvec, idx, val);
+	local_irq_restore(flags);
+}
+
 void __lruvec_stat_mod_folio(struct folio *folio, enum node_stat_item idx,
 			     int val)
 {
@@ -3131,6 +3153,8 @@ static void refill_obj_stock(struct obj_cgroup *objcg, unsigned int nr_bytes,
 	if (!local_trylock(&obj_stock.lock)) {
 		if (pgdat)
 			mod_objcg_mlstate(objcg, pgdat, idx, nr_acct);
+		nr_bytes += atomic_read(&objcg->nr_charged_bytes)
+			? atomic_xchg(&objcg->nr_charged_bytes, 0) : 0;
 		nr_pages = nr_bytes >> PAGE_SHIFT;
 		nr_bytes = nr_bytes & (PAGE_SIZE - 1);
 		atomic_add(nr_bytes, &objcg->nr_charged_bytes);

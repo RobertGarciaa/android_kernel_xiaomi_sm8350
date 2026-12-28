@@ -1293,12 +1293,12 @@ void blk_finish_plug(struct blk_plug *plug)
 	if (plug == current->plug) {
 		__blk_flush_plug(plug, false);
 		/*
-		 * Ensure PF_BLOCK_TS is cleared before current->plug becomes
-		 * NULL so preemption here cannot race with
-		 * blk_plug_invalidate_ts().
+		 * blk_plug_invalidate_ts() runs on context switch and expects a
+		 * plug whenever PF_BLOCK_TS is set, so clear the flag (done in
+		 * __blk_flush_plug()) before dropping the plug.
 		 */
 		barrier();
-		WRITE_ONCE(current->plug, NULL);
+		current->plug = NULL;
 	}
 }
 EXPORT_SYMBOL(blk_finish_plug);
