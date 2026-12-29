@@ -1042,6 +1042,8 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
 				continue;
 
 			panel_type = sde_encoder_is_primary_display(
+				connector->state && connector->state->best_encoder ?
+				connector->state->best_encoder :
 				connector->encoder) ?
 				PANEL_EVENT_NOTIFICATION_PRIMARY :
 				PANEL_EVENT_NOTIFICATION_SECONDARY;

@@ -888,6 +888,7 @@ static int32_t cam_ope_process_request_timer(void *priv, void *data)
 		sizeof(struct cam_axi_per_path_bw_vote));
 	ctx_data->clk_info.curr_fc = 0;
 	ctx_data->clk_info.base_clk = 0;
+	ctx_data->clk_info.num_paths = 0;
 
 	clk_update.axi_vote.num_paths = clk_info->num_paths;
 	memcpy(&clk_update.axi_vote.axi_path[0],
@@ -999,6 +1000,7 @@ static int cam_ope_ctx_clk_info_init(struct cam_ope_ctx *ctx_data)
 
 	ctx_data->clk_info.curr_fc = 0;
 	ctx_data->clk_info.base_clk = 0;
+	ctx_data->clk_info.num_paths = 0;
 	ctx_data->clk_info.uncompressed_bw = 0;
 	ctx_data->clk_info.compressed_bw = 0;
 
@@ -3042,6 +3044,7 @@ static int cam_ope_mgr_ope_clk_remove(struct cam_ope_hw_mgr *hw_mgr, int ctx_id)
 	/* reset clock info */
 	ctx_data->clk_info.curr_fc = 0;
 	ctx_data->clk_info.base_clk = 0;
+	ctx_data->clk_info.num_paths = 0;
 
 	return 0;
 }

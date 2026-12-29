@@ -126,13 +126,6 @@ static int cam_isp_update_dual_config(
 	cpu_addr += (cmd_desc->offset / 4);
 	dual_config = (struct cam_isp_dual_config *)cpu_addr;
 
-	if (dual_config->num_ports > size_isp_out) {
-		CAM_ERR(CAM_ISP, "num_ports %d more than max_vfe_out_res %d",
-			dual_config->num_ports, size_isp_out);
-		cam_mem_put_cpu_buf(cmd_desc->mem_handle);
-		return -EINVAL;
-	}
-
 	if ((dual_config->num_ports *
 		sizeof(struct cam_isp_dual_stripe_config)) >
 		(remain_len - offsetof(struct cam_isp_dual_config, stripes))) {
@@ -140,7 +133,13 @@ static int cam_isp_update_dual_config(
 		cam_mem_put_cpu_buf(cmd_desc->mem_handle);
 		return -EINVAL;
 	}
-	for (i = 0; i < dual_config->num_ports; i++) {
+
+	if (dual_config->num_ports > size_isp_out)
+		CAM_DBG(CAM_ISP,
+			"Clamping dual_config num_ports %u to max_vfe_out_res %u",
+			dual_config->num_ports, size_isp_out);
+
+	for (i = 0; i < min_t(uint32_t, dual_config->num_ports, size_isp_out); i++) {
 
 		hw_mgr_res = &res_list_isp_out[i];
 		if (!hw_mgr_res) {

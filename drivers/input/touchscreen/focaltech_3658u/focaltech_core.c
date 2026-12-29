@@ -1535,7 +1535,7 @@ static int drm_notifier_callback(struct notifier_block *self,
 	}
 
 	blank = *(int *)(evdata->data);
-	FTS_INFO("notifier tp event:%d, code:%d\n", event, blank);
+	FTS_INFO("notifier tp event:%lu, code:%d\n", event, blank);
 
 	if (event == MI_DISP_DPMS_EVENT && blank == MI_DISP_DPMS_ON) {
 		FTS_INFO("FB_BLANK_UNBLANK!\n");
@@ -1926,12 +1926,15 @@ static int fts_set_cur_value(int mode, int value)
 
 static int fts_reset_mode(int mode)
 {
+	if (!fts_data || mode < 0)
+		return -EINVAL;
+
 	if (mode == Touch_Game_Mode) {
 		fts_restore_normal_mode();
 	} else if (mode < Touch_Report_Rate) {
 		fts_restore_mode_value(mode, GET_DEF_VALUE);
 	} else {
-		FTS_ERROR("mode:%d don't support");
+		FTS_ERROR("mode:%d don't support", mode);
 	}
 
 	FTS_INFO("mode:%d reset", mode);
@@ -1949,7 +1952,7 @@ static int fts_get_mode_value(int mode, int value_type)
 		value = xiaomi_touch_interfaces.touch_mode[mode][value_type];
 		/* FTS_INFO("mode:%d, value_type:%d, value:%d", mode, value_type, value); */
 	} else {
-		FTS_ERROR("mode:%d don't support");
+		FTS_ERROR("mode:%d don't support", mode);
 	}
 
 	return value;
@@ -2356,6 +2359,7 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 	fts_gesture_exit(ts_data);
 	fts_bus_exit(ts_data);
 
+	device_init_wakeup(ts_data->dev, false);
 	free_irq(ts_data->irq, ts_data);
 	input_unregister_device(ts_data->input_dev);
 
@@ -2528,6 +2532,8 @@ static int fts_pm_suspend(struct device *dev)
 	struct fts_ts_data *ts_data = dev_get_drvdata(dev);
 
 	FTS_INFO("system enters into pm_suspend");
+	if (ts_data->ts_workqueue)
+		flush_workqueue(ts_data->ts_workqueue);
 	ts_data->pm_suspend = true;
 	reinit_completion(&ts_data->pm_completion);
 	return 0;

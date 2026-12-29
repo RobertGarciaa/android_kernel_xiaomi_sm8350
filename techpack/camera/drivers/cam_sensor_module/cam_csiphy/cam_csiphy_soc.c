@@ -533,7 +533,9 @@ int32_t cam_csiphy_parse_dt_info(struct platform_device *pdev,
 				soc_info->clk[i];
 			continue;
 		} else if (!strcmp(soc_info->clk_name[i],
-				CAM_CSIPHY_RX_CLK_SRC)) {
+				CAM_CSIPHY_RX_CLK_SRC) ||
+			   !strcmp(soc_info->clk_name[i],
+				"cphy_rx_clk_src")) {
 			csiphy_dev->rx_clk_src_idx = i;
 			continue;
 		}

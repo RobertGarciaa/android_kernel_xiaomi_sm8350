@@ -5814,6 +5814,14 @@ void reg_dmav1_setup_spr_udc_cfgv2(struct sde_hw_dspp *ctx, void *cfg)
 			else
 				j = (SPR_UDC_PARAM_SIZE_2 / 12);
 
+			if (j + line_cnt > UDC_LENGTH / sizeof(uint32_t) ||
+			    index + line_cnt * 4 > SPR_UDC_PARAM_SIZE_2) {
+				DRM_ERROR("spr udc line_cnt %u out of range\n",
+					  line_cnt);
+				rc = -EINVAL;
+				goto cleanup;
+			}
+
 			for (line = 0; line < line_cnt; line++) {
 				reg[j++] = (payload->cfg2[index] & 0xff) |
 					((payload->cfg2[index + 1]  & 0xff) << 8) |

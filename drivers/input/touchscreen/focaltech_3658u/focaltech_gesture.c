@@ -339,6 +339,7 @@ int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *data)
 	}
 
 	/* report gesture to OS */
+	pm_wakeup_event(ts_data->dev, 500);
 	fts_gesture_report(input_dev, gesture->gesture_id);
 	return 0;
 }

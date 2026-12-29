@@ -296,7 +296,6 @@ static void _sde_encoder_pm_qos_add_request(struct drm_encoder *drm_enc)
 		return;
 
 	cpu_dma_latency = sde_kms->catalog->perf.cpu_dma_latency;
-	cpumask_clear(&sde_enc->valid_cpu_mask);
 
 	if (sde_enc->mode_info.frame_rate > DEFAULT_FPS)
 		cpu_mask = to_cpumask(&sde_kms->catalog->perf.cpu_mask_perf);
@@ -308,19 +307,25 @@ static void _sde_encoder_pm_qos_add_request(struct drm_encoder *drm_enc)
 	if (!cpu_mask)
 		return;
 
+	mutex_lock(&sde_enc->pm_qos_lock);
+	cpumask_clear(&sde_enc->valid_cpu_mask);
 	for_each_cpu(cpu, cpu_mask) {
 		cpu_dev = get_cpu_device(cpu);
 		if (!cpu_dev) {
 			SDE_ERROR("%s: failed to get cpu%d device\n", __func__,
 					cpu);
+			mutex_unlock(&sde_enc->pm_qos_lock);
 			return;
 		}
 		cpumask_set_cpu(cpu, &sde_enc->valid_cpu_mask);
-		dev_pm_qos_add_request(cpu_dev,
-				&sde_enc->pm_qos_cpu_req[cpu],
-				DEV_PM_QOS_RESUME_LATENCY, cpu_dma_latency);
+		if (!dev_pm_qos_request_active(&sde_enc->pm_qos_cpu_req[cpu]))
+			dev_pm_qos_add_request(cpu_dev,
+					&sde_enc->pm_qos_cpu_req[cpu],
+					DEV_PM_QOS_RESUME_LATENCY,
+					cpu_dma_latency);
 		SDE_EVT32_VERBOSE(DRMID(drm_enc), cpu_dma_latency, cpu);
 	}
+	mutex_unlock(&sde_enc->pm_qos_lock);
 }
 
 static void _sde_encoder_pm_qos_remove_request(struct drm_encoder *drm_enc)
@@ -329,6 +334,7 @@ static void _sde_encoder_pm_qos_remove_request(struct drm_encoder *drm_enc)
 	struct device *cpu_dev;
 	int cpu = 0;
 
+	mutex_lock(&sde_enc->pm_qos_lock);
 	for_each_cpu(cpu, &sde_enc->valid_cpu_mask) {
 		cpu_dev = get_cpu_device(cpu);
 		if (!cpu_dev) {
@@ -336,10 +342,12 @@ static void _sde_encoder_pm_qos_remove_request(struct drm_encoder *drm_enc)
 					cpu);
 			continue;
 		}
-		dev_pm_qos_remove_request(&sde_enc->pm_qos_cpu_req[cpu]);
+		if (dev_pm_qos_request_active(&sde_enc->pm_qos_cpu_req[cpu]))
+			dev_pm_qos_remove_request(&sde_enc->pm_qos_cpu_req[cpu]);
 		SDE_EVT32_VERBOSE(DRMID(drm_enc), cpu);
 	}
 	cpumask_clear(&sde_enc->valid_cpu_mask);
+	mutex_unlock(&sde_enc->pm_qos_lock);
 }
 
 static bool _sde_encoder_is_autorefresh_enabled(
@@ -3021,10 +3029,12 @@ static int sde_encoder_virt_modeset_rc(struct drm_encoder *drm_enc,
 					DRM_MODE_MATCH_TIMINGS);
 
 		if ((res_switch && sde_enc->disp_info.is_te_using_watchdog_timer) ||
+			(is_cmd_mode && msm_is_mode_seamless_dms(msm_mode)) ||
 			sde_encoder_is_cwb_disabling(drm_enc, drm_enc->crtc)) {
 			/*
-			 * add tx wait for sim panel to avoid wd timer getting
-			 * updated in middle of frame to avoid early vsync
+			 * Drain any in-flight command-mode transfer before
+			 * PRE_MODESET (seamless 60/90 Hz DMS or sim panel wd
+			 * timer update) to avoid tearing/early vsync.
 			 */
 			ret = sde_encoder_wait_for_event(drm_enc, MSM_ENC_TX_COMPLETE);
 			if (ret && ret != -EWOULDBLOCK) {
@@ -6330,6 +6340,7 @@ struct drm_encoder *sde_encoder_init(struct drm_device *dev, struct msm_display_
 		sde_enc->frame_trigger_mode = FRAME_DONE_WAIT_POSTED_START;
 
 	mutex_init(&sde_enc->rc_lock);
+	mutex_init(&sde_enc->pm_qos_lock);
 	kthread_init_delayed_work(&sde_enc->delayed_off_work,
 			sde_encoder_off_work);
 	sde_enc->vblank_enabled = false;

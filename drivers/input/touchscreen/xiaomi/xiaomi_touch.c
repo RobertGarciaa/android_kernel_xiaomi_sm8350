@@ -11,7 +11,7 @@ static int xiaomi_touch_dev_open(struct inode *inode, struct file *file)
 	int i = MINOR(inode->i_rdev);
 	struct xiaomi_touch_pdata *touch_pdata;
 
-	pr_info("%s\n", __func__);
+	pr_debug("%s\n", __func__);
 	dev = xiaomi_touch_dev_get(i);
 	if (!dev) {
 		pr_err("%s cant get dev\n", __func__);
@@ -49,11 +49,18 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 	struct xiaomi_touch_pdata *pdata = file->private_data;
 	void __user *argp = (void __user *) arg;
 	struct xiaomi_touch_interface *touch_data = NULL;
-	struct xiaomi_touch *dev = pdata->device;
+	struct xiaomi_touch *dev;
 	int user_cmd = _IOC_NR(cmd);
 
+	if (!pdata || !pdata->device)
+		return -ENOMEM;
+
+	dev = pdata->device;
 	mutex_lock(&dev->mutex);
-	ret = copy_from_user(&buf, (int __user *)argp, sizeof(buf));
+	if (copy_from_user(&buf, (int __user *)argp, sizeof(buf))) {
+		mutex_unlock(&dev->mutex);
+		return -EFAULT;
+	}
 	if (buf[0] < 0 || buf[0] > 1) {
 		pr_err("%s invalid param\n", __func__);
 		mutex_unlock(&dev->mutex);
@@ -61,13 +68,14 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 
 	touch_data = pdata->touch_data[buf[0]];
-	if (!pdata || !touch_data || !dev) {
+	if (!touch_data) {
 		pr_err("%s invalid memory\n", __func__);
 		mutex_unlock(&dev->mutex);
 		return -ENOMEM;
 	}
 
-	pr_info("%s cmd:%d, touchId:%d, mode:%d, value:%d\n", __func__, user_cmd, buf[0], buf[1], buf[2]);
+	pr_debug("%s cmd:%d, touchId:%d, mode:%d, value:%d\n", __func__, user_cmd, buf[0], buf[1], buf[2]);
+	ret = 0;
 
 	switch (user_cmd) {
 	case SET_CUR_VALUE:
@@ -86,11 +94,15 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 			buf[0] = touch_data->resetMode(buf[1]);
 		break;
 	case GET_MODE_VALUE:
-		if (touch_data->getModeValue)
+		if (touch_data->getModeAll)
 			ret = touch_data->getModeAll(buf[1], buf);
 		break;
 	case SET_LONG_VALUE:
-		if (touch_data->setModeLongValue && buf[2] <= MAX_BUF_SIZE)
+		if (buf[2] < 0 || buf[2] > MAX_BUF_SIZE - 4) {
+			ret = -EINVAL;
+			break;
+		}
+		if (touch_data->setModeLongValue)
 			ret = touch_data->setModeLongValue(buf[1], buf[2], &buf[3]);
 		break;
 	default:
@@ -99,36 +111,38 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 		break;
 	}
 
-	if (user_cmd == SET_CUR_VALUE) {
-		touch_data->thp_cmd_buf[0] = user_cmd;
-		touch_data->thp_cmd_buf[1] = buf[0];
-		touch_data->thp_cmd_buf[2] = buf[1];
-		touch_data->thp_cmd_buf[3] = buf[2];
-		touch_data->thp_cmd_size = 4;
-		sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL,
-		     "touch_thp_cmd");
-	} else if (user_cmd == SET_LONG_VALUE) {
-		touch_data->thp_cmd_buf[0] = user_cmd;
-		touch_data->thp_cmd_buf[1] = buf[0];
-		touch_data->thp_cmd_buf[2] = buf[1];
-		touch_data->thp_cmd_buf[3] = buf[2];
-		memcpy(&(touch_data->thp_cmd_buf[4]), &buf[3], sizeof(int) * buf[2]);
-		touch_data->thp_cmd_size = 4 + buf[2];
-		sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL,
-		     "touch_thp_cmd");
-	} else if (user_cmd == RESET_MODE) {
-		touch_data->thp_cmd_buf[0] = user_cmd;
-		touch_data->thp_cmd_buf[1] = buf[0];
-		touch_data->thp_cmd_buf[2] = buf[1];
-		touch_data->thp_cmd_size = 3;
-		sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL,
-		     "touch_thp_cmd");
-	}
+	if (ret >= 0) {
+		if (user_cmd == SET_CUR_VALUE) {
+			touch_data->thp_cmd_buf[0] = user_cmd;
+			touch_data->thp_cmd_buf[1] = buf[0];
+			touch_data->thp_cmd_buf[2] = buf[1];
+			touch_data->thp_cmd_buf[3] = buf[2];
+			touch_data->thp_cmd_size = 4;
+			sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL,
+			     "touch_thp_cmd");
+		} else if (user_cmd == SET_LONG_VALUE) {
+			touch_data->thp_cmd_buf[0] = user_cmd;
+			touch_data->thp_cmd_buf[1] = buf[0];
+			touch_data->thp_cmd_buf[2] = buf[1];
+			touch_data->thp_cmd_buf[3] = buf[2];
+			memcpy(&(touch_data->thp_cmd_buf[4]), &buf[3], sizeof(int) * buf[2]);
+			touch_data->thp_cmd_size = 4 + buf[2];
+			sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL,
+			     "touch_thp_cmd");
+		} else if (user_cmd == RESET_MODE) {
+			touch_data->thp_cmd_buf[0] = user_cmd;
+			touch_data->thp_cmd_buf[1] = buf[0];
+			touch_data->thp_cmd_buf[2] = buf[1];
+			touch_data->thp_cmd_size = 3;
+			sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL,
+			     "touch_thp_cmd");
+		}
 
-	if (ret >= 0)
-		ret = copy_to_user((int __user *)argp, &buf, sizeof(buf));
-	else
+		if (copy_to_user((int __user *)argp, &buf, sizeof(buf)))
+			ret = -EFAULT;
+	} else {
 		pr_err("%s can't get data from touch driver\n", __func__);
+	}
 
 	mutex_unlock(&dev->mutex);
 
@@ -144,10 +158,14 @@ static int xiaomi_touch_dev_mmap(struct file *file, struct vm_area_struct *vma)
 	unsigned long page;
 	unsigned long pos;
 
-	if (!pdata) {
+	if (!pdata || !pdata->raw_data) {
 		pr_err("%s invalid memory\n", __func__);
 		return -ENOMEM;
 	}
+
+	if (vma->vm_pgoff > (RAW_SIZE >> PAGE_SHIFT) ||
+	    size > RAW_SIZE - offset)
+		return -EINVAL;
 
 	/*
 	tx_num = pdata->touch_data->get_touch_tx_num();
@@ -223,8 +241,9 @@ int xiaomitouch_register_modedata(int touchId, struct xiaomi_touch_interface *da
 	int ret = 0;
 	struct xiaomi_touch_interface *touch_data = NULL;
 
-	if (!touch_pdata)
-		ret = -ENOMEM;
+	if (!touch_pdata || !data || touchId < 0 || touchId > 1 ||
+	    !touch_pdata->touch_data[touchId])
+		return -ENOMEM;
 
 	touch_data = touch_pdata->touch_data[touchId];
 	pr_info("%s\n", __func__);
@@ -476,7 +495,7 @@ int copy_touch_rawdata(char *raw_base,  int len)
 {
 	struct xiaomi_touch *dev = NULL;
 
-	if (!touch_pdata) {
+	if (!touch_pdata || len < 0 || len > RAW_SIZE) {
 		return -ENODEV;
 	}
 
@@ -577,16 +596,19 @@ static ssize_t thp_cmd_status_show(struct device *dev,
 struct device_attribute *attr, char *buf)
 {
 	struct xiaomi_touch_interface *touch_data = NULL;
-	mutex_lock(&dev->mutex);
+	size_t len;
 
-	if (!touch_pdata) {
-		mutex_unlock(&dev->mutex);
+	mutex_lock(&xiaomi_touch_dev.mutex);
+
+	if (!touch_pdata || !touch_pdata->touch_data[0]) {
+		mutex_unlock(&xiaomi_touch_dev.mutex);
 		return -ENOMEM;
 	}
 	touch_data = touch_pdata->touch_data[0];
-	memcpy(buf, touch_data->thp_cmd_buf, touch_data->thp_cmd_size * sizeof(int));
-	mutex_unlock(&dev->mutex);
-	return touch_data->thp_cmd_size * sizeof(int);
+	len = min_t(size_t, touch_data->thp_cmd_size * sizeof(int), PAGE_SIZE);
+	memcpy(buf, touch_data->thp_cmd_buf, len);
+	mutex_unlock(&xiaomi_touch_dev.mutex);
+	return len;
 }
 
 static ssize_t thp_cmd_status_store(struct device *dev,
@@ -599,14 +621,14 @@ struct device_attribute *attr, const char *buf, size_t count)
 	int para_cnt = 0;
 	int i = 0;
 
-	if (!touch_pdata) {
+	if (!touch_pdata || !touch_pdata->touch_data[0]) {
 		return -ENOMEM;
 	}
 	touch_data = touch_pdata->touch_data[0];
 
 	memset(input, 0x00, sizeof(int) * MAX_BUF_SIZE);
 
-	for (p = buf; *p != '\0'; p++) {
+	for (p = buf; p < buf + count && *p != '\0'; p++) {
 		if (*p >= '0' && *p <= '9') {
 			input[i] = input[i] * 10 + (*p - '0');
 			if (!new_data) {
@@ -615,7 +637,8 @@ struct device_attribute *attr, const char *buf, size_t count)
 			}
 		} else if (*p == ' ') {
 			if (new_data) {
-				i++;
+				if (++i >= MAX_BUF_SIZE)
+					break;
 				new_data = false;
 			}
 		} else {
@@ -623,9 +646,11 @@ struct device_attribute *attr, const char *buf, size_t count)
 		}
 	}
 
-	pr_info("%s size:%d, cmd:%d, %d, %d, %d\n", __func__, para_cnt, input[0], input[1], input[2], input[3]);
+	pr_debug("%s size:%d, cmd:%d, %d, %d, %d\n", __func__, para_cnt, input[0], input[1], input[2], input[3]);
+	mutex_lock(&xiaomi_touch_dev.mutex);
 	memcpy(touch_data->thp_cmd_buf, input, sizeof(int) * para_cnt);
 	touch_data->thp_cmd_size = para_cnt;
+	mutex_unlock(&xiaomi_touch_dev.mutex);
 	sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL, "touch_thp_cmd");
 
 	return count;
@@ -1127,7 +1152,8 @@ void last_touch_events_collect(int slot, int state)
 	struct last_touch_event *event;
 	static int event_state[MAX_TOUCH_ID] = {0};
 
-	if (!touch_pdata || !touch_pdata->last_touch_events || slot >= MAX_TOUCH_ID || event_state[slot] == state)
+	if (!touch_pdata || !touch_pdata->last_touch_events || slot < 0 ||
+	    slot >= MAX_TOUCH_ID || event_state[slot] == state)
 		return;
 	event_state[slot] = state;
 	event = touch_pdata->last_touch_events;
@@ -1200,7 +1226,7 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 	pdata->raw_head = 0;
 	pdata->raw_tail = 0;
 	pdata->phy_base = virt_to_phys(pdata->raw_data);
-	pr_info("%s: kernel base:%lld, phy base:%lld\n", __func__,	(unsigned long)pdata->raw_data, (unsigned long)pdata->phy_base);
+	pr_info("%s: kernel base:%lu, phy base:%lu\n", __func__, (unsigned long)pdata->raw_data, (unsigned long)pdata->phy_base);
 	spin_lock_init(&pdata->raw_lock);
 	ret = xiaomi_touch_parse_dt(dev, pdata);
 	if (ret < 0) {
@@ -1217,13 +1243,17 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 	if (!xiaomi_touch_dev.class)
 		xiaomi_touch_dev.class = class_create("touch");
 
-	if (!xiaomi_touch_dev.class) {
+	if (IS_ERR_OR_NULL(xiaomi_touch_dev.class)) {
+		ret = xiaomi_touch_dev.class ? PTR_ERR(xiaomi_touch_dev.class) : -ENOMEM;
+		xiaomi_touch_dev.class = NULL;
 		pr_err("%s create device class err\n", __func__);
 		goto class_create_err;
 	}
 
 	xiaomi_touch_dev.dev = device_create(xiaomi_touch_dev.class, NULL, 'T', NULL, "touch_dev");
-	if (!xiaomi_touch_dev.dev) {
+	if (IS_ERR_OR_NULL(xiaomi_touch_dev.dev)) {
+		ret = xiaomi_touch_dev.dev ? PTR_ERR(xiaomi_touch_dev.dev) : -ENOMEM;
+		xiaomi_touch_dev.dev = NULL;
 		pr_err("%s create device dev err\n", __func__);
 		goto device_create_err;
 	}
