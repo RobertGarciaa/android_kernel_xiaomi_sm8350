@@ -95,6 +95,8 @@ struct rpmh_request {
 	const struct device *dev;
 };
 
+#define MAX_BATCH_REQUESTS	16
+
 /**
  * struct rpmh_ctrlr: our representation of the controller
  *
@@ -103,13 +105,15 @@ struct rpmh_request {
  * @in_solver_mode: Controller is busy in solver mode
  * @flags: Controller specific flags
  * @batch_cache: Cache sleep and wake requests sent as batch
+ * @batch_cache_cnt: Number of cached batch requests per state
  */
 struct rpmh_ctrlr {
 	spinlock_t cache_lock;
 	bool dirty;
 	bool in_solver_mode;
 	u32 flags;
-	struct rpmh_request batch_cache[RPMH_ACTIVE_ONLY_STATE];
+	struct rpmh_request batch_cache[RPMH_ACTIVE_ONLY_STATE][MAX_BATCH_REQUESTS];
+	u32 batch_cache_cnt[RPMH_ACTIVE_ONLY_STATE];
 	u32 non_batch_cache_idx;
 	struct cache_req *non_batch_cache;
 };

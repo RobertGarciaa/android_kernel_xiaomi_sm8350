@@ -441,6 +441,13 @@ config QCOM_WATCHDOG_WAKEUP_ENABLE
 	  and unfreeze automatically across the system suspend and resume
 	  path.
 
+config QCOM_SOC_WATCHDOG
+	tristate "Qualcomm Technologies, Inc. SoC Watchdog driver"
+	depends on QCOM_WDT_CORE
+	help
+	  Say Y here to enable the Qualcomm SoC apps watchdog driver
+	  (compatible = "qcom,msm-watchdog").
+
 config QCOM_EUD
 	tristate "QTI Embedded USB Debugger (EUD)"
 	depends on ARCH_QCOM

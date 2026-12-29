@@ -285,16 +285,25 @@ EXPORT_SYMBOL(rpmh_write);
 
 static int flush_batch(struct rpmh_ctrlr *ctrlr, int ch)
 {
-	int ret;
+	int ret = 0;
+	u32 i;
 
 	/* Send Sleep/Wake requests to the controller, expect no response IRQ */
-	ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
-				       &ctrlr->batch_cache[RPMH_SLEEP_STATE].msg, ch);
-	if (ret)
-		return ret;
+	for (i = 0; i < ctrlr->batch_cache_cnt[RPMH_SLEEP_STATE]; i++) {
+		ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
+					       &ctrlr->batch_cache[RPMH_SLEEP_STATE][i].msg, ch);
+		if (ret)
+			return ret;
+	}
 
-	return rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
-					&ctrlr->batch_cache[RPMH_WAKE_ONLY_STATE].msg, ch);
+	for (i = 0; i < ctrlr->batch_cache_cnt[RPMH_WAKE_ONLY_STATE]; i++) {
+		ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
+					       &ctrlr->batch_cache[RPMH_WAKE_ONLY_STATE][i].msg, ch);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 /**
@@ -320,50 +329,81 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 	DECLARE_COMPLETION_ONSTACK(compl);
 	DEFINE_RPMH_MSG_ONSTACK(dev, state, &compl, rpm_msg);
 	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
-	int ret, ch;
+	int ret = 0, ch;
+	u32 count = 0, i;
 	unsigned long flags;
 
 	if (rpmh_standalone)
 		return 0;
 
+	if (!cmd || !n)
+		return -EINVAL;
+
 	ret = check_ctrlr_state(ctrlr, state);
 	if (ret)
 		return ret;
 
-	if (state == RPMH_ACTIVE_ONLY_STATE) {
-		ret = __fill_rpmh_msg(&rpm_msg, state, cmd, *n);
-		if (ret)
-			return ret;
-	} else {
+	while (n[count] > 0)
+		count++;
+
+	if (state != RPMH_ACTIVE_ONLY_STATE) {
+		if ((unsigned int)state >= RPMH_ACTIVE_ONLY_STATE)
+			return -EINVAL;
+		if (count > MAX_BATCH_REQUESTS) {
+			pr_err("RPMH batch count %u exceeds max %u\n",
+			       count, MAX_BATCH_REQUESTS);
+			return -E2BIG;
+		}
 		spin_lock_irqsave(&ctrlr->cache_lock, flags);
-		memset(&ctrlr->batch_cache[state], 0, sizeof(struct rpmh_request));
-		ret = __fill_rpmh_msg(&ctrlr->batch_cache[state], state, cmd, *n);
+		memset(ctrlr->batch_cache[state], 0,
+		       sizeof(ctrlr->batch_cache[state]));
+		ctrlr->batch_cache_cnt[state] = 0;
+		for (i = 0; i < count; i++) {
+			ret = __fill_rpmh_msg(&ctrlr->batch_cache[state][i],
+					      state, cmd, n[i]);
+			if (ret)
+				break;
+			cmd += n[i];
+		}
+		if (!ret)
+			ctrlr->batch_cache_cnt[state] = count;
 		ctrlr->dirty = true;
 		spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
 
 		return ret;
 	}
 
+	if (!count)
+		return 0;
+
 	ch = rpmh_rsc_get_channel(ctrlr_to_drv(ctrlr));
 	if (ch < 0)
 		return ch;
 
-	ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msg.msg, ch);
-	if (ret) {
-		pr_err("Error(%d) sending RPMH message addr=%#x\n",
-		       ret, rpm_msg.msg.cmds[0].addr);
-		return ret;
-	}
+	for (i = 0; i < count; i++) {
+		reinit_completion(&compl);
+		ret = __fill_rpmh_msg(&rpm_msg, state, cmd, n[i]);
+		if (ret)
+			return ret;
+		cmd += n[i];
 
-	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
-	if (!ret) {
-		/*
-		 * Better hope they never finish because they'll signal
-		 * the completion that we're going to free once
-		 * we've returned from this function.
-		 */
-		rpmh_rsc_debug(ctrlr_to_drv(ctrlr), &compl);
-		BUG_ON(1);
+		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msg.msg, ch);
+		if (ret) {
+			pr_err("Error(%d) sending RPMH message addr=%#x\n",
+			       ret, rpm_msg.msg.cmds[0].addr);
+			return ret;
+		}
+
+		ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+		if (!ret) {
+			/*
+			 * Better hope they never finish because they'll signal
+			 * the completion that we're going to free once
+			 * we've returned from this function.
+			 */
+			rpmh_rsc_debug(ctrlr_to_drv(ctrlr), &compl);
+			BUG_ON(1);
+		}
 	}
 
 	return 0;
@@ -549,8 +589,12 @@ void rpmh_invalidate(const struct device *dev)
 		return;
 
 	spin_lock_irqsave(&ctrlr->cache_lock, flags);
-	memset(&ctrlr->batch_cache[RPMH_SLEEP_STATE], 0, sizeof(struct rpmh_request));
-	memset(&ctrlr->batch_cache[RPMH_WAKE_ONLY_STATE], 0, sizeof(struct rpmh_request));
+	memset(ctrlr->batch_cache[RPMH_SLEEP_STATE], 0,
+	       sizeof(ctrlr->batch_cache[RPMH_SLEEP_STATE]));
+	memset(ctrlr->batch_cache[RPMH_WAKE_ONLY_STATE], 0,
+	       sizeof(ctrlr->batch_cache[RPMH_WAKE_ONLY_STATE]));
+	ctrlr->batch_cache_cnt[RPMH_SLEEP_STATE] = 0;
+	ctrlr->batch_cache_cnt[RPMH_WAKE_ONLY_STATE] = 0;
 	ctrlr->dirty = true;
 	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
 }

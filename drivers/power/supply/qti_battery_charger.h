@@ -481,6 +481,16 @@ struct battery_chg_dev {
 	struct work_struct		subsys_up_work;
 	struct work_struct		usb_type_work;
 	struct work_struct		fb_notifier_work;
+	struct delayed_work		batt_notify_work;
+	spinlock_t			batt_notify_lock;
+	unsigned long			last_batt_notify_jiffies;
+	unsigned long			batt_notify_window_start;
+	unsigned int			batt_notify_window_count;
+	unsigned int			batt_notify_coalesced;
+	bool				batt_notify_seen;
+	bool				batt_notify_pending;
+	bool				batt_notify_suspended;
+	bool				batt_notify_resume_pending;
 	int				fake_soc;
 	bool				block_tx;
 	bool				ship_mode_en;

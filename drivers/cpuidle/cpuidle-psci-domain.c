@@ -12,6 +12,7 @@
 #include <linux/cpu.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -69,7 +70,8 @@ static int psci_pd_init(struct device_node *np, bool use_osi)
 	if (use_osi) {
 		pd->power_off = psci_pd_power_off;
 		pd->flags |= GENPD_FLAG_ACTIVE_WAKEUP;
-		if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		if (IS_ENABLED(CONFIG_PREEMPT_RT) ||
+		    (pd->states && of_machine_is_compatible("qcom,shima")))
 			pd->flags |= GENPD_FLAG_RPM_ALWAYS_ON;
 	} else {
 		pd->flags |= GENPD_FLAG_ALWAYS_ON;

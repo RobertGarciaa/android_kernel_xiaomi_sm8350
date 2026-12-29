@@ -981,7 +981,8 @@ static struct wcd_mbhc_config wcd_mbhc_cfg = {
 static const unsigned int audio_core_list[] = {1, 2};
 static cpumask_t audio_cpu_map = CPU_MASK_NONE;
 static struct dev_pm_qos_request *msm_audio_req;
-static unsigned int qos_client_active_cnt;
+static unsigned long qos_client_active_mask;
+static DEFINE_MUTEX(msm_fe_qos_lock);
 
 static int lahaina_audio_vote(struct snd_soc_card *card, bool enable)
 {
@@ -1229,6 +1230,7 @@ static void msm_audio_remove_qos_request(void)
 				__func__, cpu);
 		}
 		kfree(msm_audio_req);
+		msm_audio_req = NULL;
 	}
 }
 
@@ -5619,26 +5621,65 @@ err:
 	return ret;
 }
 
+static int msm_fe_qos_slot(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+	int base;
+
+	if (!rtd || !rtd->dai_link)
+		return -1;
+
+	switch (rtd->dai_link->id) {
+	case MSM_FRONTEND_DAI_MULTIMEDIA5:
+		base = 0;
+		break;
+	case MSM_FRONTEND_DAI_MULTIMEDIA8:
+		base = 2;
+		break;
+	case MSM_FRONTEND_DAI_MULTIMEDIA16:
+		base = 4;
+		break;
+	default:
+		return -1;
+	}
+
+	return base + (substream->stream == SNDRV_PCM_STREAM_CAPTURE ? 1 : 0);
+}
+
 static int msm_fe_qos_prepare(struct snd_pcm_substream *substream)
 {
+	int slot = msm_fe_qos_slot(substream);
+
 	if (cpu_latency_qos_request_active(&substream->latency_pm_qos_req))
 		cpu_latency_qos_remove_request(&substream->latency_pm_qos_req);
 
-	qos_client_active_cnt++;
-	if (qos_client_active_cnt == 1)
+	if (slot < 0)
+		return 0;
+
+	mutex_lock(&msm_fe_qos_lock);
+	if (!qos_client_active_mask)
 		msm_audio_update_qos_request(MSM_LL_QOS_VALUE);
+	qos_client_active_mask |= BIT(slot);
+	mutex_unlock(&msm_fe_qos_lock);
 
 	return 0;
 }
 
 static void msm_fe_qos_shutdown(struct snd_pcm_substream *substream)
 {
-	(void)substream;
+	int slot = msm_fe_qos_slot(substream);
 
-	if (qos_client_active_cnt > 0)
-		qos_client_active_cnt--;
-	if (qos_client_active_cnt == 0)
-		msm_audio_update_qos_request(PM_QOS_RESUME_LATENCY_DEFAULT_VALUE);
+	if (slot < 0)
+		return;
+
+	mutex_lock(&msm_fe_qos_lock);
+	if (qos_client_active_mask & BIT(slot)) {
+		qos_client_active_mask &= ~BIT(slot);
+		if (!qos_client_active_mask)
+			msm_audio_update_qos_request(
+				PM_QOS_RESUME_LATENCY_DEFAULT_VALUE);
+	}
+	mutex_unlock(&msm_fe_qos_lock);
 }
 
 void mi2s_disable_audio_vote(struct snd_pcm_substream *substream)

@@ -579,18 +579,50 @@ int qcom_clk_set_flags(struct clk *clk, unsigned long flags)
 }
 EXPORT_SYMBOL(qcom_clk_set_flags);
 
+static int qcom_cc_get_runtime_vdd_level(struct clk_vdd_class *vdd_class)
+{
+	int level;
+
+	if (!vdd_class || !vdd_class->vdd_uv || vdd_class->num_regulators <= 0)
+		return 1;
+
+	/*
+	 * Select the lowest active operating corner above RETENTION so
+	 * runtime-resumed clock controllers never access PLL/RCG registers
+	 * with CX/MX at retention voltage.
+	 */
+	for (level = 1; level < vdd_class->num_levels; level++) {
+		if (vdd_class->vdd_uv[level * vdd_class->num_regulators] >
+		    RPMH_REGULATOR_LEVEL_RETENTION)
+			return level;
+	}
+
+	return 1;
+}
+
 int qcom_cc_runtime_init(struct platform_device *pdev,
 			 struct qcom_cc_desc *desc)
 {
 	struct device *dev = &pdev->dev;
+	const char *clk_name = "iface";
 	struct clk *clk;
 	int ret;
 
-	clk = clk_get_optional(dev, "iface");
+	clk = clk_get_optional(dev, clk_name);
 	if (IS_ERR(clk)) {
 		if (PTR_ERR(clk) != -EPROBE_DEFER)
 			dev_err(dev, "unable to get iface clock\n");
 		return PTR_ERR(clk);
+	}
+	if (!clk) {
+		clk = clk_get_optional(dev, "cfg_ahb");
+		if (IS_ERR(clk)) {
+			if (PTR_ERR(clk) != -EPROBE_DEFER)
+				dev_err(dev, "unable to get cfg_ahb clock\n");
+			return PTR_ERR(clk);
+		}
+		if (clk)
+			clk_name = "cfg_ahb";
 	}
 	clk_put(clk);
 
@@ -613,9 +645,9 @@ int qcom_cc_runtime_init(struct platform_device *pdev,
 	if (ret)
 		goto disable_pm_runtime;
 
-	ret = pm_clk_add(dev, "iface");
+	ret = pm_clk_add(dev, clk_name);
 	if (ret < 0) {
-		dev_err(dev, "failed to acquire iface clock\n");
+		dev_err(dev, "failed to acquire %s clock\n", clk_name);
 		goto destroy_pm_clk;
 	}
 
@@ -642,14 +674,17 @@ int qcom_cc_runtime_resume(struct device *dev)
 	int i;
 
 	for (i = 0; i < desc->num_clk_regulators; i++) {
+		int level;
+
 		vdd_data.vdd_class = desc->clk_regulators[i];
 		if (!vdd_data.vdd_class)
 			continue;
 
-		ret = clk_vote_vdd_level(&vdd_data, 1);
+		level = qcom_cc_get_runtime_vdd_level(vdd_data.vdd_class);
+		ret = clk_vote_vdd_level(&vdd_data, level);
 		if (ret) {
 			dev_warn(dev, "%s: failed to vote voltage\n", __func__);
-			return ret;
+			goto err_vdd;
 		}
 	}
 
@@ -657,14 +692,29 @@ int qcom_cc_runtime_resume(struct device *dev)
 		ret = icc_set_bw(desc->path, 0, 1);
 		if (ret) {
 			dev_warn(dev, "%s: failed to vote bw\n", __func__);
-			return ret;
+			goto err_vdd;
 		}
 	}
 
 	ret = pm_clk_resume(dev);
-	if (ret)
+	if (ret) {
 		dev_warn(dev, "%s: failed to enable clocks\n", __func__);
+		goto err_icc;
+	}
 
+	return 0;
+
+err_icc:
+	if (desc->path)
+		icc_set_bw(desc->path, 0, 0);
+err_vdd:
+	for (i--; i >= 0; i--) {
+		vdd_data.vdd_class = desc->clk_regulators[i];
+		if (!vdd_data.vdd_class)
+			continue;
+		clk_unvote_vdd_level(&vdd_data,
+			qcom_cc_get_runtime_vdd_level(vdd_data.vdd_class));
+	}
 	return ret;
 }
 EXPORT_SYMBOL(qcom_cc_runtime_resume);
@@ -687,11 +737,14 @@ int qcom_cc_runtime_suspend(struct device *dev)
 	}
 
 	for (i = 0; i < desc->num_clk_regulators; i++) {
+		int level;
+
 		vdd_data.vdd_class = desc->clk_regulators[i];
 		if (!vdd_data.vdd_class)
 			continue;
 
-		ret = clk_unvote_vdd_level(&vdd_data, 1);
+		level = qcom_cc_get_runtime_vdd_level(vdd_data.vdd_class);
+		ret = clk_unvote_vdd_level(&vdd_data, level);
 		if (ret)
 			dev_warn(dev, "%s: failed to unvote voltage\n",
 				 __func__);

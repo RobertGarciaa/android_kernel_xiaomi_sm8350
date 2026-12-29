@@ -556,7 +556,7 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
 static irqreturn_t tcs_tx_done(int irq, void *p)
 {
 	struct rsc_drv *drv = p;
-	int i, ch;
+	int i, ch = 0;
 	unsigned long irq_status;
 	const struct tcs_request *req;
 	u32 enable;
@@ -565,17 +565,14 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 
 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
 		req = get_req_from_tcs(drv, i, &ch);
-		if (WARN_ON(!req))
-			goto skip;
-
-		trace_rpmh_tx_done(drv, i, req);
+		if (req)
+			trace_rpmh_tx_done(drv, i, req);
 		ipc_log_string(drv->ipc_log_ctx, "IRQ response: m=%d", i);
 
 		/* Clear AMC trigger & enable modes and
 		 * disable interrupt for this TCS
 		 */
 		__tcs_set_trigger(drv, i, false);
-skip:
 		/* Reclaim the TCS */
 
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
@@ -594,7 +591,8 @@ skip:
 		 * spammed with interrupts coming when the solver
 		 * sends its wake votes.
 		 */
-		if (!drv->ch[ch].tcs[ACTIVE_TCS].num_tcs)
+		if (ch >= 0 && ch < drv->num_channels &&
+		    !drv->ch[ch].tcs[ACTIVE_TCS].num_tcs)
 			enable_tcs_irq(drv, i, false);
 		spin_unlock(&drv->lock);
 		wake_up(&drv->tcs_wait);
@@ -707,23 +705,22 @@ static int find_free_tcs(struct tcs_group *tcs)
 	const struct rsc_drv *drv = tcs->drv;
 	unsigned long i;
 	unsigned long max = tcs->offset + tcs->num_tcs;
-	int timeout = 100;
 
-	i = find_next_zero_bit(drv->tcs_in_use, max, tcs->offset);
-	if (i >= max)
-		return -EBUSY;
+	for (i = tcs->offset; i < max; i++) {
+		int timeout = 100;
 
-	while (timeout) {
-		if (read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i))
-			break;
-		timeout--;
-		udelay(1);
+		if (test_bit(i, drv->tcs_in_use))
+			continue;
+
+		while (timeout) {
+			if (read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], i))
+				return i;
+			timeout--;
+			udelay(1);
+		}
 	}
 
-	if (!timeout)
-		return -EBUSY;
-
-	return i;
+	return -EBUSY;
 }
 
 /**
@@ -804,7 +801,13 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg, int c
 			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
 			    drv->lock);
 
-	tcs->req[tcs_id - tcs->offset] = msg;
+	/*
+	 * Do not retain a stack-allocated msg pointer for fire-and-forget
+	 * async transfers; keep TCS IRQ enabled and tcs_in_use set until
+	 * tcs_tx_done() confirms hardware completion so rpmh_rsc_ctrlr_is_busy()
+	 * and find_free_tcs() never race with an in-flight AMC.
+	 */
+	tcs->req[tcs_id - tcs->offset] = msg->wait_for_compl ? msg : NULL;
 	set_bit(tcs_id, drv->tcs_in_use);
 
 	/*
@@ -815,11 +818,7 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg, int c
 	write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
 	write_tcs_reg_sync(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], tcs_id, 0);
 
-	if (msg->wait_for_compl || (msg->state == RPMH_ACTIVE_ONLY_STATE &&
-	    tcs->type != ACTIVE_TCS))
-		enable_tcs_irq(drv, tcs_id, true);
-	else
-		enable_tcs_irq(drv, tcs_id, false);
+	enable_tcs_irq(drv, tcs_id, true);
 
 	/*
 	 * These two can be done after the lock is released because:
@@ -834,13 +833,7 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg, int c
 	ipc_log_string(drv->ipc_log_ctx, "TCS trigger: m=%d wait_for_compl=%u",
 		       tcs_id, msg->wait_for_compl);
 
-	if (!msg->wait_for_compl)
-		clear_bit(tcs_id, drv->tcs_in_use);
-
 	spin_unlock_irq(&drv->lock);
-
-	if (!msg->wait_for_compl)
-		wake_up(&drv->tcs_wait);
 
 	return 0;
 }
@@ -1118,6 +1111,12 @@ static bool rpmh_rsc_ctrlr_is_busy(struct rsc_drv *drv)
 		if (set < max)
 			return true;
 
+		/* Also verify hardware TCS status is idle for every active TCS */
+		for (set = tcs->offset; set < max; set++) {
+			if (!read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], set))
+				return true;
+		}
+
 		/* Check if there is pending fastpath transaction */
 		tcs = &drv->ch[i].tcs[FAST_PATH_TCS];
 		if (tcs->num_tcs &&
@@ -1302,9 +1301,10 @@ int rpmh_rsc_switch_channel(struct rsc_drv *drv, int ch)
 int rpmh_rsc_drv_enable(struct rsc_drv *drv, bool enable)
 {
 	int ret = 0, ch;
+	unsigned long flags;
 	u32 chn_en;
 
-	spin_lock(&drv->lock);
+	spin_lock_irqsave(&drv->lock, flags);
 
 	chn_en = readl_relaxed(drv->base + drv->regs[RSC_DRV_CHN_EN]);
 	if (chn_en == enable) {
@@ -1343,7 +1343,7 @@ int rpmh_rsc_drv_enable(struct rsc_drv *drv, bool enable)
 		writel_relaxed(enable, drv->base + drv->regs[RSC_DRV_CHN_EN]);
 	}
 exit:
-	spin_unlock(&drv->lock);
+	spin_unlock_irqrestore(&drv->lock, flags);
 	trace_rpmh_drv_enable(drv, enable, ret);
 	ipc_log_string(drv->ipc_log_ctx, "drv enable: %d ret: %d", enable, ret);
 	return ret;
@@ -1630,18 +1630,21 @@ static int rpmh_rsc_pd_cb(struct notifier_block *nb,
 			  unsigned long action, void *data)
 {
 	struct rsc_drv *drv = container_of(nb, struct rsc_drv, genpd_nb);
-	int ch;
+	int ch, ret = NOTIFY_OK;
 
 	if (action != GENPD_NOTIFY_PRE_OFF)
 		return NOTIFY_OK;
 
-	ch = rpmh_rsc_get_channel(drv);
-
-	/* We don't need to lock as domin on/off are serialized */
-	if (ch < 0 || rpmh_rsc_ctrlr_is_busy(drv) || _rpmh_flush(&drv->client, ch))
+	if (!spin_trylock(&drv->lock))
 		return NOTIFY_BAD;
 
-	return NOTIFY_OK;
+	ch = rpmh_rsc_get_channel(drv);
+	if (ch < 0 || rpmh_rsc_ctrlr_is_busy(drv) || _rpmh_flush(&drv->client, ch))
+		ret = NOTIFY_BAD;
+
+	spin_unlock(&drv->lock);
+
+	return ret;
 }
 
 static int rpmh_rsc_pd_attach(struct rsc_drv *drv)

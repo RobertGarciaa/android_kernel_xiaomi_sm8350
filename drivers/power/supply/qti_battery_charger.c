@@ -552,6 +552,78 @@ static void battery_chg_fb_notifier_work(struct work_struct *work)
 			XM_PROP_FB_BLANK_STATE, bcdev->blank_state);
 }
 
+#define BATT_NOTIFY_COALESCE_MS		300
+#define BATT_NOTIFY_WARN_WINDOW_MS	2000
+#define BATT_NOTIFY_WARN_THRESHOLD	8
+
+static void battery_chg_batt_notify_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(work,
+					struct battery_chg_dev,
+					batt_notify_work.work);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	unsigned long flags;
+
+	spin_lock_irqsave(&bcdev->batt_notify_lock, flags);
+	bcdev->batt_notify_pending = false;
+	bcdev->batt_notify_seen = true;
+	bcdev->last_batt_notify_jiffies = jiffies;
+	spin_unlock_irqrestore(&bcdev->batt_notify_lock, flags);
+
+	if (pst->psy) {
+		power_supply_changed(pst->psy);
+		if (!bcdev->reverse_chg_flag)
+			pm_wakeup_dev_event(bcdev->dev, 50, true);
+	}
+}
+
+static void battery_chg_schedule_batt_notify(struct battery_chg_dev *bcdev)
+{
+	unsigned long flags, now = jiffies, delay = 0;
+	unsigned long coalesce_win = msecs_to_jiffies(BATT_NOTIFY_COALESCE_MS);
+	unsigned long warn_win = msecs_to_jiffies(BATT_NOTIFY_WARN_WINDOW_MS);
+	unsigned int win_count, coalesced;
+	bool warn = false;
+
+	spin_lock_irqsave(&bcdev->batt_notify_lock, flags);
+	if (!bcdev->batt_notify_window_count ||
+	    time_after_eq(now, bcdev->batt_notify_window_start + warn_win)) {
+		bcdev->batt_notify_window_start = now;
+		bcdev->batt_notify_window_count = 1;
+		bcdev->batt_notify_coalesced = 0;
+	} else {
+		bcdev->batt_notify_window_count++;
+	}
+
+	if (bcdev->batt_notify_suspended) {
+		bcdev->batt_notify_resume_pending = true;
+		bcdev->batt_notify_coalesced++;
+	} else if (bcdev->batt_notify_pending) {
+		bcdev->batt_notify_coalesced++;
+	} else {
+		if (bcdev->batt_notify_seen &&
+		    time_before(now, bcdev->last_batt_notify_jiffies + coalesce_win)) {
+			delay = (bcdev->last_batt_notify_jiffies + coalesce_win) - now;
+			bcdev->batt_notify_coalesced++;
+		} else {
+			delay = 0;
+		}
+		bcdev->batt_notify_pending = true;
+		schedule_delayed_work(&bcdev->batt_notify_work, delay);
+	}
+
+	win_count = bcdev->batt_notify_window_count;
+	coalesced = bcdev->batt_notify_coalesced;
+	if (win_count >= BATT_NOTIFY_WARN_THRESHOLD)
+		warn = true;
+	spin_unlock_irqrestore(&bcdev->batt_notify_lock, flags);
+
+	if (warn)
+		pr_warn_ratelimited("ADSP battery notify storm: %u events in <=%u ms (coalesced %u, health=%u)\n",
+				    win_count, BATT_NOTIFY_WARN_WINDOW_MS, coalesced,
+				    READ_ONCE(bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_HEALTH]));
+}
+
 static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
 {
@@ -576,7 +648,8 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 	switch (notification) {
 	case BC_BATTERY_STATUS_GET:
 	case BC_GENERIC_NOTIFY:
-		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+		if (bcdev->psy_list[PSY_TYPE_BATTERY].psy)
+			battery_chg_schedule_batt_notify(bcdev);
 		break;
 	case BC_USB_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
@@ -1075,7 +1148,8 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		pval->intval = bcdev->curr_thermal_level;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
-		pval->intval = bcdev->num_thermal_levels;
+		pval->intval = bcdev->num_thermal_levels ?
+			bcdev->num_thermal_levels - 1 : 0;
 		break;
 #if !defined(CONFIG_BQ_FUEL_GAUGE)
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
@@ -2128,12 +2202,14 @@ static int battery_chg_probe(struct platform_device *pdev)
 		devm_kzalloc(&pdev->dev, MAX_STR_LEN, GFP_KERNEL);
 
 	mutex_init(&bcdev->rw_lock);
+	spin_lock_init(&bcdev->batt_notify_lock);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
 	init_completion(&bcdev->fw_update_ack);
 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->fb_notifier_work, battery_chg_fb_notifier_work);
+	INIT_DELAYED_WORK(&bcdev->batt_notify_work, battery_chg_batt_notify_work);
 
 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
 	bcdev->dev = dev;
@@ -2218,10 +2294,12 @@ static int battery_chg_probe(struct platform_device *pdev)
 error:
 	bcdev->initialized = false;
 	complete(&bcdev->ack);
+	cancel_delayed_work_sync(&bcdev->batt_notify_work);
 	pmic_glink_unregister_client(bcdev->client);
 #if !defined(CONFIG_RENOIR_FOR_BUILD)
 	mi_disp_unregister_client(&bcdev->fb_notifier);
 #endif
+	unregister_reboot_notifier(&bcdev->shutdown_notifier);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 	return rc;
 }
@@ -2232,11 +2310,15 @@ static void battery_chg_remove(struct platform_device *pdev)
 	int rc;
 
 	device_init_wakeup(bcdev->dev, false);
+	cancel_delayed_work_sync(&bcdev->batt_notify_work);
+	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
+	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
 	debugfs_remove_recursive(bcdev->debugfs_dir);
 	class_unregister(&bcdev->battery_class);
 #if !defined(CONFIG_RENOIR_FOR_BUILD)
 	mi_disp_unregister_client(&bcdev->fb_notifier);
 #endif
+	unregister_reboot_notifier(&bcdev->shutdown_notifier);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 	rc = pmic_glink_unregister_client(bcdev->client);
 	if (rc < 0) {
@@ -2246,17 +2328,41 @@ static void battery_chg_remove(struct platform_device *pdev)
 }
 static int chg_suspend(struct device *dev)
 {
-	//struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
+	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
+	unsigned long flags;
 
-	pr_err("chg suspend\n");
+	spin_lock_irqsave(&bcdev->batt_notify_lock, flags);
+	bcdev->batt_notify_suspended = true;
+	if (bcdev->batt_notify_pending) {
+		bcdev->batt_notify_pending = false;
+		bcdev->batt_notify_resume_pending = true;
+	}
+	spin_unlock_irqrestore(&bcdev->batt_notify_lock, flags);
+
+	cancel_delayed_work_sync(&bcdev->batt_notify_work);
 	return 0;
 }
 
 static int chg_resume(struct device *dev)
 {
-	//struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
+	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	unsigned long flags;
+	bool notify_now;
 
-	pr_err("chg resume\n");
+	spin_lock_irqsave(&bcdev->batt_notify_lock, flags);
+	bcdev->batt_notify_suspended = false;
+	notify_now = bcdev->batt_notify_resume_pending;
+	bcdev->batt_notify_resume_pending = false;
+	if (notify_now) {
+		bcdev->batt_notify_seen = true;
+		bcdev->last_batt_notify_jiffies = jiffies;
+	}
+	spin_unlock_irqrestore(&bcdev->batt_notify_lock, flags);
+
+	if (notify_now && pst->psy)
+		power_supply_changed(pst->psy);
+
 	return 0;
 }
 static const struct of_device_id battery_chg_match_table[] = {

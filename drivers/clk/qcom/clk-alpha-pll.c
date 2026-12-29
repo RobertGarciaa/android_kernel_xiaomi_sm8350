@@ -2702,6 +2702,17 @@ static int alpha_pll_lucid_5lpe_prepare(struct clk_hw *hw)
 	if (val & LUCID_5LPE_PCAL_DONE)
 		return 0;
 
+	if (pll->config) {
+		/*
+		 * Reconfigure the PLL if CAL_L_VAL is 0 (clock controller
+		 * registers were reset across CX power collapse).
+		 */
+		regmap_read(pll->clkr.regmap, PLL_CAL_L_VAL(pll), &val);
+		if (!val)
+			clk_lucid_5lpe_pll_configure(pll, pll->clkr.regmap,
+						     pll->config);
+	}
+
 	p = clk_hw_get_parent(hw);
 	if (!p)
 		return -EINVAL;

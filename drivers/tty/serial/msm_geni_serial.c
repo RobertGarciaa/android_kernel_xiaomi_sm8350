@@ -4058,10 +4058,13 @@ static void msm_geni_wakeup_work(struct work_struct *work)
 	}
 	/* wait to receive wakeup byte in rx path */
 	if (!wait_for_completion_timeout(&port->wakeup_comp,
-					 msecs_to_jiffies(WAKEBYTE_TIMEOUT_MSEC)))
+					 msecs_to_jiffies(WAKEBYTE_TIMEOUT_MSEC))) {
+		/* Wakeup byte was not received before the timeout. */
+		atomic_set(&port->check_wakeup_byte, 0);
 		UART_LOG_DBG(port->ipc_log_rx, uport->dev,
 			     "%s completion of wakeup_comp task timedout %dmsec\n",
 			     __func__, WAKEBYTE_TIMEOUT_MSEC);
+	}
 	msm_geni_serial_power_off(uport);
 }
 
@@ -4096,6 +4099,8 @@ static irqreturn_t msm_geni_wakeup_isr(int isr, void *dev)
 	}
 
 	atomic_set(&port->check_wakeup_byte, 1);
+	if (port->geni_wake)
+		__pm_wakeup_event(port->geni_wake, WAKEBYTE_TIMEOUT_MSEC);
 	queue_delayed_work(port->wakeup_irq_wq, &port->wakeup_irq_dwork, 0);
 	spin_unlock_irqrestore(&uport->lock, flags);
 	UART_LOG_DBG(port->ipc_log_rx, uport->dev, "%s: End %d\n", __func__, true);
@@ -4182,6 +4187,11 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 
 	UART_LOG_DBG(msm_port->ipc_log_misc, uport->dev, "%s: %d\n", __func__, true);
 	msm_port->port_state = UART_PORT_SHUTDOWN_IN_PROGRESS;
+	if (msm_port->wakeup_irq > 0) {
+		atomic_set(&msm_port->check_wakeup_byte, 0);
+		complete(&msm_port->wakeup_comp);
+		cancel_delayed_work_sync(&msm_port->wakeup_irq_dwork);
+	}
 
 	start_time = geni_capture_start_time(&msm_port->se, msm_port->ipc_log_kpi,
 					     __func__, msm_port->uart_kpi);
@@ -6153,6 +6163,13 @@ static int msm_geni_serial_runtime_suspend(struct device *dev)
 	}
 
 	/*
+	 * Relax geni_wake before re-enabling wakeup_irq so an immediate
+	 * wakeup ISR calling __pm_wakeup_event(port->geni_wake, ...) cannot
+	 * be cancelled by a trailing __pm_relax().
+	 */
+	__pm_relax(port->geni_wake);
+
+	/*
 	 * If shutdown is not in progress, check if port
 	 * is in open state before enabling wakeup_irq
 	 */
@@ -6171,7 +6188,6 @@ static int msm_geni_serial_runtime_suspend(struct device *dev)
 			       port->uart_kpi, start_time, 0, 0);
 
 	UART_LOG_DBG(port->ipc_log_pwr, dev, "%s: End %d\n", __func__, ret);
-	__pm_relax(port->geni_wake);
 exit_runtime_suspend:
 	mutex_unlock(&port->suspend_resume_lock);
 	return ret;
@@ -6282,12 +6298,15 @@ static int msm_geni_serial_sys_suspend(struct device *dev)
 		struct tty_port *tty_port = &state->port;
 
 		mutex_lock(&tty_port->mutex);
-		if (!pm_runtime_status_suspended(dev)) {
-			dev_err(dev, "%s:Active userspace vote; ioctl_cnt %d\n",
-					__func__, port->ioctl_count);
+		if (!pm_runtime_status_suspended(dev) ||
+		    atomic_read(&port->check_wakeup_byte)) {
+			dev_err(dev, "%s:Active userspace vote; ioctl_cnt %d wake %d\n",
+					__func__, port->ioctl_count,
+					atomic_read(&port->check_wakeup_byte));
 			UART_LOG_DBG(port->ipc_log_pwr, dev,
-				"%s:Active userspace vote; ioctl_cnt %d\n",
-					__func__, port->ioctl_count);
+				"%s:Active userspace vote; ioctl_cnt %d wake %d\n",
+					__func__, port->ioctl_count,
+					atomic_read(&port->check_wakeup_byte));
 			mutex_unlock(&tty_port->mutex);
 			return -EBUSY;
 		}
