@@ -507,6 +507,7 @@ config QCOM_FSA4480_I2C
 	  modes, changing orientation.
 
 source "drivers/soc/qcom/mem_buf/Kconfig"
+source "drivers/soc/qcom/memshare/Kconfig"
 
 config MSM_PERFORMANCE
         tristate "msm performance driver to support userspace fmin/fmax request"

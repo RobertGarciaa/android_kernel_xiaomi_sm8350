@@ -76,6 +76,15 @@
 	};
 };
 
+/* Renoir only populates pm8008i (@8/@9); pm8008j (@c/@d) is unpopulated */
+&pm8008j_chip {
+	status = "disabled";
+};
+
+&pm8008j_ldo {
+	status = "disabled";
+};
+
 &{/soc/qcom,pmic_glink_log/qcom,spmi_glink_debug/spmi@1/qcom,smb1394-debug@b} {
 	status = "disabled";
 };
