@@ -2118,7 +2118,9 @@ reg_populate_secondary_cur_chan_list(struct wlan_regulatory_pdev_priv_obj
 		return;
 	}
 
-	if (!reg_tx_ops->register_master_ext_handler ||
+	/* Legacy regulatory events supply one list for all bands. */
+	if (!pdev_priv_obj->is_6g_channel_list_populated ||
+	    !reg_tx_ops->register_master_ext_handler ||
 	    !wlan_psoc_nif_fw_ext_cap_get(psoc, WLAN_SOC_EXT_EVENT_SUPPORTED)) {
 		qdf_mem_copy(pdev_priv_obj->secondary_cur_chan_list,
 			     pdev_priv_obj->cur_chan_list,

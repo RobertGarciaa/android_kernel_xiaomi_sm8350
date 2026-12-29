@@ -6404,8 +6404,8 @@ static int wma_update_hdd_cfg(tp_wma_handle wma_handle)
 	wma_update_mlme_aux_dev_caps(wma_handle->psoc, tgt_hdl);
 
 	if (wmi_service_enabled(wmi_handle, wmi_service_peer_create_conf))
-		wlan_psoc_nif_fw_ext_cap_set(wma_handle->psoc,
-					     WLAN_SOC_F_PEER_CREATE_RESP);
+		wlan_psoc_nif_feat_cap_set(wma_handle->psoc,
+					   WLAN_SOC_F_PEER_CREATE_RESP);
 
 	qdf_mem_zero(&tgt_cfg, sizeof(struct wma_tgt_cfg));
 

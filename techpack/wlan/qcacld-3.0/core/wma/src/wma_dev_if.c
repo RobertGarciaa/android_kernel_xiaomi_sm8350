@@ -2344,8 +2344,8 @@ wma_create_sta_mode_bss_peer(tp_wma_handle wma,
 	 * use the legacy peer create API
 	 */
 	is_tgt_peer_conf_supported =
-		wlan_psoc_nif_fw_ext_cap_get(wma->psoc,
-					     WLAN_SOC_F_PEER_CREATE_RESP);
+		wlan_psoc_nif_feat_cap_get(wma->psoc,
+					   WLAN_SOC_F_PEER_CREATE_RESP);
 	if (!is_tgt_peer_conf_supported) {
 		status = wma_create_peer(wma, peer_addr, peer_type, vdev_id,
 					 mld_addr, is_assoc_peer);
