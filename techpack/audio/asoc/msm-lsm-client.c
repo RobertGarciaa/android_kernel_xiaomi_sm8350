@@ -3139,9 +3139,17 @@ static int msm_lsm_open(struct snd_soc_component *component, struct snd_pcm_subs
 
 
 #ifdef ENABLE_SVA_MIXER_CTL
-	if (substream->pcm)
-		msm_lsm_cdev_session_lut(substream, SET_INFO,
-					 substream->pcm->device);
+	if (substream->pcm && component && component->dev) {
+		struct lsm_char_dev *lsm_dev =
+			(struct lsm_char_dev *)dev_get_drvdata(component->dev);
+
+		if (lsm_dev) {
+			mutex_lock(&lsm_dev->lock);
+			msm_lsm_cdev_session_lut(substream, SET_INFO,
+						 substream->pcm->device);
+			mutex_unlock(&lsm_dev->lock);
+		}
+	}
 #endif
 
 	return 0;

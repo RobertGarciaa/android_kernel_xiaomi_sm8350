@@ -76,7 +76,8 @@ struct us_prox_el_data {
 
 static const struct iio_chan_spec us_proximity_channels[] = {
 	US_SENSORS_CHANNELS(IIO_PROXIMITY,
-		BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_SAMP_FREQ),
+		BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_SAMP_FREQ) |
+		BIT(IIO_CHAN_INFO_SCALE) | BIT(IIO_CHAN_INFO_OFFSET),
 		0, 0, IIO_NO_MOD, 'u', IIO_LE, 16, 16, 0),
 	IIO_CHAN_SOFT_TIMESTAMP(2)
 };
@@ -193,8 +194,22 @@ static struct attribute_group us_prox_attribute_group = {
 	.attrs = us_prox_attributes,
 };
 
+static int us_proximity_read_raw(struct iio_dev *indio_dev,
+	struct iio_chan_spec const *chan, int *val, int *val2, long mask)
+{
+	switch (mask) {
+	case IIO_CHAN_INFO_SCALE:
+		*val = 1;
+		return IIO_VAL_INT;
+	case IIO_CHAN_INFO_OFFSET:
+		*val = 0;
+		return IIO_VAL_INT;
+	}
+	return -EINVAL;
+}
+
 static const struct iio_info us_proximity_info = {
-	//.driver_module = THIS_MODULE,
+	.read_raw = us_proximity_read_raw,
 	.attrs = &us_prox_attribute_group,
 };
 
@@ -325,6 +340,9 @@ static int us_prox_probe(struct platform_device *pdev)
 	ret = us_proximity_iio_setup(us_prox);
 	if (ret < 0) {
 		pr_err("%s: iio setup failed ret = %d\n", __func__, ret);
+		g_us_prox = NULL;
+		dev_set_drvdata(&pdev->dev, NULL);
+		kfree(us_prox);
 		return ret;
 	}
 
@@ -338,6 +356,7 @@ static void us_prox_remove(struct platform_device *pdev)
 
 	us_prox = dev_get_drvdata(&pdev->dev);
 
+	g_us_prox = NULL;
 	dev_set_drvdata(&pdev->dev, NULL);
 
 	if (us_prox) {
