@@ -3025,67 +3025,37 @@ done:
 
 #ifdef ENABLE_SVA_MIXER_CTL
 
-static int msm_lsm_cdev_session_lut(struct snd_pcm_substream *substream, uint8_t operation)
+static int msm_lsm_cdev_session_lut(struct snd_pcm_substream *substream,
+				    uint8_t operation, int pcm_device)
 {
+	struct snd_pcm_substream *entry;
+	int i;
 
-	uint8_t i = 0;
-	int ret = 0;
-
-	if (!substream)
+	if ((operation == SET_INFO || operation == GET_INFO) && !substream)
 		return -EINVAL;
 
-	switch (operation)
-	{
-		case SET_INFO:
-			for (i = 0; i < LSM_MAX_SESSION_COUNT; i++)
-				if (sub_str_info[i].pcm == NULL)
-					memcpy(&sub_str_info[i], substream,
-							sizeof(struct snd_pcm_substream));
-				else
-					ret = -ENODEV;
-			break;
-		case GET_INFO:
-			for (i = 0; i < LSM_MAX_SESSION_COUNT; i++)
-			{
-				if (sub_str_info[i].pcm == NULL)
-					continue;
+	for (i = 0; i < LSM_MAX_SESSION_COUNT; i++) {
+		entry = &sub_str_info[i];
+		if (operation == SET_INFO) {
+			if (entry->pcm)
+				continue;
+			*entry = *substream;
+			return 0;
+		}
 
-				if (substream->number == sub_str_info[i].pcm->device)
-				{
-					memcpy(substream, &sub_str_info[i],
-							sizeof(struct snd_pcm_substream));
-					ret = 0;
-					break;
-				}
-				else
-				{
-					ret = -ENODEV;
-				}
-			}
-			break;
-		case CLEAR_INFO:
-			for (i = 0; i < LSM_MAX_SESSION_COUNT; i++)
-			{
-				if (sub_str_info[i].pcm == NULL)
-					continue;
+		if (!entry->pcm || entry->pcm->device != pcm_device)
+			continue;
 
-				if (substream->number == sub_str_info[i].pcm->device)
-				{
-					memset(&sub_str_info[i], 0,
-							sizeof(struct snd_pcm_substream));
-					ret = 0;
-					break;
-				}
-				else
-				{
-					ret = -ENODEV;
-				}
-			}
-			break;
-		default:
-			ret = -EINVAL;
+		if (operation == GET_INFO)
+			*substream = *entry;
+		else if (operation == CLEAR_INFO)
+			memset(entry, 0, sizeof(*entry));
+		else
+			return -EINVAL;
+		return 0;
 	}
-	return ret;
+
+	return -ENODEV;
 }
 #endif
 
@@ -3169,7 +3139,9 @@ static int msm_lsm_open(struct snd_soc_component *component, struct snd_pcm_subs
 
 
 #ifdef ENABLE_SVA_MIXER_CTL
-	msm_lsm_cdev_session_lut(substream, SET_INFO);
+	if (substream->pcm)
+		msm_lsm_cdev_session_lut(substream, SET_INFO,
+					 substream->pcm->device);
 #endif
 
 	return 0;
@@ -3434,6 +3406,16 @@ static int msm_lsm_close(struct snd_soc_component *component, struct snd_pcm_sub
 	}
 
 	q6lsm_client_free(prtd->lsm_client);
+
+	atomic_set(&prtd->event_wait_stop, 1);
+	wake_up(&prtd->event_wait);
+#ifdef ENABLE_SVA_MIXER_CTL
+	if (substream->pcm)
+		msm_lsm_cdev_session_lut(NULL, CLEAR_INFO,
+					 substream->pcm->device);
+#endif
+	mutex_lock(&prtd->lsm_api_lock);
+	mutex_unlock(&prtd->lsm_api_lock);
 
 	spin_lock_irqsave(&prtd->event_lock, flags);
 	kfree(prtd->event_status);
@@ -5050,6 +5032,10 @@ static struct snd_soc_component_driver msm_soc_component = {
 #ifdef ENABLE_SVA_MIXER_CTL
 static int msm_lsm_cdev_open(struct inode *inode, struct file *filp)
 {
+	struct lsm_char_dev *lsm_dev =
+		container_of(inode->i_cdev, struct lsm_char_dev, cdev);
+
+	filp->private_data = lsm_dev;
 	return 0;
 }
 
@@ -5061,6 +5047,7 @@ static int msm_lsm_cdev_close(struct inode *inode, struct file *filp)
 static long msm_lsm_cdev_ioctl(struct file *file,
 			unsigned int ioctl, unsigned long arg)
 {
+	struct lsm_char_dev *lsm_dev = file->private_data;
 	int rc = 0;
 	int xchg = 0;
 	unsigned long flags = 0;
@@ -5072,26 +5059,60 @@ static long msm_lsm_cdev_ioctl(struct file *file,
 
 	switch (ioctl) {
 	case SNDRV_LSM_GENERIC_DET_EVENT:
-		if (copy_from_user(&lsm_info, (void *)arg,sizeof(lsm_info)))
+		if (copy_from_user(&lsm_info, (void *)arg, sizeof(lsm_info)))
 			goto done;
-		/*Using substream.number to pass the device number*/
-		substream.number = lsm_info.dev_num;
-		if (msm_lsm_cdev_session_lut(&substream, GET_INFO))
-		{
+		if (lsm_dev)
+			mutex_lock(&lsm_dev->lock);
+		if (msm_lsm_cdev_session_lut(&substream, GET_INFO,
+					     lsm_info.dev_num)) {
+			if (lsm_dev)
+				mutex_unlock(&lsm_dev->lock);
 			pr_err(" %s Failed to get the required data", __func__);
 			return -EFAULT;
 		}
 		runtime = substream.runtime;
+		if (!runtime) {
+			if (lsm_dev)
+				mutex_unlock(&lsm_dev->lock);
+			pr_err("%s: NULL runtime for dev %d\n",
+			       __func__, lsm_info.dev_num);
+			return -EINVAL;
+		}
 		prtd = runtime->private_data;
+		if (!prtd) {
+			if (lsm_dev)
+				mutex_unlock(&lsm_dev->lock);
+			pr_err("%s: NULL prtd for dev %d, session closed\n",
+			       __func__, lsm_info.dev_num);
+			return -EINVAL;
+		}
 		rtd = substream.private_data;
-
 		atomic_set(&prtd->event_wait_stop, 0);
+		if (lsm_dev)
+			mutex_unlock(&lsm_dev->lock);
 
 		rc = wait_event_freezable(prtd->event_wait,
 				(cmpxchg(&prtd->event_avail, 1, 0) ||
 				 (xchg = atomic_cmpxchg(&prtd->event_wait_stop,
 							1, 0))));
-		mutex_lock(&prtd->lsm_api_lock);
+		if (lsm_dev) {
+			mutex_lock(&lsm_dev->lock);
+			if (msm_lsm_cdev_session_lut(&substream, GET_INFO,
+						     lsm_info.dev_num) ||
+			    !substream.runtime ||
+			    !substream.runtime->private_data) {
+				mutex_unlock(&lsm_dev->lock);
+				pr_err("%s: session closed during wait\n",
+				       __func__);
+				return -EINVAL;
+			}
+			prtd = substream.runtime->private_data;
+			rtd = substream.private_data;
+			mutex_lock(&prtd->lsm_api_lock);
+			mutex_unlock(&lsm_dev->lock);
+		} else {
+			mutex_lock(&prtd->lsm_api_lock);
+		}
 
 		dev_dbg(rtd->dev, "%s: wait_event_freezable %d event_wait_stop %d\n",
 				__func__, rc, xchg);
@@ -5115,8 +5136,8 @@ static long msm_lsm_cdev_ioctl(struct file *file,
 					"%s: %s: prtd->event_status is NULL\n",
 						__func__,
 						"SNDRV_LSM_GENERIC_DET_EVENT");
-				rc = -EINVAL;
-				break;
+				mutex_unlock(&prtd->lsm_api_lock);
+				return -EINVAL;
 			}
 
 		} else if (xchg) {
@@ -5134,9 +5155,15 @@ static long msm_lsm_cdev_ioctl(struct file *file,
 		break;
 		case LSM_LUT_CLEAR_INFO:
 		{
-			struct snd_pcm_substream substream;
-			substream.number = (int)arg;
-			if (msm_lsm_cdev_session_lut(&substream, CLEAR_INFO))
+			int clear_rc;
+
+			if (lsm_dev)
+				mutex_lock(&lsm_dev->lock);
+			clear_rc = msm_lsm_cdev_session_lut(NULL, CLEAR_INFO,
+							    (int)arg);
+			if (lsm_dev)
+				mutex_unlock(&lsm_dev->lock);
+			if (clear_rc)
 				pr_err("%s: LUT clear info failed", __func__);
 		}
 		break;

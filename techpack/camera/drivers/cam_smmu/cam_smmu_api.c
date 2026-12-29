@@ -2067,7 +2067,15 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 		}
 
 		prot = IOMMU_READ | IOMMU_WRITE;
-		if (iommu_cb_set.force_cache_allocs)
+		/*
+		 * The shared IOVA does not inherit the DMA attachment's
+		 * attributes. Shima's cached system buffers need snooping
+		 * on dma-coherent-hint-cached context banks.
+		 */
+		if (iommu_cb_set.force_cache_allocs ||
+		    (iommu_cb_set.cb_info[idx].coherency_mode ==
+		     CAM_SMMU_DMA_COHERENT_HINT_CACHED &&
+		     buf->exp_name && !strcmp(buf->exp_name, "qcom,system")))
 			prot |= IOMMU_CACHE;
 
 		size = iommu_map_sg(domain, iova, table->sgl, table->orig_nents,

@@ -2532,10 +2532,10 @@ static int fts_pm_suspend(struct device *dev)
 	struct fts_ts_data *ts_data = dev_get_drvdata(dev);
 
 	FTS_INFO("system enters into pm_suspend");
-	if (ts_data->ts_workqueue)
-		flush_workqueue(ts_data->ts_workqueue);
 	ts_data->pm_suspend = true;
 	reinit_completion(&ts_data->pm_completion);
+	if (ts_data->ts_workqueue)
+		flush_workqueue(ts_data->ts_workqueue);
 	return 0;
 }
 
@@ -2546,6 +2546,8 @@ static int fts_pm_resume(struct device *dev)
 	FTS_INFO("system resumes from pm_suspend");
 	ts_data->pm_suspend = false;
 	complete(&ts_data->pm_completion);
+	if (ts_data->ts_workqueue)
+		queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 	return 0;
 }
 

@@ -53,7 +53,8 @@ struct msm_audio_ion_private {
 
 struct msm_audio_alloc_data {
 	size_t len;
-	struct iosys_map *vmap;
+	struct iosys_map vmap;
+	bool vmap_valid;
 	void *vaddr;
 	void *handle;
 	struct dma_buf_attachment *attach;
@@ -104,7 +105,8 @@ static int msm_audio_dma_buf_map(void *handle, void *vaddr,
 }
 
 static int msm_audio_ion_dma_buf_map(struct dma_buf *dma_buf,
-				 dma_addr_t *addr, size_t *len, bool cma_mem)
+				 dma_addr_t *addr, size_t *len, bool cma_mem,
+				 void **vaddr)
 {
 
 	struct msm_audio_alloc_data *alloc_data = NULL;
@@ -164,6 +166,25 @@ static int msm_audio_ion_dma_buf_map(struct dma_buf *dma_buf,
 		goto detach_dma_buf;
 	}
 
+	/* Publish only complete mappings; imported CMA buffers have no vmap. */
+	if (vaddr) {
+		rc = dma_buf_begin_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+		if (rc) {
+			dev_err(cb_dev, "%s: dma_buf_begin_cpu_access failed: %d\n",
+				__func__, rc);
+			goto unmap_attachment;
+		}
+		rc = dma_buf_vmap_unlocked(dma_buf, &alloc_data->vmap);
+		if (rc) {
+			dev_err(cb_dev, "%s: dma_buf_vmap_unlocked failed: %d\n",
+				__func__, rc);
+			dma_buf_end_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+			goto unmap_attachment;
+		}
+		alloc_data->vmap_valid = true;
+		*vaddr = alloc_data->vmap.vaddr;
+	}
+
 	/* physical address from mapping */
 	*addr = MSM_AUDIO_ION_PHYS_ADDR(alloc_data);
 	alloc_data->paddr = addr;
@@ -171,43 +192,15 @@ static int msm_audio_ion_dma_buf_map(struct dma_buf *dma_buf,
 				     alloc_data);
 	return rc;
 
+unmap_attachment:
+	dma_buf_unmap_attachment(alloc_data->attach, alloc_data->table,
+				 DMA_BIDIRECTIONAL);
 detach_dma_buf:
 	dma_buf_detach(dma_buf, alloc_data->attach);
 free_alloc_data:
 	kfree(alloc_data);
 	alloc_data = NULL;
 
-	return rc;
-}
-
-static int msm_audio_ion_unmap_kernel(void *vaddr, void *handle, bool cma_mem)
-{
-	int rc = 0;
-	struct device *cb_dev;
-
-	if (cma_mem)
-		cb_dev = msm_audio_ion_data.cb_cma_dev;
-	else
-		cb_dev = msm_audio_ion_data.cb_dev;
-
-	if (!vaddr) {
-		dev_err(cb_dev,
-			"%s: cannot find allocation for handle %pK\n",
-			__func__, handle);
-		rc = -EINVAL;
-		goto err;
-	}
-
-	dma_buf_vunmap_unlocked((struct dma_buf *)handle, vaddr);
-
-	rc = dma_buf_end_cpu_access((struct dma_buf *)handle, DMA_BIDIRECTIONAL);
-	if (rc) {
-		dev_err(cb_dev, "%s: kmap dma_buf_end_cpu_access fail\n",
-			__func__);
-		goto err;
-	}
-
-err:
 	return rc;
 }
 
@@ -234,24 +227,20 @@ static int msm_audio_dma_buf_unmap(void *handle, bool cma_mem)
 		alloc_data = list_entry(ptr, struct msm_audio_alloc_data, list);
 		if (alloc_data->type == MSM_AUDIO_MEM_TYPE_ION) {
 			if (alloc_data->handle == handle) {
-				/*
-				 * The kernel mapping is in vmap (vaddr is
-				 * never set for dma-bufs); imported CMA
-				 * buffers have none.
-				 */
-				if (alloc_data->vmap)
-					rc = msm_audio_ion_unmap_kernel(
-							alloc_data->vmap,
-							handle, cma_mem);
-			if (rc) {
-				pr_err("%s: Unable to unmap ion mem rc: %d\n",
-				       __func__, rc);
-				mutex_unlock(&(msm_audio_ion_data.list_mutex));
-				return rc;
-			}
-
 				found = true;
-				kfree(alloc_data->vmap);
+				if (alloc_data->vmap_valid) {
+					dma_buf_vunmap_unlocked(
+						(struct dma_buf *)handle,
+						&alloc_data->vmap);
+					rc = dma_buf_end_cpu_access(
+						(struct dma_buf *)handle,
+						DMA_BIDIRECTIONAL);
+					if (rc)
+						dev_err(cb_dev,
+							"%s: end CPU access failed: %d\n",
+							__func__, rc);
+				}
+
 				dma_buf_unmap_attachment(alloc_data->attach,
 							 alloc_data->table,
 							 DMA_BIDIRECTIONAL);
@@ -298,11 +287,11 @@ static int msm_audio_dma_buf_unmap(void *handle, bool cma_mem)
 }
 
 static int msm_audio_ion_get_phys(struct dma_buf *dma_buf,
-				  dma_addr_t *addr, size_t *len)
+				  dma_addr_t *addr, size_t *len, void **vaddr)
 {
 	int rc = 0;
 
-	rc = msm_audio_ion_dma_buf_map(dma_buf, addr, len, false);
+	rc = msm_audio_ion_dma_buf_map(dma_buf, addr, len, false, vaddr);
 	if (rc) {
 		pr_err("%s: failed to map DMA buf, err = %d\n",
 			__func__, rc);
@@ -338,44 +327,6 @@ int msm_audio_ion_get_smmu_info(struct device **cb_dev,
 	*smmu_sid = msm_audio_ion_data.smmu_sid_bits;
 
 	return 0;
-}
-
-static int msm_audio_ion_map_kernel(void *handle,
-				struct iosys_map *iosys_vmap)
-{
-	int rc = 0;
-	struct msm_audio_alloc_data *alloc_data = NULL;
-
-	rc = dma_buf_begin_cpu_access((struct dma_buf *)handle,
-				      DMA_BIDIRECTIONAL);
-	if (rc) {
-		pr_err("%s: kmap dma_buf_begin_cpu_access fail\n", __func__);
-		goto exit;
-	}
-
-	rc = dma_buf_vmap_unlocked((struct dma_buf *)handle, iosys_vmap);
-	if (rc) {
-		pr_err("%s: kernel mapping of dma_buf failed\n",
-		       __func__);
-		goto exit;
-	}
-
-	/*
-	 * TBD: remove the below section once new API
-	 * for mapping kernel virtual address is available.
-	 */
-	mutex_lock(&(msm_audio_ion_data.list_mutex));
-	list_for_each_entry(alloc_data, &(msm_audio_ion_data.alloc_list),
-			    list) {
-		if (alloc_data->handle == handle) {
-			alloc_data->vmap = iosys_vmap;
-			break;
-		}
-	}
-	mutex_unlock(&(msm_audio_ion_data.list_mutex));
-
-exit:
-	return rc;
 }
 
 static int msm_audio_protect_memory_region(struct platform_device *pdev)
@@ -414,34 +365,23 @@ exit:
 	return ret;
 }
 
-static int msm_audio_ion_map_buf(void *handle, dma_addr_t *paddr,
-				 size_t *plen, struct iosys_map *iosys_vmap)
+static int msm_audio_ion_map_buf(struct dma_buf *buf, dma_addr_t *paddr,
+				 size_t *plen, void **vaddr)
 {
-	int rc = 0;
+	int rc;
 
-	if (!handle || !paddr || !plen) {
+	if (!buf || !paddr || !plen || !vaddr) {
 		pr_err("%s: Invalid params\n", __func__);
 		return -EINVAL;
 	}
 
-	rc = msm_audio_ion_get_phys((struct dma_buf *)handle, paddr, plen);
+	rc = msm_audio_ion_get_phys(buf, paddr, plen, vaddr);
 	if (rc) {
 		pr_err("%s: ION Get Physical for AUDIO failed, rc = %d\n",
 				__func__, rc);
-		dma_buf_put((struct dma_buf *) handle);
-		goto err;
+		dma_buf_put(buf);
 	}
 
-	rc = msm_audio_ion_map_kernel(handle, iosys_vmap);
-	if (rc) {
-		pr_err("%s: ION memory mapping for AUDIO failed, err:%d\n",
-				__func__, rc);
-		rc = -ENOMEM;
-		msm_audio_dma_buf_unmap((struct dma_buf *)handle, false);
-		goto err;
-	}
-
-err:
 	return rc;
 }
 
@@ -472,7 +412,6 @@ int msm_audio_ion_alloc(void **handle, size_t bufsz,
 	int rc = -EINVAL;
 	unsigned long err_ion_ptr = 0;
 	struct dma_heap *heap = NULL;
-	struct iosys_map *iosys_vmap = NULL;
 
 	if (!(msm_audio_ion_data.device_status & MSM_AUDIO_ION_PROBED)) {
 		pr_debug("%s:probe is not done, deferred\n", __func__);
@@ -483,18 +422,11 @@ int msm_audio_ion_alloc(void **handle, size_t bufsz,
 		return -EINVAL;
 	}
 
-	iosys_vmap = kzalloc(sizeof(*iosys_vmap), GFP_KERNEL);
-	if (!iosys_vmap) {
-		rc = -ENOMEM;
-		goto err;
-	}
-
 	if (msm_audio_ion_data.smmu_enabled == true) {
 		pr_debug("%s: system heap is used\n", __func__);
 		heap = dma_heap_find("qcom,system-uncached");
 		if (!heap) {
 			pr_err("Unable to find the system-uncached heap\n");
-			kfree(iosys_vmap);
 			goto err;
 		}
 		*handle = dma_heap_buffer_alloc(heap, bufsz, 0, 0);
@@ -517,21 +449,17 @@ int msm_audio_ion_alloc(void **handle, size_t bufsz,
 		pr_err("%s: ION alloc fail err ptr=%ld, smmu_enabled=%d\n",
 		       __func__, err_ion_ptr, msm_audio_ion_data.smmu_enabled);
 		rc = -ENOMEM;
-		kfree(iosys_vmap);
 		goto err;
 	}
 
 	if (msm_audio_ion_data.smmu_enabled) {
-		rc = msm_audio_ion_map_buf(*handle, paddr, plen, iosys_vmap);
+		rc = msm_audio_ion_map_buf(*handle, paddr, plen, vaddr);
 		if (rc) {
 			pr_err("%s: failed to map ION buf, rc = %d\n", __func__,
 			       rc);
-			kfree(iosys_vmap);
 			goto err;
 		}
-		*vaddr = iosys_vmap->vaddr;
 	} else {
-		kfree(iosys_vmap);
 		rc = msm_audio_dma_buf_map(*handle, *vaddr, paddr,
 						    &bufsz);
 		if (rc) {
@@ -610,7 +538,6 @@ int msm_audio_ion_import(void **handle, int fd,
 			dma_addr_t *paddr, size_t *plen, void **vaddr)
 {
 	int rc = 0;
-	struct iosys_map *iosys_vmap = NULL;
 
 	if (!(msm_audio_ion_data.device_status & MSM_AUDIO_ION_PROBED)) {
 		pr_debug("%s: probe is not done, deferred\n", __func__);
@@ -621,10 +548,6 @@ int msm_audio_ion_import(void **handle, int fd,
 		pr_err("%s: Invalid params\n", __func__);
 		return -EINVAL;
 	}
-
-	iosys_vmap = kzalloc(sizeof(*iosys_vmap), GFP_KERNEL);
-	if (!iosys_vmap)
-		return -ENOMEM;
 
 	/* bufsz should be 0 and fd shouldn't be 0 as of now */
 	*handle = dma_buf_get(fd);
@@ -644,13 +567,12 @@ int msm_audio_ion_import(void **handle, int fd,
 		}
 	}
 
-	rc = msm_audio_ion_map_buf(*handle, paddr, plen, iosys_vmap);
+	rc = msm_audio_ion_map_buf(*handle, paddr, plen, vaddr);
 	if (rc) {
 		pr_err("%s: failed to map ION buf, rc = %d\n", __func__, rc);
 		goto err;
 	}
 
-	*vaddr = iosys_vmap->vaddr;
 	pr_debug("%s: mapped address = %pK, size=%zd\n", __func__,
 		*vaddr, bufsz);
 
@@ -659,7 +581,6 @@ int msm_audio_ion_import(void **handle, int fd,
 err_ion_flag:
 	dma_buf_put((struct dma_buf *) *handle);
 err:
-	kfree(iosys_vmap);
 	*handle = NULL;
 	return rc;
 }
@@ -715,7 +636,7 @@ int msm_audio_ion_import_cma(void  **handle, int fd,
 	}
 
 	/* As 5.4: attach and map it, it is freed as an ION buffer */
-	rc = msm_audio_ion_dma_buf_map(*handle, paddr, plen, true);
+	rc = msm_audio_ion_dma_buf_map(*handle, paddr, plen, true, NULL);
 	if (rc)
 		goto err_ion_flag;
 

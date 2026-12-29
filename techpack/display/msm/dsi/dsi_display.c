@@ -7331,15 +7331,25 @@ int dsi_display_get_modes_helper(struct dsi_display *display,
 			nondsc_modes++;
 
 		/*
-		 * Update the host_config.dst_format for compressed RGB101010 pixel format
-		 * when there is no widebus support.
+		 * Use RGB888 on DSC links without widebus support. Keep the
+		 * cached mode format in sync so a modeset cannot restore the
+		 * unsupported RGB101010 link format.
 		 */
-		if (host->dst_format == DSI_PIXEL_FORMAT_RGB101010 &&
-				display_mode.timing.dsc_enabled &&
-				!display_mode.priv_info->widebus_support) {
-			host->dst_format = DSI_PIXEL_FORMAT_RGB888;
-			DSI_DEBUG("updated dst_format from %d to %d\n",
-					DSI_PIXEL_FORMAT_RGB101010, host->dst_format);
+		if (display_mode.timing.dsc_enabled &&
+		    !display_mode.priv_info->widebus_support) {
+			if (host->dst_format == DSI_PIXEL_FORMAT_RGB101010) {
+				host->dst_format = DSI_PIXEL_FORMAT_RGB888;
+				DSI_DEBUG("updated dst_format from %d to %d\n",
+					  DSI_PIXEL_FORMAT_RGB101010,
+					  host->dst_format);
+			}
+			if (display_mode.pixel_format_caps ==
+			    DSI_PIXEL_FORMAT_RGB101010) {
+				display_mode.pixel_format_caps =
+					DSI_PIXEL_FORMAT_RGB888;
+				display_mode.bpp = dsi_pixel_format_to_bpp(
+					display_mode.pixel_format_caps);
+			}
 		}
 
 		num_dfps_rates = ((!dfps_caps.dfps_support ||
