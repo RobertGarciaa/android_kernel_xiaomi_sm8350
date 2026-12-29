@@ -4436,7 +4436,7 @@ static int sde_kms_pm_restore(struct device *dev)
 		return 0;
 	}
 
-	ret = pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0) {
 		SDE_ERROR("failed to enable resource, ret:%d\n", ret);
 		return ret;

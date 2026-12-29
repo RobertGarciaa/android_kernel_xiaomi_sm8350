@@ -452,8 +452,11 @@ static int cam_jpeg_insert_cdm_change_base(
 	}
 
 	if (config_args->hw_update_entries[CAM_JPEG_CHBASE].offset >=
-		ch_base_len) {
-		CAM_ERR(CAM_JPEG, "Not enough buf offset %d len %d",
+		ch_base_len ||
+	    (ch_base_len -
+		config_args->hw_update_entries[CAM_JPEG_CHBASE].offset) <=
+		(2 * sizeof(uint32_t))) {
+		CAM_ERR(CAM_JPEG, "Not enough buf offset %d len %zu",
 			config_args->hw_update_entries[CAM_JPEG_CHBASE].offset,
 			ch_base_len);
 		cam_mem_put_cpu_buf(

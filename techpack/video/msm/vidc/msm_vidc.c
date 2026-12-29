@@ -1122,6 +1122,13 @@ static inline int stop_streaming(struct msm_vidc_inst *inst)
 
 	msm_clock_data_reset(inst);
 
+	/*
+	 * The firmware has released its resources, so no DPB buffer is in use
+	 * any more. If it did not answer, keep them until the session closes.
+	 */
+	if (!rc && msm_comm_release_dpb_only_buffers(inst, true))
+		s_vpr_e(inst->sid, "Failed to release DPB buffers on stop\n");
+
 	return rc;
 }
 

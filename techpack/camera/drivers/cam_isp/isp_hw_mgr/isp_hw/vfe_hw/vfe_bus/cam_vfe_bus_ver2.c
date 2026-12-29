@@ -3264,22 +3264,20 @@ static int cam_vfe_bus_update_wm(void *priv, void *cmd_args,
 		CAM_DBG(CAM_ISP, "WM %d image width 0x%x",
 			wm_data->index, reg_val_pair[j-1]);
 
-		/* For initial configuration program all bus registers */
+		/*
+		 * For initial configuration program all bus registers.
+		 * Program the given buffer stride and cache that exact value
+		 * instead of a rounded-up value.
+		 */
 		val = io_cfg->planes[i].plane_stride;
-		CAM_DBG(CAM_ISP, "before stride %d", val);
-		val = ALIGNUP(val, 16);
-		if (val != io_cfg->planes[i].plane_stride &&
-			val != wm_data->stride)
-			CAM_WARN(CAM_ISP,
-				"Warning stride %u expected %u",
-				io_cfg->planes[i].plane_stride,
-				val);
+		if (!IS_ALIGNED(val, 16))
+			CAM_DBG(CAM_ISP, "WM %d stride %u is not 16 aligned",
+				wm_data->index, val);
 
 		if ((wm_data->stride != val ||
 			!wm_data->init_cfg_done) && (wm_data->index >= 3)) {
 			CAM_VFE_ADD_REG_VAL_PAIR(reg_val_pair, j,
-				wm_data->hw_regs->stride,
-				io_cfg->planes[i].plane_stride);
+				wm_data->hw_regs->stride, val);
 			wm_data->stride = val;
 			CAM_DBG(CAM_ISP, "WM %d image stride 0x%x",
 				wm_data->index, reg_val_pair[j-1]);

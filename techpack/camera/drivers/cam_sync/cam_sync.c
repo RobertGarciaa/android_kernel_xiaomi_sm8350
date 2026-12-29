@@ -1217,8 +1217,8 @@ static int cam_sync_component_bind(struct device *dev,
 	 */
 	set_bit(0, sync_dev->bitmap);
 
-	sync_dev->work_queue = alloc_workqueue(CAM_SYNC_WORKQUEUE_NAME,
-		WQ_HIGHPRI | WQ_UNBOUND, 1);
+	sync_dev->work_queue = alloc_ordered_workqueue(
+		CAM_SYNC_WORKQUEUE_NAME, WQ_HIGHPRI);
 
 	if (!sync_dev->work_queue) {
 		CAM_ERR(CAM_SYNC,

@@ -421,6 +421,14 @@ int cam_mem_mgr_cache_ops(struct cam_mem_cache_ops_cmd *cmd)
 		goto end;
 	}
 
+	/* Since 5.19 the FROM_DEVICE end_cpu_access above only cleans the cache */
+	if (cmd->mem_cache_ops == CAM_MEM_INV_CACHE) {
+		rc = dma_buf_begin_cpu_access(tbl.bufq[idx].dma_buf,
+			DMA_FROM_DEVICE);
+		if (rc)
+			CAM_ERR(CAM_MEM, "cache invalidate failed rc=%d", rc);
+	}
+
 end:
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 	return rc;

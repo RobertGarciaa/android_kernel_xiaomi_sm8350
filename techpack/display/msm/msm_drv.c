@@ -494,6 +494,14 @@ static int msm_drm_uninit(struct device *dev)
 	debugfs_remove_recursive(priv->debug_root);
 	drm_mode_config_cleanup(ddev);
 
+	/*
+	 * drm_mode_config_cleanup() freed these; clear the caches so
+	 * re-probe creates them fresh.
+	 */
+	memset(priv->crtc_property, 0, sizeof(priv->crtc_property));
+	memset(priv->plane_property, 0, sizeof(priv->plane_property));
+	memset(priv->conn_property, 0, sizeof(priv->conn_property));
+
 	if (priv->registered) {
 		drm_dev_unregister(ddev);
 		priv->registered = false;

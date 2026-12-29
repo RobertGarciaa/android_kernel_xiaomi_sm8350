@@ -1792,7 +1792,7 @@ static int _sde_cp_crtc_checkfeature(u32 feature,
 	for (i = 0; i < num_mixers && !ret; i++) {
 		hw_lm = sde_crtc->mixers[i].hw_lm;
 		hw_dspp = sde_crtc->mixers[i].hw_dspp;
-		if (!hw_lm) {
+		if (!hw_lm || !hw_dspp) {
 			ret = -EINVAL;
 			continue;
 		}
@@ -1890,7 +1890,7 @@ static void _sde_cp_crtc_commit_feature(struct sde_cp_node *prop_node,
 		for (i = 0; i < num_mixers && !ret; i++) {
 			hw_lm = sde_crtc->mixers[i].hw_lm;
 			hw_dspp = sde_crtc->mixers[i].hw_dspp;
-			if (!hw_lm) {
+			if (!hw_lm || !hw_dspp) {
 				ret = -EINVAL;
 				continue;
 			}
@@ -1935,7 +1935,7 @@ disable_feature:
 		for (i = 0; i < num_mixers && !ret; i++) {
 			hw_lm = sde_crtc->mixers[i].hw_lm;
 			hw_dspp = sde_crtc->mixers[i].hw_dspp;
-			if (!hw_lm) {
+			if (!hw_lm || !hw_dspp) {
 				ret = -EINVAL;
 				continue;
 			}
@@ -2119,6 +2119,8 @@ static int _sde_cp_crtc_check_pu_features(struct drm_crtc *crtc)
 		SDE_EVT32(i, hw_cfg.panel_width, hw_cfg.panel_height);
 		for (j = 0; j < hw_cfg.num_of_mixers; j++) {
 			hw_dspp = sde_crtc->mixers[j].hw_dspp;
+			if (!hw_dspp || !sde_crtc->mixers[j].hw_lm)
+				continue;
 
 			/* use incoming state information */
 			hw_cfg.mixer_info = sde_crtc->mixers[j].hw_lm;
@@ -2287,6 +2289,10 @@ static int _sde_cp_crtc_update_pu_features(struct drm_crtc *crtc, bool *need_flu
 		for (j = 0; j < hw_cfg.num_of_mixers; j++) {
 			hw_lm = sde_crtc->mixers[j].hw_lm;
 			hw_dspp = sde_crtc->mixers[j].hw_dspp;
+			if (!hw_lm || !hw_dspp) {
+				ret = -EINVAL;
+				continue;
+			}
 
 			hw_cfg.mixer_info = hw_lm;
 			hw_cfg.ctl = sde_crtc->mixers[j].hw_ctl;
@@ -3021,7 +3027,7 @@ void sde_cp_disable_features(struct drm_crtc *crtc)
 		for (i = 0; i < num_mixers && !ret; i++) {
 			hw_lm = sde_crtc->mixers[i].hw_lm;
 			hw_dspp = sde_crtc->mixers[i].hw_dspp;
-			if (!hw_lm) {
+			if (!hw_lm || !hw_dspp) {
 				ret = -EINVAL;
 				continue;
 			}

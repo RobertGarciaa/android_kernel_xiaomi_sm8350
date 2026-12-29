@@ -519,7 +519,7 @@ static int cam_icp_remove_ctx_bw(struct cam_icp_hw_mgr *hw_mgr,
 		clk_update.axi_vote.axi_path[0].ddr_ab_bw = temp;
 		clk_update.axi_vote.axi_path[0].ddr_ib_bw = temp;
 	} else {
-		int path_index;
+		uint32_t path_index;
 
 		/*
 		 * Remove previous vote of this context from hw mgr first.
@@ -1101,7 +1101,8 @@ static bool cam_icp_update_bw_v2(struct cam_icp_hw_mgr *hw_mgr,
 	struct cam_icp_clk_bw_req_internal_v2 *clk_info,
 	bool busy)
 {
-	int i, path_index;
+	int i;
+	uint32_t path_index;
 	bool update_required = true;
 
 	if (clk_info->num_paths > CAM_ICP_MAX_PER_PATH_VOTES ||
