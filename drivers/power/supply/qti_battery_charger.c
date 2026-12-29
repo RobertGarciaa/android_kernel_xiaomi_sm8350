@@ -108,10 +108,13 @@ static int battery_chg_fw_write(struct battery_chg_dev *bcdev, void *data,
 {
 	int rc;
 
+	down_read(&bcdev->state_sem);
 	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
 		pr_debug("glink state is down\n");
+		up_read(&bcdev->state_sem);
 		return -ENOTCONN;
 	}
+	up_read(&bcdev->state_sem);
 
 	reinit_completion(&bcdev->fw_buf_ack);
 	rc = pmic_glink_write(bcdev->client, data, len);
@@ -139,10 +142,13 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	 * known values until it comes back up. Hence, return 0 so that
 	 * pmic_glink_write() is not attempted until pmic glink is up.
 	 */
+	down_read(&bcdev->state_sem);
 	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
 		pr_debug("glink state is down\n");
+		up_read(&bcdev->state_sem);
 		return 0;
 	}
+	up_read(&bcdev->state_sem);
 
 	if (bcdev->debug_battery_detected && bcdev->block_tx)
 		return 0;
@@ -265,9 +271,11 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
 
 	pr_debug("state: %d\n", state);
 
+	down_write(&bcdev->state_sem);
 	atomic_set(&bcdev->state, state);
-	if (state == PMIC_GLINK_STATE_UP)
+	if (state == PMIC_GLINK_STATE_UP && bcdev->initialized)
 		schedule_work(&bcdev->subsys_up_work);
+	up_write(&bcdev->state_sem);
 }
 
 /**
@@ -719,11 +727,14 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
 	pr_debug("owner: %u type: %u opcode: %#x len: %zu\n", hdr->owner,
 		hdr->type, hdr->opcode, len);
 
+	down_read(&bcdev->state_sem);
 	if (!bcdev->initialized) {
 		pr_debug("Driver initialization failed: Dropping glink callback message: state %d\n",
 			 atomic_read(&bcdev->state));
+		up_read(&bcdev->state_sem);
 		return 0;
 	}
+	up_read(&bcdev->state_sem);
 
 	if (hdr->opcode == BC_NOTIFY_IND)
 		handle_notification(bcdev, data, len);
@@ -2257,6 +2268,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 		devm_kzalloc(&pdev->dev, MAX_STR_LEN, GFP_KERNEL);
 
 	mutex_init(&bcdev->rw_lock);
+	init_rwsem(&bcdev->state_sem);
 	spin_lock_init(&bcdev->batt_notify_lock);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
@@ -2265,8 +2277,17 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->fb_notifier_work, battery_chg_fb_notifier_work);
 	INIT_DELAYED_WORK(&bcdev->batt_notify_work, battery_chg_batt_notify_work);
+	INIT_DELAYED_WORK(&bcdev->xm_prop_change_work, generate_xm_charge_uvent);
+	INIT_DELAYED_WORK(&bcdev->charger_debug_info_print_work,
+			  xm_charger_debug_info_print_work);
 
-	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
+	bcdev->slave_fg_verify_flag = false;
+	bcdev->shutdown_delay_en = true;
+	bcdev->reverse_chg_flag = 0;
+	bcdev->hw_version_build = 0;
+#if defined(CONFIG_BQ_FUEL_GAUGE)
+	bcdev->hw_version_build = get_hw_id_value();
+#endif
 	bcdev->dev = dev;
 
 	client_data.id = MSG_OWNER_BC;
@@ -2284,7 +2305,11 @@ static int battery_chg_probe(struct platform_device *pdev)
 		return rc;
 	}
 
+	down_write(&bcdev->state_sem);
+	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
 	bcdev->initialized = true;
+	up_write(&bcdev->state_sem);
+
 	bcdev->reboot_notifier.notifier_call = battery_chg_ship_mode;
 	bcdev->reboot_notifier.priority = 255;
 	register_reboot_notifier(&bcdev->reboot_notifier);
@@ -2330,27 +2355,24 @@ static int battery_chg_probe(struct platform_device *pdev)
 	battery_chg_notify_enable(bcdev);
 	device_init_wakeup(bcdev->dev, true);
 	schedule_work(&bcdev->usb_type_work);
-
-	INIT_DELAYED_WORK( &bcdev->xm_prop_change_work, generate_xm_charge_uvent);
-	INIT_DELAYED_WORK( &bcdev->charger_debug_info_print_work, xm_charger_debug_info_print_work);
 	schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
-
-	bcdev->slave_fg_verify_flag = false;
-	bcdev->shutdown_delay_en = true;
-	bcdev->reverse_chg_flag = 0;
-	bcdev->hw_version_build = 0;
-
-#if defined(CONFIG_BQ_FUEL_GAUGE)
-	bcdev->hw_version_build = get_hw_id_value();
-#endif
 
 	dev_err(dev, "battery_chg_probe done\n");
 	return 0;
 error:
+	down_write(&bcdev->state_sem);
+	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
 	bcdev->initialized = false;
+	up_write(&bcdev->state_sem);
+
 	complete(&bcdev->ack);
-	cancel_delayed_work_sync(&bcdev->batt_notify_work);
 	pmic_glink_unregister_client(bcdev->client);
+	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_work_sync(&bcdev->subsys_up_work);
+	cancel_work_sync(&bcdev->fb_notifier_work);
+	cancel_delayed_work_sync(&bcdev->batt_notify_work);
+	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
+	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
 #if !defined(CONFIG_RENOIR_FOR_BUILD)
 	mi_disp_unregister_client(&bcdev->fb_notifier);
 #endif
@@ -2364,21 +2386,29 @@ static void battery_chg_remove(struct platform_device *pdev)
 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
 	int rc;
 
+	down_write(&bcdev->state_sem);
+	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
+	bcdev->initialized = false;
+	up_write(&bcdev->state_sem);
+
 	device_init_wakeup(bcdev->dev, false);
-	cancel_delayed_work_sync(&bcdev->batt_notify_work);
-	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
-	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
-	debugfs_remove_recursive(bcdev->debugfs_dir);
-	class_unregister(&bcdev->battery_class);
 #if !defined(CONFIG_RENOIR_FOR_BUILD)
 	mi_disp_unregister_client(&bcdev->fb_notifier);
 #endif
-	unregister_reboot_notifier(&bcdev->shutdown_notifier);
-	unregister_reboot_notifier(&bcdev->reboot_notifier);
+	debugfs_remove_recursive(bcdev->debugfs_dir);
+	class_unregister(&bcdev->battery_class);
 	rc = pmic_glink_unregister_client(bcdev->client);
 	if (rc < 0) {
 		pr_err("Error unregistering from pmic_glink, rc=%d\n", rc);
 	}
+	cancel_work_sync(&bcdev->subsys_up_work);
+	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_work_sync(&bcdev->fb_notifier_work);
+	cancel_delayed_work_sync(&bcdev->batt_notify_work);
+	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
+	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
+	unregister_reboot_notifier(&bcdev->shutdown_notifier);
+	unregister_reboot_notifier(&bcdev->reboot_notifier);
 
 }
 static int chg_suspend(struct device *dev)

@@ -38,7 +38,6 @@ static uint64_t bootup_request;
 struct memshare_driver {
 	struct device *dev;
 	struct mutex mem_share;
-	struct mutex mem_free;
 	struct work_struct memshare_init_work;
 };
 
@@ -505,7 +504,7 @@ static void handle_free_generic_req(struct qmi_handle *handle,
 		  .perm = PERM_READ | PERM_WRITE | PERM_EXEC }
 	};
 
-	mutex_lock(&memsh_drv->mem_free);
+	mutex_lock(&memsh_drv->mem_share);
 	free_req = (struct mem_free_generic_req_msg_v01 *)decoded_msg;
 	memset(&free_resp, 0, sizeof(free_resp));
 	free_resp.resp.error = QMI_ERR_INTERNAL_V01;
@@ -534,7 +533,7 @@ static void handle_free_generic_req(struct qmi_handle *handle,
 	if (!client_node) {
 		dev_err(memsh_drv->dev,
 			"memshare_free: No valid client node found\n");
-		mutex_unlock(&memsh_drv->mem_free);
+		mutex_unlock(&memsh_drv->mem_share);
 		goto resp_fill;
 	}
 
@@ -599,7 +598,7 @@ static void handle_free_generic_req(struct qmi_handle *handle,
 	dev_info(memsh_drv->dev,
 		"memshare_free: free_req->client_id: %d, free_resp.resp.result: %d\n",
 		free_req->client_id, free_resp.resp.result);
-	mutex_unlock(&memsh_drv->mem_free);
+	mutex_unlock(&memsh_drv->mem_share);
 
 resp_fill:
 	rc = qmi_send_response(mem_share_svc_handle, sq, txn,
@@ -764,7 +763,8 @@ static void memshare_init_worker(struct work_struct *work)
 		return;
 
 	rc = qmi_handle_init(mem_share_svc_handle,
-		sizeof(struct qmi_elem_info),
+		max_t(size_t, MEM_ALLOC_REQ_MAX_MSG_LEN_V01,
+		      MEM_FREE_REQ_MAX_MSG_LEN_V01),
 		&server_ops, qmi_memshare_handlers);
 	if (rc < 0) {
 		dev_err(memsh_drv->dev,
@@ -959,10 +959,12 @@ static int memshare_child_probe(struct platform_device *pdev)
 	 * Memshare allocation for guaranteed clients
 	 */
 	if (memblock[num_clients].guarantee && size > 0) {
+		uint32_t alloc_size = size;
+
 		if (memblock[num_clients].guard_band)
-			size += MEMSHARE_GUARD_BYTES;
+			alloc_size += MEMSHARE_GUARD_BYTES;
 		rc = memshare_alloc(drv->dev,
-				size,
+				alloc_size,
 				&memblock[num_clients]);
 		if (rc) {
 			dev_err(memsh_drv->dev,
@@ -1047,11 +1049,7 @@ static int memshare_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, memsh_drv);
 
 	/* Memory allocation has been done successfully */
-	mutex_init(&drv->mem_free);
 	mutex_init(&drv->mem_share);
-
-	INIT_WORK(&drv->memshare_init_work, memshare_init_worker);
-	schedule_work(&drv->memshare_init_work);
 
 	initialize_client();
 	num_clients = 0;
@@ -1064,6 +1062,9 @@ static int memshare_probe(struct platform_device *pdev)
 			"memshare: error populating the devices\n");
 		return rc;
 	}
+
+	INIT_WORK(&drv->memshare_init_work, memshare_init_worker);
+	schedule_work(&drv->memshare_init_work);
 
 	qcom_register_ssr_notifier("mpss", &nb);
 	dev_dbg(memsh_drv->dev, "memshare: Memshare inited\n");

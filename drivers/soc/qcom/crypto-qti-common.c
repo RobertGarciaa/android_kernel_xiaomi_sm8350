@@ -366,13 +366,13 @@ int crypto_qti_keyslot_program(const struct ice_mmio_data *mmio_data,
 	err = crypto_qti_program_key(mmio_data, key, slot,
 				data_unit_mask, capid, storage_type);
 	if (err) {
+		int inv_err;
+
 		pr_err("%s: program key failed with error %d\n", __func__, err);
-		err = crypto_qti_invalidate_key(mmio_data, slot, storage_type);
-		if (err) {
+		inv_err = crypto_qti_invalidate_key(mmio_data, slot, storage_type);
+		if (inv_err)
 			pr_err("%s: invalidate key failed with error %d\n",
-				__func__, err);
-			return err;
-		}
+				__func__, inv_err);
 	}
 
 	return err;

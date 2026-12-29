@@ -495,6 +495,12 @@ static int fsa4480_probe(struct i2c_client *i2c)
 	fsa4480_update_reg_defaults(fsa_priv->regmap);
 	devm_regmap_qti_debugfs_register(fsa_priv->dev, fsa_priv->regmap);
 
+	mutex_init(&fsa_priv->notification_lock);
+	INIT_WORK(&fsa_priv->usbc_analog_work,
+		  fsa4480_usbc_analog_work_fn);
+	BLOCKING_INIT_NOTIFIER_HEAD(&fsa_priv->fsa4480_notifier);
+	device_init_wakeup(fsa_priv->dev, true);
+
 	fsa_priv->nb.notifier_call = fsa4480_usbc_event_changed;
 	fsa_priv->nb.priority = 0;
 	rc = of_property_read_u32(fsa_priv->dev->of_node,
@@ -510,7 +516,7 @@ static int fsa4480_probe(struct i2c_client *i2c)
 			dev_err(fsa_priv->dev,
 			  "%s: ucsi glink notifier registration failed: %d\n",
 			  __func__, rc);
-			goto err_data;
+			goto err_wakeup;
 		}
 	} else {
 		fsa_priv->use_powersupply = 1;
@@ -520,14 +526,16 @@ static int fsa4480_probe(struct i2c_client *i2c)
 			dev_dbg(fsa_priv->dev,
 				"%s: could not get USB psy info: %d\n",
 				__func__, rc);
-			goto err_data;
+			goto err_wakeup;
 		}
 
 		fsa_priv->iio_ch = iio_channel_get(fsa_priv->dev, "typec_mode");
-		if (!fsa_priv->iio_ch) {
+		if (IS_ERR_OR_NULL(fsa_priv->iio_ch)) {
+			rc = fsa_priv->iio_ch ? PTR_ERR(fsa_priv->iio_ch) : -ENODEV;
+			fsa_priv->iio_ch = NULL;
 			dev_err(fsa_priv->dev,
-				"%s: iio_channel_get failed for typec_mode\n",
-				__func__);
+				"%s: iio_channel_get failed for typec_mode: %d\n",
+				__func__, rc);
 			goto err_supply;
 		}
 		rc = power_supply_reg_notifier(&fsa_priv->nb);
@@ -535,17 +543,11 @@ static int fsa4480_probe(struct i2c_client *i2c)
 			dev_err(fsa_priv->dev,
 				"%s: power supply reg failed: %d\n",
 			__func__, rc);
-			goto err_supply;
+			goto err_iio;
 		}
 	}
 
-	mutex_init(&fsa_priv->notification_lock);
 	i2c_set_clientdata(i2c, fsa_priv);
-
-	INIT_WORK(&fsa_priv->usbc_analog_work,
-		  fsa4480_usbc_analog_work_fn);
-
-	BLOCKING_INIT_NOTIFIER_HEAD(&fsa_priv->fsa4480_notifier);
 
 #if IS_ENABLED(CONFIG_MMHARDWARE_OTHER_DETECTION)
 	register_otherkobj_under_mmsysfs(MM_HW_AS, "audioswitch");
@@ -553,8 +555,13 @@ static int fsa4480_probe(struct i2c_client *i2c)
 
 	return 0;
 
+err_iio:
+	if (fsa_priv->iio_ch)
+		iio_channel_release(fsa_priv->iio_ch);
 err_supply:
 	power_supply_put(fsa_priv->usb_psy);
+err_wakeup:
+	device_init_wakeup(fsa_priv->dev, false);
 err_data:
 	return rc;
 }
@@ -570,13 +577,16 @@ static void fsa4480_remove(struct i2c_client *i2c)
 	if (fsa_priv->use_powersupply) {
 		/* deregister from PMI */
 		power_supply_unreg_notifier(&fsa_priv->nb);
+		if (fsa_priv->iio_ch)
+			iio_channel_release(fsa_priv->iio_ch);
 		power_supply_put(fsa_priv->usb_psy);
 	} else {
 		unregister_ucsi_glink_notifier(&fsa_priv->nb);
 	}
-	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
 	cancel_work_sync(&fsa_priv->usbc_analog_work);
+	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
 	pm_relax(fsa_priv->dev);
+	device_init_wakeup(fsa_priv->dev, false);
 	mutex_destroy(&fsa_priv->notification_lock);
 	dev_set_drvdata(&i2c->dev, NULL);
 

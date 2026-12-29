@@ -6,6 +6,7 @@
  */
 
 #include <linux/slab.h>
+#include <linux/mutex.h>
 #include <linux/crypto-qti-common.h>
 #include <linux/hwkm.h>
 #include <linux/module.h>
@@ -51,6 +52,7 @@ union crypto_cfg {
 	};
 };
 
+static DEFINE_MUTEX(qti_hwkm_lock);
 static bool qti_hwkm_init_done;
 static int offset;
 
@@ -334,6 +336,7 @@ int crypto_qti_program_key(const struct ice_mmio_data *mmio_data,
 		return -EINVAL;
 	}
 
+	mutex_lock(&qti_hwkm_lock);
 #if IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER)
 	if (qti_hwkm_init_required(mmio_data) || !qti_hwkm_is_ice_tpkey_set(mmio_data)) {
 #elif IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER_V1)
@@ -342,6 +345,7 @@ int crypto_qti_program_key(const struct ice_mmio_data *mmio_data,
 		err = crypto_qti_hwkm_init(mmio_data);
 		if (err) {
 			pr_err("%s: Error with HWKM init %d\n", __func__, err);
+			mutex_unlock(&qti_hwkm_lock);
 			return -EINVAL;
 		}
 		qti_hwkm_init_done = true;
@@ -353,7 +357,9 @@ int crypto_qti_program_key(const struct ice_mmio_data *mmio_data,
 
 #if IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER_V1)
 	/* Call to support Program Key for HWKM v1 */
-	return crypto_qti_program_key_v1(mmio_data, key, slot, data_unit_mask, capid);
+	err = crypto_qti_program_key_v1(mmio_data, key, slot, data_unit_mask, capid);
+	mutex_unlock(&qti_hwkm_lock);
+	return err;
 #endif
 
 	memset(&cfg, 0, sizeof(cfg));
@@ -384,6 +390,7 @@ int crypto_qti_program_key(const struct ice_mmio_data *mmio_data,
 	wmb();
 
 exit:
+	mutex_unlock(&qti_hwkm_lock);
 	return err;
 }
 EXPORT_SYMBOL(crypto_qti_program_key);
@@ -393,8 +400,11 @@ int crypto_qti_invalidate_key(const struct ice_mmio_data *mmio_data,
 {
 	int err = 0;
 
-	if (!qti_hwkm_init_done)
+	mutex_lock(&qti_hwkm_lock);
+	if (!qti_hwkm_init_done) {
+		mutex_unlock(&qti_hwkm_lock);
 		return 0;
+	}
 
 	/* Clear key from ICE keyslot */
 #if IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER)
@@ -406,6 +416,7 @@ int crypto_qti_invalidate_key(const struct ice_mmio_data *mmio_data,
 	err = qti_hwkm_clocks(true);
 	if (err) {
 		pr_err("%s: Error enabling clocks %d\n", __func__, err);
+		mutex_unlock(&qti_hwkm_lock);
 		return err;
 	}
 	err = crypto_qti_hwkm_evict_slot_v1(KEYMANAGER_ICE_MAP_SLOT(slot, offset), true);
@@ -413,17 +424,22 @@ int crypto_qti_invalidate_key(const struct ice_mmio_data *mmio_data,
 		pr_err("%s: Error clearing slot %d, err %d\n",
 			__func__, slot, err);
 		qti_hwkm_clocks(false);
+		mutex_unlock(&qti_hwkm_lock);
 		return -EINVAL;
 	}
+	err = 0;
 	qti_hwkm_clocks(false);
 #endif
+	mutex_unlock(&qti_hwkm_lock);
 	return err;
 }
 EXPORT_SYMBOL(crypto_qti_invalidate_key);
 
 void crypto_qti_disable_platform(void)
 {
+	mutex_lock(&qti_hwkm_lock);
 	qti_hwkm_init_done = false;
+	mutex_unlock(&qti_hwkm_lock);
 }
 EXPORT_SYMBOL(crypto_qti_disable_platform);
 
@@ -518,18 +534,21 @@ static int crypto_qti_derive_raw_secret_platform_v1(
 		pr_err("%s: Error deriving secret %d, slot %d\n", __func__,
 					err_program, RAW_SECRET_KEYSLOT);
 		err_program = -EINVAL;
+	} else {
+		/* Read the KDF key for raw secret */
+		cmd_read.op = KEY_SLOT_RDWR;
+		cmd_read.rdwr.slot = RAW_SECRET_KEYSLOT;
+		cmd_read.rdwr.is_write = false;
+		err_program = qti_hwkm_handle_cmd(&cmd_read, &rsp_read);
+		if (err_program) {
+			pr_err("%s: Error with key read %d\n", __func__,
+			       err_program);
+			err_program = -EINVAL;
+		} else {
+			memcpy(secret, rsp_read.rdwr.key,
+			       min_t(size_t, rsp_read.rdwr.sz, secret_size));
+		}
 	}
-
-	/* Read the KDF key for raw secret */
-	cmd_read.op = KEY_SLOT_RDWR;
-	cmd_read.rdwr.slot = RAW_SECRET_KEYSLOT;
-	cmd_read.rdwr.is_write = false;
-	err_program = qti_hwkm_handle_cmd(&cmd_read, &rsp_read);
-	if (err_program) {
-		pr_err("%s: Error with key read %d\n", __func__, err_program);
-		err_program = -EINVAL;
-	}
-	memcpy(secret, rsp_read.rdwr.key, rsp_read.rdwr.sz);
 
 	err_clear = crypto_qti_hwkm_evict_slot_v1(GP_KEYSLOT, false);
 	if (err_clear)
@@ -555,10 +574,12 @@ int crypto_qti_derive_raw_secret_platform(const struct ice_mmio_data *mmio_data,
 	 * up) before a secret can be derived, also when no keyslot has been
 	 * programmed yet or after a UFS reset cleared qti_hwkm_init_done.
 	 */
+	mutex_lock(&qti_hwkm_lock);
 	if (!qti_hwkm_init_done) {
 		err = crypto_qti_hwkm_init(mmio_data);
 		if (err) {
 			pr_err("%s: Error with HWKM init %d\n", __func__, err);
+			mutex_unlock(&qti_hwkm_lock);
 			return -EINVAL;
 		}
 		qti_hwkm_init_done = true;
@@ -569,8 +590,10 @@ int crypto_qti_derive_raw_secret_platform(const struct ice_mmio_data *mmio_data,
 	}
 
 #if IS_ENABLED(CONFIG_QTI_HW_KEY_MANAGER_V1)
-	return crypto_qti_derive_raw_secret_platform_v1(wrapped_key,
+	err = crypto_qti_derive_raw_secret_platform_v1(wrapped_key,
 		wrapped_key_size, secret, secret_size);
+	mutex_unlock(&qti_hwkm_lock);
+	return err;
 #endif
 
 	/*
@@ -585,6 +608,7 @@ int crypto_qti_derive_raw_secret_platform(const struct ice_mmio_data *mmio_data,
 							__func__, err);
 	}
 
+	mutex_unlock(&qti_hwkm_lock);
 	return err;
 }
 EXPORT_SYMBOL(crypto_qti_derive_raw_secret_platform);
