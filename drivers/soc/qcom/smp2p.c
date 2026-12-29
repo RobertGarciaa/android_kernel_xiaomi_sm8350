@@ -264,6 +264,7 @@ static void qcom_smp2p_start_in(struct qcom_smp2p *smp2p)
 {
 	unsigned int smem_id = smp2p->smem_items[SMP2P_INBOUND];
 	unsigned int pid = smp2p->remote_pid;
+	unsigned int in_valid_entries;
 	char buf[SMP2P_MAX_ENTRY_NAME];
 	struct smp2p_smem_item *in;
 	struct smp2p_entry *entry;
@@ -280,7 +281,15 @@ static void qcom_smp2p_start_in(struct qcom_smp2p *smp2p)
 	if (in->version == 0)
 		return;
 
-	for (i = smp2p->valid_entries; i < in->valid_entries; i++) {
+	in_valid_entries = READ_ONCE(in->valid_entries);
+	if (in_valid_entries > SMP2P_MAX_ENTRY) {
+		dev_warn_ratelimited(smp2p->dev,
+				     "clamping inbound valid_entries %u to %u\n",
+				     in_valid_entries, SMP2P_MAX_ENTRY);
+		in_valid_entries = SMP2P_MAX_ENTRY;
+	}
+
+	for (i = smp2p->valid_entries; i < in_valid_entries; i++) {
 		list_for_each_entry(entry, &smp2p->inbound, node) {
 			memcpy(buf, in->entries[i].name, sizeof(buf));
 			if (!strcmp(buf, entry->name)) {
@@ -306,7 +315,13 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 
 	in = smp2p->in;
 
-	in_valid_entries = in->valid_entries;
+	in_valid_entries = READ_ONCE(in->valid_entries);
+	if (in_valid_entries > SMP2P_MAX_ENTRY) {
+		dev_warn_ratelimited(smp2p->dev,
+				     "clamping inbound valid_entries %u to %u\n",
+				     in_valid_entries, SMP2P_MAX_ENTRY);
+		in_valid_entries = SMP2P_MAX_ENTRY;
+	}
 	SMP2P_INFO("%d: smp2p_num:%d in_num:%u\n",
 		smp2p->remote_pid, smp2p->valid_entries, in_valid_entries);
 
@@ -561,6 +576,12 @@ static int qcom_smp2p_outbound_entry(struct qcom_smp2p *smp2p,
 {
 	struct smp2p_smem_item *out = smp2p->out;
 	char buf[SMP2P_MAX_ENTRY_NAME] = {};
+
+	if (out->valid_entries >= SMP2P_MAX_ENTRY) {
+		dev_err(smp2p->dev, "outbound entries exceeded (%u)\n",
+			out->valid_entries);
+		return -ENOSPC;
+	}
 
 	/* Allocate an entry from the smem item */
 	strscpy(buf, entry->name, SMP2P_MAX_ENTRY_NAME);

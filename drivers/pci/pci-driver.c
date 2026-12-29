@@ -883,6 +883,9 @@ static int pci_pm_suspend_noirq(struct device *dev)
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_suspend_late(dev);
 
+	if (pci_dev->no_d3hot)
+		goto Fixup;
+
 	if (!pm) {
 		pci_save_state(pci_dev);
 		goto set_unknown;
@@ -984,13 +987,14 @@ static int pci_pm_resume_noirq(struct device *dev)
 	 * configuration here and attempting to put them into D0 again is
 	 * pointless, so avoid doing that.
 	 */
-	if (!(skip_bus_pm && pm_suspend_no_platform()))
+	if (!pci_dev->no_d3hot && !(skip_bus_pm && pm_suspend_no_platform()))
 		pci_pm_default_resume_early(pci_dev);
 
 	pci_fixup_device(pci_fixup_resume_early, pci_dev);
-	pcie_pme_root_status_cleanup(pci_dev);
+	if (!pci_dev->no_d3hot)
+		pcie_pme_root_status_cleanup(pci_dev);
 
-	if (!skip_bus_pm && prev_state == PCI_D3cold)
+	if (!pci_dev->no_d3hot && !skip_bus_pm && prev_state == PCI_D3cold)
 		pci_pm_bridge_power_up_actions(pci_dev);
 
 	if (pci_has_legacy_pm_support(pci_dev))
@@ -1019,20 +1023,22 @@ static int pci_pm_resume(struct device *dev)
 	 * This is necessary for the suspend error path in which resume is
 	 * called without restoring the standard config registers of the device.
 	 */
-	if (pci_dev->state_saved)
+	if (!pci_dev->no_d3hot && pci_dev->state_saved)
 		pci_restore_standard_config(pci_dev);
 
-	pci_resume_ptm(pci_dev);
+	if (!pci_dev->no_d3hot)
+		pci_resume_ptm(pci_dev);
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_resume(dev);
 
-	pci_pm_default_resume(pci_dev);
+	if (!pci_dev->no_d3hot)
+		pci_pm_default_resume(pci_dev);
 
 	if (pm) {
 		if (pm->resume)
 			return pm->resume(dev);
-	} else {
+	} else if (!pci_dev->no_d3hot) {
 		pci_pm_reenable_device(pci_dev);
 	}
 
@@ -1344,6 +1350,8 @@ static int pci_pm_runtime_suspend(struct device *dev)
 	}
 
 	pci_fixup_device(pci_fixup_suspend, pci_dev);
+	if (pci_dev->no_d3hot)
+		return 0;
 
 	if (pm && pm->runtime_suspend
 	    && !pci_dev->state_saved && pci_dev->current_state != PCI_D0
@@ -1374,16 +1382,19 @@ static int pci_pm_runtime_resume(struct device *dev)
 	 * to a driver because although we left it in D0, it may have gone to
 	 * D3cold when the bridge above it runtime suspended.
 	 */
-	pci_pm_default_resume_early(pci_dev);
-	pci_resume_ptm(pci_dev);
+	if (!pci_dev->no_d3hot) {
+		pci_pm_default_resume_early(pci_dev);
+		pci_resume_ptm(pci_dev);
+	}
 
 	if (!pci_dev->driver)
 		return 0;
 
 	pci_fixup_device(pci_fixup_resume_early, pci_dev);
-	pci_pm_default_resume(pci_dev);
+	if (!pci_dev->no_d3hot)
+		pci_pm_default_resume(pci_dev);
 
-	if (prev_state == PCI_D3cold)
+	if (!pci_dev->no_d3hot && prev_state == PCI_D3cold)
 		pci_pm_bridge_power_up_actions(pci_dev);
 
 	if (pm && pm->runtime_resume)

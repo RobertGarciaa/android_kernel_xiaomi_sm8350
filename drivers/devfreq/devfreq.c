@@ -112,6 +112,18 @@ static unsigned long find_available_max_freq(struct devfreq *devfreq)
 	return max_freq;
 }
 
+static inline unsigned long devfreq_qos_scale(const struct devfreq *df)
+{
+	/*
+	 * BW voting devfreq devices (e.g. soc:qcom,cpu-llcc-ddr-bw and
+	 * soc:qcom,cpu-cpu-llcc-bw) expose frequencies in MB/s (~762..15258)
+	 * rather than Hz. Dividing or multiplying those by HZ_PER_KHZ (1000)
+	 * truncates userspace min_freq votes such as 762 to 0.
+	 */
+	return df->scaling_max_freq < (unsigned long)HZ_PER_KHZ * HZ_PER_KHZ ?
+		1UL : (unsigned long)HZ_PER_KHZ;
+}
+
 /**
  * devfreq_get_freq_range() - Get the current freq range
  * @devfreq:	the devfreq instance
@@ -125,6 +137,7 @@ void devfreq_get_freq_range(struct devfreq *devfreq,
 			    unsigned long *max_freq)
 {
 	unsigned long *freq_table = devfreq->freq_table;
+	unsigned long qos_scale = devfreq_qos_scale(devfreq);
 	s32 qos_min_freq, qos_max_freq;
 
 	lockdep_assert_held(&devfreq->lock);
@@ -147,10 +160,9 @@ void devfreq_get_freq_range(struct devfreq *devfreq,
 					     DEV_PM_QOS_MIN_FREQUENCY);
 	qos_max_freq = dev_pm_qos_read_value(devfreq->dev.parent,
 					     DEV_PM_QOS_MAX_FREQUENCY);
-	*min_freq = max(*min_freq, (unsigned long)HZ_PER_KHZ * qos_min_freq);
+	*min_freq = max(*min_freq, qos_scale * qos_min_freq);
 	if (qos_max_freq != PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE)
-		*max_freq = min(*max_freq,
-				(unsigned long)HZ_PER_KHZ * qos_max_freq);
+		*max_freq = min(*max_freq, qos_scale * qos_max_freq);
 
 	/* Apply constraints from OPP interface */
 	*max_freq = clamp(*max_freq, devfreq->scaling_min_freq, devfreq->scaling_max_freq);
@@ -1591,9 +1603,9 @@ static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 	if (ret != 1)
 		return -EINVAL;
 
-	/* Round down to kHz for PM QoS */
+	/* Round down to kHz (or 1:1 for MB/s BW devices) for PM QoS */
 	ret = dev_pm_qos_update_request(&df->user_min_freq_req,
-					value / HZ_PER_KHZ);
+					value / devfreq_qos_scale(df));
 	if (ret < 0)
 		return ret;
 
@@ -1643,7 +1655,7 @@ static ssize_t max_freq_store(struct device *dev, struct device_attribute *attr,
 	 * A value of zero means "no limit".
 	 */
 	if (value)
-		value = DIV_ROUND_UP(value, HZ_PER_KHZ);
+		value = DIV_ROUND_UP(value, devfreq_qos_scale(df));
 	else
 		value = PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE;
 

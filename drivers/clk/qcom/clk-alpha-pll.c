@@ -2630,7 +2630,10 @@ static int alpha_pll_lucid_5lpe_enable(struct clk_hw *hw)
 	}
 
 	/* Check if PLL is already enabled, return if enabled */
-	if (trion_pll_is_enabled(pll, pll->clkr.regmap))
+	ret = trion_pll_is_enabled(pll, pll->clkr.regmap);
+	if (ret < 0)
+		return ret;
+	else if (ret)
 		return 0;
 
 	ret = regmap_update_bits(pll->clkr.regmap, PLL_MODE(pll), PLL_RESET_N, PLL_RESET_N);
@@ -3982,7 +3985,7 @@ const struct clk_ops clk_alpha_pll_reset_lucid_evo_ops = {
 };
 EXPORT_SYMBOL_GPL(clk_alpha_pll_reset_lucid_evo_ops);
 
-unsigned long lucid_evo_calc_pll(struct clk_hw *hw, u32 l, u64 a)
+static unsigned long lucid_evo_calc_pll(struct clk_hw *hw, u32 l, u64 a)
 {
 	struct clk_hw *p;
 	unsigned long prate;
@@ -4000,7 +4003,7 @@ static struct clk_regmap_ops clk_lucid_evo_pll_crm_regmap_ops = {
 	.calc_pll = lucid_evo_calc_pll,
 };
 
-unsigned long lucid_evo_calc_pll_out(struct clk_hw *hw, u32 l, u64 a)
+static unsigned long lucid_evo_calc_pll_out(struct clk_hw *hw, u32 l, u64 a)
 {
 	struct clk_hw *p;
 	unsigned long parent_rate;

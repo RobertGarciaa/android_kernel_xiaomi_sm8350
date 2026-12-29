@@ -24,6 +24,7 @@
 #define MAX_READ_RETRY 3
 
 #include <linux/interrupt.h>
+#include <linux/notifier.h>
 #include <linux/thermal.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -560,6 +561,8 @@ struct tsens_context {
  * @tm_offset: deal with old device trees that don't address TM and SROT
  *             address space separately
  * @ul_lock: lock while processing upper/lower threshold interrupts
+ * @zones_suspended: the thermal core ignores updates, keep upper/lower masked
+ * @pm_nb: masks the upper/lower interrupts while thermal zones are suspended
  * @crit_lock: lock while processing critical threshold interrupts
  * @rf: array of regmap_fields used to store value of the field
  * @ctx: registers to be saved and restored during suspend/resume
@@ -579,6 +582,8 @@ struct tsens_priv {
 
 	/* lock for upper/lower threshold interrupts */
 	spinlock_t			ul_lock;
+	bool				zones_suspended;
+	struct notifier_block		pm_nb;
 
 	struct regmap_field		*rf[MAX_REGFIELDS];
 	struct tsens_context		ctx;

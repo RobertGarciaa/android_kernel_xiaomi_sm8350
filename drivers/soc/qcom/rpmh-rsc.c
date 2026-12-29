@@ -564,6 +564,7 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 
 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
+		ch = -1;
 		req = get_req_from_tcs(drv, i, &ch);
 		if (req)
 			trace_rpmh_tx_done(drv, i, req);

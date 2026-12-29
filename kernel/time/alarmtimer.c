@@ -255,7 +255,9 @@ static int alarmtimer_suspend(struct device *dev)
 		return 0;
 
 	if (ktime_to_ns(min) < 2 * NSEC_PER_SEC) {
-		pm_wakeup_event(dev, 2 * MSEC_PER_SEC);
+		s64 ahead = ktime_to_ms(min);
+
+		pm_wakeup_event(dev, (ahead > 0 ? ahead : 0) + 5);
 		return -EBUSY;
 	}
 

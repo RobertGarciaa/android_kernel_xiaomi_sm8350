@@ -73,6 +73,9 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 	u32 state = states[idx];
 	int ret;
 
+	if (!s2idle && need_resched())
+		return -1;
+
 	ret = cpu_pm_enter();
 	if (ret)
 		return -1;
@@ -220,6 +223,9 @@ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
 					   struct cpuidle_driver *drv, int idx)
 {
 	u32 *state = __this_cpu_read(psci_cpuidle_data.psci_states);
+
+	if (need_resched())
+		return -1;
 
 	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx, state[idx]);
 }

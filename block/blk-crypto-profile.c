@@ -294,6 +294,10 @@ blk_status_t blk_crypto_get_keyslot(struct blk_crypto_profile *profile,
 
 	err = profile->ll_ops.keyslot_program(profile, key, slot_idx);
 	if (err) {
+		if (slot->key) {
+			hlist_del(&slot->hash_node);
+			slot->key = NULL;
+		}
 		wake_up(&profile->idle_slots_wait_queue);
 		blk_crypto_hw_exit(profile);
 		return errno_to_blk_status(err);

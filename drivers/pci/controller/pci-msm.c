@@ -10721,6 +10721,7 @@ static int msm_pci_probe(struct pci_dev *pci_dev,
 
 	root_dev->pcie_dev = pcie_dev;
 	root_dev->pci_dev = pci_dev;
+	pci_dev->no_d3hot = true;
 	dev_set_drvdata(&pci_dev->dev, root_dev);
 
 	ret = dma_set_mask_and_coherent(&pci_dev->dev, DMA_BIT_MASK(64));

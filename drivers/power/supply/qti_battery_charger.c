@@ -20,10 +20,10 @@
 #include <linux/power_supply.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/soc/qcom/battery_charger.h>
+#include <linux/thermal.h>
 
 #if defined(CONFIG_BQ_FUEL_GAUGE)
 #include <linux/hwid.h>
-#include <linux/thermal.h>
 #endif
 
 #include "qti_battery_charger.h"
@@ -148,6 +148,26 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 		return 0;
 
 	mutex_lock(&bcdev->rw_lock);
+	if (len >= sizeof(struct pmic_glink_hdr)) {
+		const struct pmic_glink_hdr *hdr = data;
+
+		WRITE_ONCE(bcdev->expected_opcode, hdr->opcode);
+		if ((hdr->opcode == BC_BATTERY_STATUS_GET ||
+		     hdr->opcode == BC_USB_STATUS_GET ||
+		     hdr->opcode == BC_WLS_STATUS_GET ||
+		     hdr->opcode == BC_XM_STATUS_GET) &&
+		    len == sizeof(struct battery_charger_req_msg)) {
+			const struct battery_charger_req_msg *req = data;
+
+			WRITE_ONCE(bcdev->expected_prop_id,
+				   (int)req->property_id);
+		} else {
+			WRITE_ONCE(bcdev->expected_prop_id, -1);
+		}
+	} else {
+		WRITE_ONCE(bcdev->expected_opcode, U32_MAX);
+		WRITE_ONCE(bcdev->expected_prop_id, -1);
+	}
 	reinit_completion(&bcdev->ack);
 	rc = pmic_glink_write(bcdev->client, data, len);
 	if (!rc) {
@@ -155,12 +175,16 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 					msecs_to_jiffies(BC_WAIT_TIME_MS));
 		if (!rc) {
 			pr_err("Error, timed out sending message\n");
+			WRITE_ONCE(bcdev->expected_opcode, U32_MAX);
+			WRITE_ONCE(bcdev->expected_prop_id, -1);
 			mutex_unlock(&bcdev->rw_lock);
 			return -ETIMEDOUT;
 		}
 
 		rc = 0;
 	}
+	WRITE_ONCE(bcdev->expected_opcode, U32_MAX);
+	WRITE_ONCE(bcdev->expected_prop_id, -1);
 	mutex_unlock(&bcdev->rw_lock);
 
 	return rc;
@@ -486,8 +510,15 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	}
 
-	if (ack_set)
-		complete(&bcdev->ack);
+	if (ack_set &&
+	    resp_msg->hdr.opcode == READ_ONCE(bcdev->expected_opcode)) {
+		int exp_prop = READ_ONCE(bcdev->expected_prop_id);
+
+		if (exp_prop < 0 ||
+		    (len >= sizeof(*resp_msg) &&
+		     resp_msg->property_id == (u32)exp_prop))
+			complete(&bcdev->ack);
+	}
 }
 
 static void battery_chg_update_usb_type_work(struct work_struct *work)
@@ -690,7 +721,7 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
 
 	if (!bcdev->initialized) {
 		pr_debug("Driver initialization failed: Dropping glink callback message: state %d\n",
-			 bcdev->state);
+			 atomic_read(&bcdev->state));
 		return 0;
 	}
 
@@ -806,6 +837,8 @@ static int usb_psy_set_icl(struct battery_chg_dev *bcdev, u32 prop_id, int val)
 	 */
 
 	temp = val;
+	if (!val)
+		return 0;
 	if (val < 0)
 		temp = UINT_MAX;
 
@@ -930,6 +963,8 @@ static int battery_psy_set_fcc(struct battery_chg_dev *bcdev, u32 prop_id, int v
 	int rc;
 
 	temp = val;
+	if (!val)
+		return 0;
 	if (val < 0)
 		temp = UINT_MAX;
 
@@ -1238,9 +1273,7 @@ static enum power_supply_property battery_props[] = {
 
 static const struct power_supply_desc batt_psy_desc = {
 	.name			= "battery",
-#if defined(CONFIG_BQ_FUEL_GAUGE)
 	.no_thermal		= true,
-#endif
 	.type			= POWER_SUPPLY_TYPE_BATTERY,
 	.properties		= battery_props,
 	.num_properties		= ARRAY_SIZE(battery_props),
@@ -1249,46 +1282,60 @@ static const struct power_supply_desc batt_psy_desc = {
 	.property_is_writeable	= battery_psy_prop_is_writeable,
 };
 
-#if defined(CONFIG_BQ_FUEL_GAUGE)
 static int power_supply_read_temp(struct thermal_zone_device *tzd,
 		int *temp)
 {
 	struct power_supply *psy;
 	struct battery_chg_dev *bcdev = NULL;
 	struct psy_state *pst = NULL;
+	const char *chg_type = "Unknown";
 	int rc = 0, batt_temp;
 	static int last_temp;
 	ktime_t time_now;
 	static ktime_t last_read_time;
 	s64 delta;
+	u32 real_type;
 
-	WARN_ON(tzd == NULL);
-	psy = tzd->devdata;
+	if (WARN_ON(!tzd))
+		return -EINVAL;
+
+	psy = thermal_zone_device_priv(tzd);
+	if (!psy)
+		return -EINVAL;
+
 	bcdev = power_supply_get_drvdata(psy);
 	pst = &bcdev->psy_list[PSY_TYPE_XM];
 
 	time_now = ktime_get();
 	delta = ktime_ms_delta(time_now, last_read_time);
-	if(delta < 5000){
-		batt_temp = last_temp;
-	} else {
+	if (!last_read_time || delta >= 5000) {
 		rc = read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP);
-		batt_temp = pst->prop[XM_PROP_THERMAL_TEMP];
-		last_temp = batt_temp;
-		last_read_time = time_now;
+		if (!rc) {
+			batt_temp = (int)pst->prop[XM_PROP_THERMAL_TEMP];
+			last_temp = batt_temp;
+			last_read_time = time_now;
+		} else {
+			batt_temp = last_temp;
+		}
+	} else {
+		batt_temp = last_temp;
 	}
 
+	real_type = pst->prop[XM_PROP_REAL_TYPE];
+	if (real_type < ARRAY_SIZE(power_supply_usb_type_text))
+		chg_type = power_supply_usb_type_text[real_type];
+
 	*temp = batt_temp * 1000;
-	pr_err("batt_thermal temp:%d ,delta:%ld blank_state=%d chg_type=%s tl:=%d  ffc:=%d, pd_verifed:=%d\n",
-		batt_temp,delta, bcdev->blank_state, power_supply_usb_type_text[pst->prop[XM_PROP_REAL_TYPE]],
-		bcdev->curr_thermal_level, pst->prop[XM_PROP_FASTCHGMODE], pst->prop[XM_PROP_PD_VERIFED]);
+	pr_debug("batt_thermal temp:%d delta:%lld blank_state=%d chg_type=%s tl=%d ffc=%u pd_verifed=%u\n",
+		 batt_temp, delta, bcdev->blank_state, chg_type,
+		 bcdev->curr_thermal_level, pst->prop[XM_PROP_FASTCHGMODE],
+		 pst->prop[XM_PROP_PD_VERIFED]);
 	return 0;
 }
 
-static struct thermal_zone_device_ops psy_tzd_ops = {
+static const struct thermal_zone_device_ops psy_tzd_ops = {
 	.get_temp = power_supply_read_temp,
 };
-#endif
 
 static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 {
@@ -1307,10 +1354,18 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 		return rc;
 	}
 	psy = bcdev->psy_list[PSY_TYPE_BATTERY].psy;
-#if defined(CONFIG_BQ_FUEL_GAUGE)
-	psy->tzd = thermal_zone_device_register(psy->desc->name,
-					0, 0, psy, &psy_tzd_ops, NULL, 0, 0);
-#endif
+	psy->tzd = thermal_tripless_zone_device_register(psy->desc->name,
+					psy, &psy_tzd_ops, NULL);
+	if (IS_ERR(psy->tzd)) {
+		pr_warn("Failed to register battery thermal zone, rc=%ld\n",
+			PTR_ERR(psy->tzd));
+		psy->tzd = NULL;
+	} else {
+		rc = thermal_zone_device_enable(psy->tzd);
+		if (rc)
+			pr_warn("Failed to enable battery thermal zone, rc=%d\n",
+				rc);
+	}
 
 	bcdev->psy_list[PSY_TYPE_USB].psy =
 		devm_power_supply_register(bcdev->dev, &usb_psy_desc, &psy_cfg);

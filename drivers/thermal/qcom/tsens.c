@@ -780,8 +780,10 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
 	/* Write the new thresholds and clear the status */
 	regmap_field_write(priv->rf[LOW_THRESH_0 + hw_id], low_val);
 	regmap_field_write(priv->rf[UP_THRESH_0 + hw_id], high_val);
-	tsens_set_interrupt(priv, hw_id, LOWER, true);
-	tsens_set_interrupt(priv, hw_id, UPPER, true);
+	if (!priv->zones_suspended) {
+		tsens_set_interrupt(priv, hw_id, LOWER, true);
+		tsens_set_interrupt(priv, hw_id, UPPER, true);
+	}
 
 	spin_unlock_irqrestore(&priv->ul_lock, flags);
 
@@ -1285,6 +1287,55 @@ int tsens_resume_common(struct tsens_priv *priv)
 
 #endif /* !CONFIG_SUSPEND */
 
+/*
+ * The thermal core ignores zone updates from PM_SUSPEND_PREPARE until the
+ * zones are resumed. The upper/lower interrupts are level triggered and only
+ * new trip points deassert them, so a threshold crossed in that window makes
+ * tsens_irq_thread() spin at real-time priority and starve its CPU, including
+ * the softirqs that other devices need to suspend.
+ *
+ * Mask them for that window. The core's own notifier has the lowest priority:
+ * it suspends the zones after this one ran, and resumes them after this one
+ * ran again. Resuming a zone programs its trip points, which unmasks the
+ * interrupts.
+ */
+static int tsens_pm_notify(struct notifier_block *nb, unsigned long mode, void *unused)
+{
+	struct tsens_priv *priv = container_of(nb, struct tsens_priv, pm_nb);
+	unsigned long flags;
+	int i;
+
+	switch (mode) {
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+	case PM_SUSPEND_PREPARE:
+		spin_lock_irqsave(&priv->ul_lock, flags);
+		priv->zones_suspended = true;
+		for (i = 0; i < priv->num_sensors; i++) {
+			if (!priv->sensor[i].tzd)
+				continue;
+			tsens_set_interrupt(priv, priv->sensor[i].hw_id, LOWER, false);
+			tsens_set_interrupt(priv, priv->sensor[i].hw_id, UPPER, false);
+		}
+		spin_unlock_irqrestore(&priv->ul_lock, flags);
+		break;
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+	case PM_POST_SUSPEND:
+		spin_lock_irqsave(&priv->ul_lock, flags);
+		priv->zones_suspended = false;
+		spin_unlock_irqrestore(&priv->ul_lock, flags);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static void tsens_unregister_pm_notifier(void *data)
+{
+	unregister_pm_notifier(data);
+}
+
 static int tsens_register(struct tsens_priv *priv)
 {
 	int i, ret;
@@ -1315,6 +1366,18 @@ static int tsens_register(struct tsens_priv *priv)
 
 		regmap_field_write(priv->rf[CRIT_THRESH_1],
 				   tsens_mC_to_hw(priv->sensor, 0));
+	}
+
+	/* Older versions share one interrupt control between all sensors. */
+	if (tsens_version(priv) >= VER_0_1) {
+		priv->pm_nb.notifier_call = tsens_pm_notify;
+		ret = register_pm_notifier(&priv->pm_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(priv->dev, tsens_unregister_pm_notifier,
+					       &priv->pm_nb);
+		if (ret)
+			return ret;
 	}
 
 	if (priv->feat->combo_int) {

@@ -93,8 +93,10 @@ struct ucsi_dev {
 	unsigned long			cmd_requested_flags;
 	struct list_head		constat_info_list;
 	struct work_struct		notify_work;
+	struct work_struct		connector_work;
 	struct work_struct		setup_work;
 	struct work_struct		unregister_work;
+	atomic_t			pending_connectors;
 	atomic_t			state;
 };
 
@@ -266,12 +268,38 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
 	if (con_num && con_num <= udev->ucsi->cap.num_connectors &&
 		udev->ucsi->connector) {
 		con = &udev->ucsi->connector[con_num - 1];
-		if (con && con->ucsi)
-			ucsi_connector_change(udev->ucsi, con_num);
+		if (con && con->ucsi && con_num <= BITS_PER_TYPE(unsigned int)) {
+			atomic_or(BIT(con_num - 1), &udev->pending_connectors);
+			schedule_work(&udev->connector_work);
+		}
 	}
 	mutex_unlock(&udev->state_lock);
 
 	return 0;
+}
+
+static void ucsi_qti_connector_work(struct work_struct *work)
+{
+	struct ucsi_dev *udev = container_of(work, struct ucsi_dev,
+					     connector_work);
+	struct ucsi_connector *con;
+	unsigned long pending;
+	unsigned int bit;
+
+	pending = (unsigned int)atomic_xchg(&udev->pending_connectors, 0);
+	if (!pending)
+		return;
+
+	mutex_lock(&udev->state_lock);
+	if (atomic_read(&udev->state) != PMIC_GLINK_STATE_DOWN &&
+	    udev->ucsi && udev->ucsi->connector) {
+		for_each_set_bit(bit, &pending, udev->ucsi->cap.num_connectors) {
+			con = &udev->ucsi->connector[bit];
+			if (con && con->ucsi)
+				ucsi_connector_change(udev->ucsi, bit + 1);
+		}
+	}
+	mutex_unlock(&udev->state_lock);
 }
 
 static int ucsi_callback(void *priv, void *data, size_t len)
@@ -652,6 +680,8 @@ static void ucsi_qti_unregister_work(struct work_struct *work)
 		return;
 	}
 
+	atomic_set(&udev->pending_connectors, 0);
+	cancel_work_sync(&udev->connector_work);
 	ucsi_qti_clean_notification(udev);
 	ucsi_unregister(ucsi);
 	ucsi_destroy(ucsi);
@@ -694,8 +724,10 @@ static int ucsi_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&udev->constat_info_list);
 	INIT_WORK(&udev->notify_work, ucsi_qti_notify_work);
+	INIT_WORK(&udev->connector_work, ucsi_qti_connector_work);
 	INIT_WORK(&udev->setup_work, ucsi_qti_setup_work);
 	INIT_WORK(&udev->unregister_work, ucsi_qti_unregister_work);
+	atomic_set(&udev->pending_connectors, 0);
 	mutex_init(&udev->read_lock);
 	mutex_init(&udev->write_lock);
 	mutex_init(&udev->notify_lock);
@@ -749,6 +781,8 @@ static void ucsi_remove(struct platform_device *pdev)
 	if (rc < 0)
 		dev_err(dev, "pmic_glink_unregister_client failed rc=%d\n", rc);
 
+	atomic_set(&udev->pending_connectors, 0);
+	cancel_work_sync(&udev->connector_work);
 	cancel_work_sync(&udev->notify_work);
 	cancel_work_sync(&udev->setup_work);
 	cancel_work_sync(&udev->unregister_work);
