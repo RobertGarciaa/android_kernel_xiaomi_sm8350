@@ -334,7 +334,7 @@ retry_disperse:
 		while (i >= 0) {
 			if ((napid->napi_cpu[i].state == QCA_NAPI_CPU_UP) &&
 			    (hweight32(napid->napi_cpu[i].napis) <= smallest)) {
-				smallest = napid->napi_cpu[i].napis;
+				smallest = hweight32(napid->napi_cpu[i].napis);
 				smallidx = i;
 			}
 			i = napid->napi_cpu[i].cluster_nxt;

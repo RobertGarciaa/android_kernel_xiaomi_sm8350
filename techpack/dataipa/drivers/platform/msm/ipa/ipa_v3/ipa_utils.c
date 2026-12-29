@@ -12609,12 +12609,16 @@ void ipa3_force_close_coal(
 	}
 
 	if ( num_desc ) {
+		bool prev_tag_process = ipa3_ctx->tag_process_before_gating;
+
 		IPADBG("Sending %d descriptor(s) for coal force close\n", num_desc);
 		if ( ipa3_send_cmd_timeout(
 				 num_desc,
 				 desc,
 				 IPA_COAL_CLOSE_FRAME_CMD_TIMEOUT_MSEC) ) {
 			IPADBG("ipa3_send_cmd_timeout timedout\n");
+		} else {
+			ipa3_ctx->tag_process_before_gating = prev_tag_process;
 		}
 	}
 }

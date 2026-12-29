@@ -2366,6 +2366,7 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
 
 	if (test_bit(SKIP_RECOVERY, &plat_priv->ctrl_params.quirks)) {
 		cnss_pr_dbg("Skip device recovery\n");
+		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
 		return 0;
 	}
 
@@ -2382,6 +2383,9 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
 	case CNSS_REASON_LINK_DOWN:
 		if (!cnss_bus_check_link_status(plat_priv)) {
 			cnss_pr_dbg("Skip link down recovery as link is already up\n");
+			__pm_relax(plat_priv->recovery_ws);
+			clear_bit(CNSS_DRIVER_RECOVERY,
+				  &plat_priv->driver_state);
 			return 0;
 		}
 		if (test_bit(LINK_DOWN_SELF_RECOVERY,
@@ -2391,6 +2395,7 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
 			/* clear recovery bit here to avoid skipping
 			 * the recovery work for RDDM later
 			 */
+			__pm_relax(plat_priv->recovery_ws);
 			clear_bit(CNSS_DRIVER_RECOVERY,
 				  &plat_priv->driver_state);
 			return 0;
@@ -2428,12 +2433,16 @@ self_recovery:
 	    !test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state)) {
 		cnss_pr_dbg("Host driver not registered yet, ignore Device Power Up, 0x%lx\n",
 			    plat_priv->driver_state);
+		__pm_relax(plat_priv->recovery_ws);
+		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
 		return 0;
 	}
 
 	ret = cnss_bus_dev_powerup(plat_priv);
-	if (ret)
+	if (ret) {
+		__pm_relax(plat_priv->recovery_ws);
 		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+	}
 
 	return 0;
 }
@@ -2460,16 +2469,16 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
 		goto out;
 	}
 
-	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
-		cnss_pr_err("Recovery is already in progress\n");
-		CNSS_ASSERT(0);
+	if (test_bit(CNSS_DRIVER_UNLOADING, &plat_priv->driver_state) ||
+	    test_bit(CNSS_DRIVER_IDLE_SHUTDOWN, &plat_priv->driver_state)) {
+		cnss_pr_err("Driver unload or idle shutdown is in progress, ignore recovery\n");
 		ret = -EINVAL;
 		goto out;
 	}
 
-	if (test_bit(CNSS_DRIVER_UNLOADING, &plat_priv->driver_state) ||
-	    test_bit(CNSS_DRIVER_IDLE_SHUTDOWN, &plat_priv->driver_state)) {
-		cnss_pr_err("Driver unload or idle shutdown is in progress, ignore recovery\n");
+	if (test_and_set_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
+		cnss_pr_err("Recovery is already in progress\n");
+		CNSS_ASSERT(0);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -2480,6 +2489,8 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
 		    test_bit(CNSS_DRIVER_IDLE_RESTART,
 			     &plat_priv->driver_state)) {
 			cnss_pr_err("Driver load or idle restart is in progress, ignore recovery\n");
+			clear_bit(CNSS_DRIVER_RECOVERY,
+				  &plat_priv->driver_state);
 			ret = -EINVAL;
 			goto out;
 		}
@@ -2492,7 +2503,6 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
 		break;
 	}
 
-	set_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
 	ret = cnss_do_recovery(plat_priv, recovery_data->reason);
 
 out:

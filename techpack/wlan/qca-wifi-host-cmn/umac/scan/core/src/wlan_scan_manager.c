@@ -483,6 +483,8 @@ scm_update_passive_dwell_time(struct wlan_objmgr_vdev *vdev,
 			      struct scan_start_request *req)
 {
 	struct wlan_objmgr_psoc *psoc;
+	struct wlan_objmgr_pdev *pdev;
+	uint32_t i;
 
 	psoc = wlan_vdev_get_psoc(vdev);
 	if (!psoc)
@@ -490,9 +492,20 @@ scm_update_passive_dwell_time(struct wlan_objmgr_vdev *vdev,
 
 	if (policy_mgr_is_sta_connected_2g(psoc) &&
 	    !policy_mgr_is_hw_dbs_capable(psoc) &&
-	    ucfg_scan_get_bt_activity(psoc))
+	    ucfg_scan_get_bt_activity(psoc)) {
+		pdev = wlan_vdev_get_pdev(vdev);
+		if (pdev) {
+			for (i = 0; i < req->scan_req.chan_list.num_chan; i++) {
+				if (wlan_reg_chan_has_dfs_attribute_for_freq(
+					pdev,
+					req->scan_req.chan_list.chan[i].freq))
+					return;
+			}
+		}
+
 		req->scan_req.dwell_time_passive =
 				PASSIVE_DWELL_TIME_BT_A2DP_ENABLED;
+	}
 }
 
 static const struct probe_time_dwell_time

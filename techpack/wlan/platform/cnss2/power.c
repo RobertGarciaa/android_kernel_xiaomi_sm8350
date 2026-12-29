@@ -1566,7 +1566,7 @@ static int cnss_mbox_init(struct cnss_plat_data *plat_priv)
  */
 static void cnss_mbox_deinit(struct cnss_plat_data *plat_priv)
 {
-	if (!plat_priv->mbox_chan) {
+	if (plat_priv->mbox_chan) {
 		mbox_free_channel(plat_priv->mbox_chan);
 		plat_priv->mbox_chan = NULL;
 	}
