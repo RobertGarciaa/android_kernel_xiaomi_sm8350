@@ -2215,6 +2215,7 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 	struct kgsl_context *context;
 	struct kgsl_drawobj *drawobj[2];
 	unsigned int type;
+	unsigned int cmdsize = param->cmdsize;
 	long result;
 	unsigned int i = 0;
 
@@ -2260,9 +2261,15 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 
 		drawobj[i++] = DRAWOBJ(cmdobj);
 
+		/* Legacy 32-bit clients can pass the byte size of the whole list. */
+		if (in_compat_syscall() && param->numcmds > 1 &&
+		    cmdsize == array_size(param->numcmds,
+					  sizeof(struct kgsl_command_object)))
+			cmdsize = sizeof(struct kgsl_command_object);
+
 		result = kgsl_drawobj_cmd_add_cmdlist(device, cmdobj,
 			u64_to_user_ptr(param->cmdlist),
-			param->cmdsize, param->numcmds);
+			cmdsize, param->numcmds);
 		if (result)
 			goto done;
 
