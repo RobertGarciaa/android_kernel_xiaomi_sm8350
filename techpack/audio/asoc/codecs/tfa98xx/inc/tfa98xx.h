@@ -173,6 +173,7 @@ struct tfa98xx {
 	struct miscdevice tfa98xx_rpc;	
 	struct miscdevice tfa98xx_profile;
 	struct miscdevice tfa98xx_control;
+	bool misc_registered;
 };
 
 /*for furture, we will move it to DTS to mark left and right channel*/

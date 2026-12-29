@@ -106,6 +106,40 @@ static int btfm_slim_dai_startup(struct snd_pcm_substream *substream,
 }
 
 static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
+		struct snd_soc_dai *dai);
+static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
+	struct snd_soc_dai *dai);
+
+/*
+ * 5.4 ASoC ran codec-DAI prepare BEFORE the CPU DAI (AFE port start) and the
+ * CPU DAI shutdown (AFE close) BEFORE the codec DAI. 6.x runs DAI ops in
+ * rtd->dais[] order (CPU first) on prepare and in reverse on shutdown; using
+ * component prepare/close hooks restores the 5.4 SLIMbus channel ordering.
+ */
+static int btfm_slim_comp_prepare(struct snd_soc_component *component,
+				  struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *dai = snd_soc_rtd_to_codec(rtd, 0);
+
+	if (!dai || dai->component != component)
+		return 0;
+	return btfm_slim_dai_prepare(substream, dai);
+}
+
+static int btfm_slim_comp_close(struct snd_soc_component *component,
+				struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *dai = snd_soc_rtd_to_codec(rtd, 0);
+
+	if (!dai || dai->component != component)
+		return 0;
+	btfm_slim_dai_shutdown(substream, dai);
+	return 0;
+}
+
+static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
 		struct snd_soc_dai *dai)
 {
 	int i;
@@ -357,9 +391,7 @@ static int btfm_slim_dai_get_channel_map(const struct snd_soc_dai *dai,
 
 static struct snd_soc_dai_ops btfmslim_dai_ops = {
 	.startup = btfm_slim_dai_startup,
-	.shutdown = btfm_slim_dai_shutdown,
 	.hw_params = btfm_slim_dai_hw_params,
-	.prepare = btfm_slim_dai_prepare,
 	.set_channel_map = btfm_slim_dai_set_channel_map,
 	.get_channel_map = btfm_slim_dai_get_channel_map,
 };
@@ -432,6 +464,8 @@ static struct snd_soc_dai_driver btfmslim_dai[] = {
 };
 
 static const struct snd_soc_component_driver btfmslim_codec = {
+	.prepare	= btfm_slim_comp_prepare,
+	.close		= btfm_slim_comp_close,
 	.probe	= btfm_slim_codec_probe,
 	.remove	= btfm_slim_codec_remove,
 	.read	= btfm_slim_codec_read,

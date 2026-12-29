@@ -1008,6 +1008,7 @@ static int bt_power_probe(struct platform_device *pdev)
 
 free_pdata:
 	kfree(bt_power_pdata);
+	bt_power_pdata = NULL;
 	return ret;
 }
 
@@ -1019,6 +1020,7 @@ static void bt_power_remove(struct platform_device *pdev)
 	bt_power_vreg_put();
 
 	kfree(bt_power_pdata);
+	bt_power_pdata = NULL;
 }
 
 int btpower_register_slimdev(struct device *dev)
@@ -1052,7 +1054,7 @@ static void  set_pwr_srcs_status(struct bt_power_vreg_data *handle)
 			ldo_vol = regulator_get_voltage(handle->reg);
 			PWR_SRC_STATUS_SET(ldo_index, ldo_vol);
 			pr_err("%s(%d) value(%d)\n", handle->name,
-				handle, ldo_vol);
+				ldo_index, ldo_vol);
 		} else {
 			pr_err("%s:%s is_enabled: %d\n",
 				__func__, handle->name,

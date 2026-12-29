@@ -105,7 +105,7 @@ static int afe_set_parameter(int port,
 		set_param_v3->apr_hdr.opcode = AFE_PORT_CMD_SET_PARAM_V3;
 		set_param_v3->port_id = port_id;
 		set_param_v3->payload_size = packed_data_size;
-		memcpy(&set_param_v3->param_data, packed_param_data,
+		memcpy(set_param_v3->param_data, packed_param_data,
 			       packed_data_size);
 
 		mutex_lock(elus_afe.ptr_afe_apr_lock);
@@ -131,7 +131,7 @@ static int afe_set_parameter(int port,
 		set_param_v2->apr_hdr.opcode = AFE_PORT_CMD_SET_PARAM_V2;
 		set_param_v2->port_id = port_id;
 		set_param_v2->payload_size = packed_data_size;
-		memcpy(&set_param_v2->param_data, packed_param_data,
+		memcpy(set_param_v2->param_data, packed_param_data,
 			       packed_data_size);
 
 		mutex_lock(elus_afe.ptr_afe_apr_lock);

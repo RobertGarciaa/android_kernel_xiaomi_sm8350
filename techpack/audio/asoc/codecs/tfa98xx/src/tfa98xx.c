@@ -720,13 +720,16 @@ static ssize_t tfa98xx_dbgfs_rpc_read(struct file *file,
 	uint8_t *buffer;
 	enum Tfa98xx_Error error;
 
-	if (tfa98xx->tfa == NULL) {
-		pr_debug("[0x%x] dsp is not available\n", tfa98xx->i2c->addr);
+	if (!tfa98xx || tfa98xx->tfa == NULL) {
+		pr_debug("dsp is not available\n");
 		return -ENODEV;
 	}
 
 	if (count == 0)
 		return 0;
+
+	if (count > SZ_4K)
+		return -EINVAL;
 
 	buffer = kmalloc(count, GFP_KERNEL);
 	if (buffer == NULL) {
@@ -2890,17 +2893,25 @@ enum Tfa98xx_Error tfa98xx_adsp_send_calib_values(void)
 	int ret = 0;
 	int value = 0, dsp_cal_value = 0;
 
+	mutex_lock(&tfa98xx_mutex);
+
 	/* if the calibration value was sent to host DSP, we clear flag only (stereo case). */
 	if ((tfa98xx_device_count > 1) && (tfa98xx_device_count == bytes[0])) {
 		pr_info("The calibration value was sent to host DSP.\n");
 		bytes[0] = 0;
+		mutex_unlock(&tfa98xx_mutex);
 		return Tfa98xx_Error_Ok;
 	}
 
+	bytes[0] = 0;
 	/* read calibrated impendance from all devices. */
 	list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
 		struct tfa_device *tfa = tfa98xx->tfa;
 
+		if (!tfa)
+			continue;
+
+		mutex_lock(&tfa98xx->dsp_lock);
 		if (TFA_GET_BF(tfa, MTPEX) == 1) {
 			value = tfa_dev_mtp_get(tfa, TFA_MTP_RE25);
 			dsp_cal_value = (value * 65536) / 1000;
@@ -2931,12 +2942,13 @@ enum Tfa98xx_Error tfa98xx_adsp_send_calib_values(void)
 
 			bytes[0] += 1;
 		}
+		mutex_unlock(&tfa98xx->dsp_lock);
 	}
 
 	pr_info("tfa98xx_device_count=%d  bytes[0]=%d\n", tfa98xx_device_count, bytes[0]);
 
 	/* we will send it to host DSP algorithm once calibraion value loaded from all device. */
-	if (tfa98xx_device_count == bytes[0]) {
+	if (tfa98xx_device_count > 0 && tfa98xx_device_count == bytes[0]) {
 		bytes[1] = 0x00;
 		bytes[2] = 0x81;
 		bytes[3] = 0x05;
@@ -2950,10 +2962,12 @@ enum Tfa98xx_Error tfa98xx_adsp_send_calib_values(void)
 			bytes[0] = 0;
 
 	} else {
+		bytes[0] = 0;
 		pr_err("load calibration data from device failed.\n");
 		ret = Tfa98xx_Error_Bad_Parameter;
 	}
 
+	mutex_unlock(&tfa98xx_mutex);
 	return ret;
 }
 #endif
@@ -2969,7 +2983,7 @@ static int tfa98xx_mute(struct snd_soc_dai *dai, int mute, int stream)
 #endif
 	dev_info(&tfa98xx->i2c->dev, "%s: state: %d\n", __func__, mute);
 
-	printk(KERN_ERR "%s-1 mute:\n",__func__,mute);//
+	pr_debug("%s-1 mute:%d\n", __func__, mute);
 
 	if (no_start) {
 		pr_debug("no_start parameter set no tfa_dev_start or tfa_dev_stop, returning\n");
@@ -3009,10 +3023,15 @@ static int tfa98xx_mute(struct snd_soc_dai *dai, int mute, int stream)
 			return 0;
 		mutex_lock(&tfa98xx->dsp_lock);
 #ifdef TFA_NON_DSP_SOLUTION
-		if (strcmp (tfa_cont_profile_name (tfa98xx, tfa98xx_mixer_profile), "handset") != 0
-				&& !(strstr(tfaContProfileName(tfa98xx->tfa->cnt, tfa98xx->tfa->dev_idx, tfa98xx_mixer_profile), ".standby") != NULL)) {
-			tfa98xx_send_mute_cmd(TFA_KCONTROL_VALUE_ENABLED);
-			msleep(60);
+		if (tfa98xx->tfa && tfa98xx->tfa->cnt) {
+			const char *prof_name =
+				tfa_cont_profile_name(tfa98xx, tfa98xx_mixer_profile);
+
+			if (prof_name && strcmp(prof_name, "handset") != 0 &&
+			    !strstr(prof_name, ".standby")) {
+				tfa98xx_send_mute_cmd(TFA_KCONTROL_VALUE_ENABLED);
+				msleep(60);
+			}
 		}
 #endif
 		tfa_dev_stop(tfa98xx->tfa);
@@ -3030,23 +3049,27 @@ static int tfa98xx_mute(struct snd_soc_dai *dai, int mute, int stream)
 	}
 	else {
 		if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			const char *prof_name = NULL;
+
 			tfa98xx->pstream = 1;
+			if (tfa98xx->dsp_fw_state == TFA98XX_DSP_FW_OK &&
+			    tfa98xx->tfa && tfa98xx->tfa->cnt)
+				prof_name = tfa_cont_profile_name(tfa98xx, tfa98xx_mixer_profile);
 #if defined(CONFIG_TARGET_PRODUCT_RENOIR) || defined(CONFIG_TARGET_PRODUCT_LISA)
-			if(strcmp (tfa_cont_profile_name (tfa98xx, tfa98xx_mixer_profile), "handset")== 0){
-				if(gpio_is_valid(tfa98xx->spk_sw_gpio)){
-					gpio_direction_output(tfa98xx->spk_sw_gpio,1);
+			if (prof_name && strcmp(prof_name, "handset") == 0) {
+				if (gpio_is_valid(tfa98xx->spk_sw_gpio)) {
+					gpio_direction_output(tfa98xx->spk_sw_gpio, 1);
 				}
-			}
-			else{
-				if(gpio_is_valid(tfa98xx->spk_sw_gpio)){
-					gpio_direction_output(tfa98xx->spk_sw_gpio,0);
+			} else {
+				if (gpio_is_valid(tfa98xx->spk_sw_gpio)) {
+					gpio_direction_output(tfa98xx->spk_sw_gpio, 0);
 				}
 			}
 #endif
 #ifdef TFA_NON_DSP_SOLUTION
-			if (tfa98xx->tfa->is_probus_device
-					&& (strcmp (tfa_cont_profile_name (tfa98xx, tfa98xx_mixer_profile), "handset") != 0)
-					&& !(strstr(tfaContProfileName(tfa98xx->tfa->cnt, tfa98xx->tfa->dev_idx, tfa98xx_mixer_profile), ".standby") != NULL)) {
+			if (tfa98xx->tfa && tfa98xx->tfa->is_probus_device &&
+			    prof_name && strcmp(prof_name, "handset") != 0 &&
+			    !strstr(prof_name, ".standby")) {
 				tfa98xx_adsp_send_calib_values();
 			}
 #endif
@@ -3475,7 +3498,7 @@ static ssize_t tfa98xx_misc_device_profile_write(struct file *file, const char _
 static ssize_t tfa98xx_misc_device_reg_write(struct file *file, const char __user *user_buf,
 					size_t count, loff_t *ppos)
 {
-	struct tfa98xx *tfa98xx = NULL;
+	struct tfa98xx *tfa98xx = NULL, *found = NULL;
 	u8 address[2] = {0, 0};
 	int ret = 0;
 
@@ -3488,16 +3511,24 @@ static ssize_t tfa98xx_misc_device_reg_write(struct file *file, const char __use
 	ret = copy_from_user(address, user_buf, count);
 	if (ret) {
 		pr_err("copy data from user space failed.\n");
+		return -EFAULT;
 	}
 
-    gCurrentAddress = (uint16_t)address[0];  /* device address */
-    list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
-        if (gCurrentAddress == tfa98xx->i2c->addr) {
-            break;
-        }
-    }
-    tfa98xx->reg = address[1]; /* sub address */
-	pr_info("gCurrentAddress=0x%x tfa98xx->reg=0x%x\n", gCurrentAddress, tfa98xx->reg);
+	mutex_lock(&tfa98xx_mutex);
+	gCurrentAddress = (uint16_t)address[0];  /* device address */
+	list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+		if (gCurrentAddress == tfa98xx->i2c->addr) {
+			found = tfa98xx;
+			break;
+		}
+	}
+	if (!found) {
+		mutex_unlock(&tfa98xx_mutex);
+		return -ENODEV;
+	}
+	found->reg = address[1]; /* sub address */
+	pr_info("gCurrentAddress=0x%x tfa98xx->reg=0x%x\n", gCurrentAddress, found->reg);
+	mutex_unlock(&tfa98xx_mutex);
 
 	return count;
 }
@@ -3505,7 +3536,7 @@ static ssize_t tfa98xx_misc_device_reg_write(struct file *file, const char __use
 static ssize_t tfa98xx_misc_device_rw_read(struct file *file, char __user *user_buf,
 					size_t count, loff_t *ppos)
 {
-	struct tfa98xx *tfa98xx = NULL;
+	struct tfa98xx *tfa98xx = NULL, *found = NULL;
 	struct i2c_msg msgs[] = {
 		{
 			.addr = 0,
@@ -3525,18 +3556,28 @@ static ssize_t tfa98xx_misc_device_rw_read(struct file *file, char __user *user_
 	int ret;
 	int retries = I2C_RETRIES;
 
+	if (!count || count > PAGE_SIZE)
+		return -EINVAL;
+
 	pr_info("entry    count=%d\n", (int)count);
-    list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
-        if (gCurrentAddress == tfa98xx->i2c->addr) {
-            msgs[0].addr = tfa98xx->i2c->addr;
-            msgs[0].buf = &tfa98xx->reg;
-            msgs[1].addr = tfa98xx->i2c->addr;
-            break;
-        }
-    }
+	mutex_lock(&tfa98xx_mutex);
+	list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+		if (gCurrentAddress == tfa98xx->i2c->addr) {
+			found = tfa98xx;
+			msgs[0].addr = tfa98xx->i2c->addr;
+			msgs[0].buf = &tfa98xx->reg;
+			msgs[1].addr = tfa98xx->i2c->addr;
+			break;
+		}
+	}
+	if (!found) {
+		mutex_unlock(&tfa98xx_mutex);
+		return -ENODEV;
+	}
 
 	data = kmalloc(count+1, GFP_KERNEL);
 	if (data == NULL) {
+		mutex_unlock(&tfa98xx_mutex);
 		pr_debug("can not allocate memory\n");
 		return  -ENOMEM;
 	}
@@ -3544,7 +3585,7 @@ static ssize_t tfa98xx_misc_device_rw_read(struct file *file, char __user *user_
 	msgs[1].buf = data;
 
 retry:
-	ret = i2c_transfer(tfa98xx->i2c->adapter, msgs, ARRAY_SIZE(msgs));
+	ret = i2c_transfer(found->i2c->adapter, msgs, ARRAY_SIZE(msgs));
 	pr_info("i2c_transfer  ret=%d\n", ret);
 
 	if (ret < 0) {
@@ -3555,6 +3596,7 @@ retry:
 			goto retry;
 		}
 
+		mutex_unlock(&tfa98xx_mutex);
 		kfree(data);
 		return ret;
 	} else if (ret > 1) {
@@ -3564,6 +3606,7 @@ retry:
 		}
 	}
 
+	mutex_unlock(&tfa98xx_mutex);
 	/* ret contains the number of i2c transaction */
 	/* return the number of bytes read */
 	kfree(data);
@@ -3573,33 +3616,47 @@ retry:
 static ssize_t tfa98xx_misc_device_rw_write(struct file *file, const char __user *user_buf,
 					size_t count, loff_t *ppos)
 {
-	struct tfa98xx *tfa98xx = NULL;
+	struct tfa98xx *tfa98xx = NULL, *found = NULL;
 	u8 *data;
 	int ret;
 	int retries = I2C_RETRIES;
+
+	if (!count || count > PAGE_SIZE)
+		return -EINVAL;
+
 	pr_info("entry    count=%d\n", (int)count);
 
-    data = kmalloc(count+1, GFP_KERNEL);
+	data = kmalloc(count+1, GFP_KERNEL);
 	if (data == NULL) {
 		pr_debug("can not allocate memory\n");
 		return  -ENOMEM;
 	}
-    list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
-        if (gCurrentAddress == tfa98xx->i2c->addr) {
-            break;
-        }
-    }
+	mutex_lock(&tfa98xx_mutex);
+	list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+		if (gCurrentAddress == tfa98xx->i2c->addr) {
+			found = tfa98xx;
+			break;
+		}
+	}
+	if (!found) {
+		mutex_unlock(&tfa98xx_mutex);
+		kfree(data);
+		return -ENODEV;
+	}
 
-	pr_info("tfa98xx->reg=0x%x\n", tfa98xx->reg);
+	pr_info("tfa98xx->reg=0x%x\n", found->reg);
 
-	data[0] = tfa98xx->reg;
+	data[0] = found->reg;
 	if (copy_from_user(&data[1], user_buf, count)) {
+		mutex_unlock(&tfa98xx_mutex);
+		kfree(data);
 		pr_err("copy to user space failed.\n");
+		return -EFAULT;
 	}
 
 
 retry:
-	ret = i2c_master_send(tfa98xx->i2c, data, count+1);
+	ret = i2c_master_send(found->i2c, data, count+1);
 	if (ret < 0) {
 		pr_warn("i2c error, retries left: %d\n", retries);
 		if (retries) {
@@ -3609,6 +3666,7 @@ retry:
 		}
 	}
 
+	mutex_unlock(&tfa98xx_mutex);
 	kfree(data);
 
 	/* the number of data bytes written without the register address */
@@ -3634,6 +3692,9 @@ static ssize_t tfa98xx_misc_device_rpc_read(struct file *file, char __user *user
 	struct tfa98xx *tfa98xx = file->private_data;
 	uint8_t *buffer = NULL;
 	int ret = 0;
+
+	if (!tfa98xx || !count || count > SZ_4K)
+		return -EINVAL;
 
 	buffer = kmalloc(count, GFP_KERNEL);
 	if (buffer == NULL) {
@@ -3672,6 +3733,9 @@ static ssize_t tfa98xx_misc_device_rpc_write(struct file *file, const char __use
 		return 0;
 
 	/* msg_file.name is not used */
+	if (!tfa98xx || !count || count > SZ_4K)
+		return -EINVAL;
+
 	buffer = kmalloc(count, GFP_KERNEL);
 	if ( buffer == NULL ) {
 		pr_err("can not allocate memory\n");
@@ -4117,6 +4181,12 @@ static int tfa98xx_i2c_probe(struct i2c_client *i2c)
 	tfa98xx->tfa->data = (void *)tfa98xx;
 	tfa98xx->tfa->cachep = tfa98xx_cache;
 
+	INIT_DELAYED_WORK(&tfa98xx->init_work, tfa98xx_dsp_init_work);
+	INIT_DELAYED_WORK(&tfa98xx->monitor_work, tfa98xx_monitor);
+	INIT_DELAYED_WORK(&tfa98xx->interrupt_work, tfa98xx_interrupt);
+	INIT_DELAYED_WORK(&tfa98xx->tapdet_work, tfa98xx_tapdet_work);
+	INIT_DELAYED_WORK(&tfa98xx->nmodeupdate_work, tfa98xx_nmode_update_work);
+
 	/* Modify the stream names, by appending the i2c device address.
 	 * This is used with multicodec, in order to discriminate the devices.
 	 * Stream names appear in the dai definition and in the stream  	 .
@@ -4181,8 +4251,10 @@ static int tfa98xx_i2c_probe(struct i2c_client *i2c)
 	if (ret)
 		dev_info(&i2c->dev, "error creating sysfs files\n");
 
-    if (0 == tfa98xx_device_count)
-    	tfa98xx_init_misc_device(tfa98xx);
+	if (0 == tfa98xx_device_count) {
+		tfa98xx_init_misc_device(tfa98xx);
+		tfa98xx->misc_registered = true;
+	}
 	pr_info("%s Probe completed successfully!\n", __func__);
 
 	INIT_LIST_HEAD(&tfa98xx->list);
@@ -4215,8 +4287,10 @@ static void tfa98xx_i2c_remove(struct i2c_client *i2c)
 	tfa98xx_debug_remove(tfa98xx);
 #endif
 
-	tfa98xx_remove_misc_device(tfa98xx);
-	snd_soc_unregister_component(&i2c->dev);
+	if (tfa98xx->misc_registered) {
+		tfa98xx_remove_misc_device(tfa98xx);
+		tfa98xx->misc_registered = false;
+	}
 	mutex_lock(&tfa98xx_mutex);
 	list_del(&tfa98xx->list);
 	tfa98xx_device_count--;

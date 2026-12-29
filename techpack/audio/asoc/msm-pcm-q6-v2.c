@@ -306,11 +306,13 @@ static int msm_pcm_soft_volume_ctl_put(struct snd_kcontrol *kcontrol,
 		rc = msm_pcm_set_soft_volume_params(prtd, &soft_params);
 	} else {
 		pr_err("%s: prtd not found\n", __func__);
-		return -ENODEV;
+		rc = -ENODEV;
+		goto exit;
 	}
 	} else {
 		pr_err("%s: substream ref count is invalid\n", __func__);
-		return -ENODEV;
+		rc = -ENODEV;
+		goto exit;
 	}
 exit:
 	mutex_unlock(&pdata->lock);
@@ -660,6 +662,8 @@ static int msm_pcm_playback_prepare(struct snd_pcm_substream *substream)
 		if (ret < 0) {
 			pr_err("%s: q6asm_open_write_compressed failed (%d)\n",
 			__func__, ret);
+			q6asm_audio_client_buf_free_contiguous(IN,
+					prtd->audio_client);
 			q6asm_audio_client_free(prtd->audio_client);
 			prtd->audio_client = NULL;
 			return -ENOMEM;
@@ -670,6 +674,8 @@ static int msm_pcm_playback_prepare(struct snd_pcm_substream *substream)
 		if (ret < 0) {
 			pr_err("%s: q6asm_open_write failed (%d)\n",
 			__func__, ret);
+			q6asm_audio_client_buf_free_contiguous(IN,
+					prtd->audio_client);
 			q6asm_audio_client_free(prtd->audio_client);
 			prtd->audio_client = NULL;
 			return -ENOMEM;
@@ -836,6 +842,8 @@ static int msm_pcm_capture_prepare(struct snd_pcm_substream *substream)
 					bits_per_sample, false);
 		if (ret < 0) {
 			pr_err("%s: q6asm_open_read failed\n", __func__);
+			q6asm_audio_client_buf_free_contiguous(OUT,
+					prtd->audio_client);
 			q6asm_audio_client_free(prtd->audio_client);
 			prtd->audio_client = NULL;
 			return -ENOMEM;
@@ -937,8 +945,11 @@ static int msm_pcm_trigger(struct snd_soc_component *component,
 {
 	int ret = 0;
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	struct msm_audio *prtd = runtime->private_data;
+	struct msm_audio *prtd = runtime ? runtime->private_data : NULL;
 	static int first_time = 1;
+
+	if (!prtd || !prtd->audio_client)
+		return -EINVAL;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -1273,11 +1284,10 @@ static int msm_pcm_playback_close(struct snd_pcm_substream *substream)
 		ret = wait_event_timeout(the_locks.eos_wait,
 					 !test_bit(CMD_EOS, &prtd->cmd_pending),
 					 timeout);
-		if (!ret) {
+		if (!ret)
 			pr_err("%s: CMD_EOS failed, cmd_pending 0x%lx\n",
 			       __func__, prtd->cmd_pending);
-			ret = -ETIMEDOUT;
-		}
+		ret = 0;
 		q6asm_cmd(prtd->audio_client, CMD_CLOSE);
 		q6asm_audio_client_buf_free_contiguous(dir,
 					prtd->audio_client);
@@ -1498,11 +1508,17 @@ static int msm_pcm_mmap(struct snd_soc_component *component,
 				struct vm_area_struct *vma)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	struct msm_audio *prtd = runtime->private_data;
-	struct audio_client *ac = prtd->audio_client;
-	struct audio_port_data *apd = ac->port;
+	struct msm_audio *prtd = runtime ? runtime->private_data : NULL;
+	struct audio_client *ac;
+	struct audio_port_data *apd;
 	struct audio_buffer *ab;
 	int dir = -1;
+
+	if (!prtd || !prtd->audio_client || !prtd->audio_client->port)
+		return -EINVAL;
+
+	ac = prtd->audio_client;
+	apd = ac->port;
 
 	prtd->mmap_flag = 1;
 

@@ -385,7 +385,7 @@ static int msm_audio_protect_memory_region(struct platform_device *pdev)
 	struct reserved_mem *rmem = NULL;
 	u64 size = 0;
 	struct device_node *node = NULL;
-	u64 srcVM[1] = {VMID_HLOS};
+	u64 srcVM[1] = {BIT(VMID_HLOS)};
 	struct qcom_scm_vmperm destVM[2] = {{VMID_MSS_MSA, PERM_READ | PERM_WRITE},
 		{VMID_HLOS, PERM_READ | PERM_WRITE}};
 	node = of_parse_phandle(pdev->dev.of_node, "memory-region", 0);
@@ -498,6 +498,7 @@ int msm_audio_ion_alloc(void **handle, size_t bufsz,
 			goto err;
 		}
 		*handle = dma_heap_buffer_alloc(heap, bufsz, 0, 0);
+		dma_heap_put(heap);
 	} else {
 		pr_debug("%s: audio heap is used\n", __func__);
 		*vaddr = *handle = dma_alloc_coherent(
@@ -530,13 +531,14 @@ int msm_audio_ion_alloc(void **handle, size_t bufsz,
 		}
 		*vaddr = iosys_vmap->vaddr;
 	} else {
+		kfree(iosys_vmap);
 		rc = msm_audio_dma_buf_map(*handle, *vaddr, paddr,
 						    &bufsz);
 		if (rc) {
 			pr_err("%s: failed to map ION buf, rc = %d\n", __func__,
 				rc);
 			dma_free_coherent(msm_audio_ion_data.cb_dev,
-					  bufsz, vaddr, *paddr);
+					  bufsz, *vaddr, *paddr);
 			goto err;
 		}
 	}

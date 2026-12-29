@@ -321,6 +321,8 @@ static void apr_add_child_devices(struct work_struct *work)
 
 static void apr_adsp_up(void)
 {
+	unsigned long flags;
+
 	if (apr_get_q6_state() != APR_SUBSYS_LOADED) {
 		pr_info("%s: Q6 is Up\n", __func__);
 		#if (IS_ENABLED(CONFIG_BOOTMARKER_PROXY))
@@ -333,10 +335,10 @@ static void apr_adsp_up(void)
 		register_kobj_under_mmsysfs(MM_HW_ADSP, MM_HARDWARE_SYSFS_ADSP_FOLDER);
 #endif
 
-		spin_lock(&apr_priv->apr_lock);
+		spin_lock_irqsave(&apr_priv->apr_lock, flags);
 		if (apr_priv->is_initial_boot)
 			schedule_work(&apr_priv->add_chld_dev_work);
-		spin_unlock(&apr_priv->apr_lock);
+		spin_unlock_irqrestore(&apr_priv->apr_lock, flags);
 		snd_event_notify(apr_priv->dev, SND_EVENT_UP);
 		cancel_work_sync(&apr_cb_work);
 	}
@@ -537,12 +539,14 @@ struct apr_svc *apr_register(char *dest, char *svc_name, apr_fn svc_fn,
 				pr_err("%s: adsp not up rproc is NULL\n", __func__);
 				return NULL;
 			} else {
+				unsigned long apr_flags;
+
 				apr_adsp_up();
 				pr_info("%s:adsp Up,updated adsp status using rproc boot status\n"
 					, __func__);
-				spin_lock(&apr_priv->apr_lock);
+				spin_lock_irqsave(&apr_priv->apr_lock, apr_flags);
 				apr_priv->is_initial_boot = false;
-				spin_unlock(&apr_priv->apr_lock);
+				spin_unlock_irqrestore(&apr_priv->apr_lock, apr_flags);
 				apr_reg_initial_bootup = false;
 			}
 		}
@@ -1113,33 +1117,40 @@ static int apr_notifier_service_cb(struct notifier_block *this,
 
 	switch (opcode) {
 	case AUDIO_NOTIFIER_SERVICE_DOWN:
+	{
+		unsigned long flags;
 		/*
 		 * Use flag to ignore down notifications during
 		 * initial boot. There is no benefit from error
 		 * recovery notifications during initial boot
 		 * up since everything is expected to be down.
 		 */
-		spin_lock(&apr_priv->apr_lock);
+		spin_lock_irqsave(&apr_priv->apr_lock, flags);
 		if (apr_priv->is_initial_boot) {
-			spin_unlock(&apr_priv->apr_lock);
+			spin_unlock_irqrestore(&apr_priv->apr_lock, flags);
 			break;
 		}
-		spin_unlock(&apr_priv->apr_lock);
+		spin_unlock_irqrestore(&apr_priv->apr_lock, flags);
 		if (cb_data->domain == AUDIO_NOTIFIER_MODEM_DOMAIN)
 			apr_modem_down(opcode);
 		else
 			apr_adsp_down(opcode);
 		break;
+	}
 	case AUDIO_NOTIFIER_SERVICE_UP:
+	{
+		unsigned long flags;
+
 		if (cb_data->domain == AUDIO_NOTIFIER_MODEM_DOMAIN)
 			apr_modem_up();
 		else
 			apr_adsp_up();
-		spin_lock(&apr_priv->apr_lock);
+		spin_lock_irqsave(&apr_priv->apr_lock, flags);
 		apr_priv->is_initial_boot = false;
-		spin_unlock(&apr_priv->apr_lock);
+		spin_unlock_irqrestore(&apr_priv->apr_lock, flags);
 		apr_reg_initial_bootup = false;
 		break;
+	}
 	default:
 		break;
 	}
@@ -1212,9 +1223,13 @@ static int apr_probe(struct platform_device *pdev)
 	spin_lock_init(&apr_priv->apr_lock);
 	INIT_WORK(&apr_priv->add_chld_dev_work, apr_add_child_devices);
 
-	spin_lock(&apr_priv->apr_lock);
-	apr_priv->is_initial_boot = true;
-	spin_unlock(&apr_priv->apr_lock);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&apr_priv->apr_lock, flags);
+		apr_priv->is_initial_boot = true;
+		spin_unlock_irqrestore(&apr_priv->apr_lock, flags);
+	}
 
 	prop = of_find_property(pdev->dev.of_node, "qcom,rproc-handle", &size);
 	if (prop) {

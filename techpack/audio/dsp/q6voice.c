@@ -1607,8 +1607,8 @@ fail:
 				return -EINVAL;
 			}
 			pr_debug("%s: qcom_scm_assign_mem success\n", __func__);
-			mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
 		}
+		mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
 	}
 	return ret;
 }

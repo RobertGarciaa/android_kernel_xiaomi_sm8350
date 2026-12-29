@@ -802,10 +802,13 @@ static void compr_event_handler(uint32_t opcode,
 		} else if ((bytes_available == cstream->runtime->fragment_size)
 			   && atomic_read(&prtd->drain)) {
 			prtd->last_buffer = 1;
+			atomic_set(&prtd->xrun, 0);
 			msm_compr_send_buffer(prtd);
 			prtd->last_buffer = 0;
-		} else
+		} else {
+			atomic_set(&prtd->xrun, 0);
 			msm_compr_send_buffer(prtd);
+		}
 
 		spin_unlock_irqrestore(&prtd->lock, flags);
 		break;
@@ -970,6 +973,7 @@ static void compr_event_handler(uint32_t opcode,
 					pr_debug("CMD_RUN_V2 Insufficient data to send. break out\n");
 					atomic_set(&prtd->xrun, 1);
 				} else {
+					atomic_set(&prtd->xrun, 0);
 					msm_compr_send_buffer(prtd);
 				}
 			}
@@ -4243,12 +4247,14 @@ static int msm_compr_adsp_stream_cmd_put(struct snd_kcontrol *kcontrol,
 	cstream = pdata->cstream[fe_id];
 	if (cstream == NULL) {
 		pr_err("%s cstream is null\n", __func__);
+		mutex_unlock(&pdata->lock);
 		return -EINVAL;
 	}
 
 	prtd = cstream->runtime->private_data;
 	if (!prtd) {
 		pr_err("%s: prtd is null\n", __func__);
+		mutex_unlock(&pdata->lock);
 		return -EINVAL;
 	}
 
