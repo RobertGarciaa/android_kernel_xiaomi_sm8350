@@ -315,11 +315,16 @@ int qpnp_pbs_trigger_event(struct device_node *dev_node, u8 bitmap)
 
 error:
 	/* Clear all the requested bitmap */
-	rc = qpnp_pbs_masked_write(pbs, pbs->base + PBS_CLIENT_SCRATCH1,
-						bitmap, 0);
-	if (rc < 0)
-		pr_err("Failed to clear %x reg bit rc=%d\n",
-					PBS_CLIENT_SCRATCH1, rc);
+	{
+		int clear_rc = qpnp_pbs_masked_write(pbs,
+				pbs->base + PBS_CLIENT_SCRATCH1, bitmap, 0);
+		if (clear_rc < 0) {
+			pr_err("Failed to clear %x reg bit rc=%d\n",
+					PBS_CLIENT_SCRATCH1, clear_rc);
+			if (!rc)
+				rc = clear_rc;
+		}
+	}
 out:
 	mutex_unlock(&pbs->pbs_lock);
 
@@ -366,6 +371,21 @@ static int qpnp_pbs_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void qpnp_pbs_remove(struct platform_device *pdev)
+{
+	struct qpnp_pbs *pbs = dev_get_drvdata(&pdev->dev);
+
+	if (!pbs)
+		return;
+
+	mutex_lock(&pbs_list_lock);
+	list_del(&pbs->link);
+	mutex_unlock(&pbs_list_lock);
+
+	mutex_lock(&pbs->pbs_lock);
+	mutex_unlock(&pbs->pbs_lock);
+}
+
 static const struct of_device_id qpnp_pbs_match_table[] = {
 	{ .compatible = QPNP_PBS_DEV_NAME },
 	{}
@@ -377,6 +397,7 @@ static struct platform_driver qpnp_pbs_driver = {
 		.of_match_table	= qpnp_pbs_match_table,
 	},
 	.probe	= qpnp_pbs_probe,
+	.remove	= qpnp_pbs_remove,
 };
 
 static int __init qpnp_pbs_init(void)

@@ -335,6 +335,7 @@ static ssize_t set_cpu_min_freq(struct kobject *kobj,
 	const char *cp = buf;
 	struct cpu_status *i_cpu_stats;
 	struct freq_qos_request *req;
+	cpumask_t limit_mask;
 	int ret = 0;
 
 	mutex_lock(&freq_pmqos_lock);
@@ -358,7 +359,7 @@ static ssize_t set_cpu_min_freq(struct kobject *kobj,
 		return -EINVAL;
 
 	cp = buf;
-	cpumask_clear(limit_mask_min);
+	cpumask_clear(&limit_mask);
 	for (i = 0; i < ntokens; i += 2) {
 		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
 			return -EINVAL;
@@ -369,7 +370,7 @@ static ssize_t set_cpu_min_freq(struct kobject *kobj,
 			i_cpu_stats = &per_cpu(msm_perf_cpu_stats, cpu);
 
 			i_cpu_stats->min = val;
-			cpumask_set_cpu(cpu, limit_mask_min);
+			cpumask_set_cpu(cpu, &limit_mask);
 		}
 
 		cp = strnchr(cp, strlen(cp), ' ');
@@ -384,7 +385,7 @@ static ssize_t set_cpu_min_freq(struct kobject *kobj,
 	 * in the cluster
 	 */
 	cpus_read_lock();
-	for_each_cpu(i, limit_mask_min) {
+	for_each_cpu(i, &limit_mask) {
 		i_cpu_stats = &per_cpu(msm_perf_cpu_stats, i);
 
 		req = &per_cpu(qos_req_min, i);
@@ -419,6 +420,7 @@ static ssize_t set_cpu_max_freq(struct kobject *kobj,
 	const char *cp = buf;
 	struct cpu_status *i_cpu_stats;
 	struct freq_qos_request *req;
+	cpumask_t limit_mask;
 	int ret = 0;
 
 	mutex_lock(&freq_pmqos_lock);
@@ -442,7 +444,7 @@ static ssize_t set_cpu_max_freq(struct kobject *kobj,
 		return -EINVAL;
 
 	cp = buf;
-	cpumask_clear(limit_mask_max);
+	cpumask_clear(&limit_mask);
 	for (i = 0; i < ntokens; i += 2) {
 		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
 			return -EINVAL;
@@ -454,7 +456,7 @@ static ssize_t set_cpu_max_freq(struct kobject *kobj,
 
 			i_cpu_stats->max = min_t(uint, val,
 							(unsigned int)FREQ_QOS_MAX_DEFAULT_VALUE);
-			cpumask_set_cpu(cpu, limit_mask_max);
+			cpumask_set_cpu(cpu, &limit_mask);
 		}
 
 		cp = strnchr(cp, strlen(cp), ' ');
@@ -462,7 +464,7 @@ static ssize_t set_cpu_max_freq(struct kobject *kobj,
 	}
 
 	cpus_read_lock();
-	for_each_cpu(i, limit_mask_max) {
+	for_each_cpu(i, &limit_mask) {
 		i_cpu_stats = &per_cpu(msm_perf_cpu_stats, i);
 
 		req = &per_cpu(qos_req_max, i);

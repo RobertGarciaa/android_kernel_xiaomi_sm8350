@@ -2013,6 +2013,7 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	 */
 	ts_info("try notify resume");
 	goodix_ts_blocking_notify(NOTIFY_RESUME, NULL);
+	queue_work(core_data->event_wq, &core_data->charger_work);
 out:
 	ts_info("Resume end");
 	return 0;
@@ -2074,22 +2075,20 @@ static void goodix_charger_work(struct work_struct *work)
 	struct goodix_ts_core *core_data =
 		container_of(work, struct goodix_ts_core, charger_work);
 	const struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
-	int status = 0;
+	int status;
 
-	if (core_data->init_stage >= CORE_INIT_STAGE2) {
-		status = !!power_supply_is_system_supplied();
-		if (status != core_data->charger_status
-			|| core_data->charger_status < 0) {
-			core_data->charger_status = status;
-			ts_debug("Power_supply_event:%d", status);
-			if (status) {
-				ts_info("charger usb in");
-				hw_ops->charger_on(core_data, true);
-			} else {
-				ts_info("charger usb exit");
-				hw_ops->charger_on(core_data, false);
-			}
-		}
+	if (core_data->init_stage != CORE_INIT_STAGE2 ||
+	    atomic_read(&core_data->suspended))
+		return;
+
+	status = power_supply_is_system_supplied();
+	if (status < 0 || !!status == core_data->charger_status)
+		return;
+
+	ts_debug("Power_supply_event:%d", !!status);
+	if (!hw_ops->charger_on(core_data, !!status)) {
+		core_data->charger_status = !!status;
+		ts_info("charger usb %s", status ? "in" : "exit");
 	}
 }
 #endif
@@ -2704,6 +2703,7 @@ static int goodix_later_init_thread(void *data)
 		goto uninit_fw;
 	}
 	cd->init_stage = CORE_INIT_STAGE2;
+	queue_work(cd->event_wq, &cd->charger_work);
 	return 0;
 
 uninit_fw:

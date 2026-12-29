@@ -1081,10 +1081,10 @@ static void configure_tlmm_dc_polarity(struct irq_data *d,
 		 */
 		raw_spin_lock_irqsave(&pctrl->lock, flags);
 		g = &pctrl->soc->groups[d->hwirq];
-		val = readl_relaxed(msm_pinctrl_data->regs[g->tile] +
+		val = readl_relaxed(pctrl->regs[g->tile] +
 						g->dir_conn_reg + (offset * 4));
 		val |= polarity << 8;
-		writel_relaxed(val, msm_pinctrl_data->regs[g->tile] +
+		writel_relaxed(val, pctrl->regs[g->tile] +
 						g->dir_conn_reg + (offset * 4));
 		raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 	}
@@ -2070,7 +2070,8 @@ int msm_gpio_mpm_wake_set(unsigned int gpio, bool enable)
 	raw_spin_lock_irqsave(&msm_pinctrl_data->lock, flags);
 
 	intr_cfg = msm_readl_intr_cfg(msm_pinctrl_data, g);
-	if ((intr_cfg & BIT(g->intr_wakeup_present_bit)) &&
+	if (g->intr_wakeup_present_bit &&
+	    (intr_cfg & BIT(g->intr_wakeup_present_bit)) &&
 	     test_bit(gpio, msm_pinctrl_data->skip_wake_irqs)) {
 		if (enable)
 			intr_cfg |= BIT(g->intr_wakeup_enable_bit);
@@ -2081,6 +2082,9 @@ int msm_gpio_mpm_wake_set(unsigned int gpio, bool enable)
 
 		goto exit;
 	}
+
+	if (g->wake_bit == -1)
+		goto exit;
 
 	val = readl_relaxed(msm_pinctrl_data->regs[g->tile] + g->wake_reg);
 	if (enable)

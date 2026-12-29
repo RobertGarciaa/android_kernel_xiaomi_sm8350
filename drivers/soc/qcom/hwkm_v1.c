@@ -38,9 +38,8 @@
 /* Maximum number of times to poll */
 #define MAX_RETRIES 20000
 
-int retries;
 #define WAIT_UNTIL(cond)			\
-for (retries = 0; !(cond) && (retries < MAX_RETRIES); retries++)
+for (int _retries = 0; !(cond) && (_retries < MAX_RETRIES); _retries++)
 
 #define EXPECTED_UNWRAP_KEY_SIZE 68
 #define ICEMEM_SLAVE_TPKEY_VAL	0x192
@@ -172,10 +171,12 @@ static int qti_hwkm_master_transaction(struct ice_mmio_data *mmio_data,
 
 	if (qti_hwkm_testb(mmio_data_ref, QTI_HWKM_MASTER_RG_BANK2_BANKN_IRQ_STATUS,
 			RSP_FIFO_NOT_EMPTY, KM_MASTER)) {
+		int discard_limit = MAX_RETRIES;
+
 		while (qti_hwkm_get_reg_data(mmio_data_ref,
 			QTI_HWKM_MASTER_RG_BANK2_BANKN_STATUS,
 			RSP_FIFO_AVAILABLE_DATA, RSP_FIFO_AVAILABLE_DATA_MASK,
-			KM_MASTER) > 0) {
+			KM_MASTER) > 0 && --discard_limit > 0) {
 			rsp_discard = qti_hwkm_readl(mmio_data_ref,
 				QTI_HWKM_MASTER_RG_BANK2_RSP_0, KM_MASTER);
 		}
@@ -310,10 +311,12 @@ static int qti_hwkm_ice_transaction(struct ice_mmio_data *mmio_data,
 
 	if (qti_hwkm_testb(mmio_data, QTI_HWKM_ICE_RG_BANK0_BANKN_IRQ_STATUS,
 			RSP_FIFO_NOT_EMPTY, ICEMEM_SLAVE)) {
+		int discard_limit = MAX_RETRIES;
+
 		while (qti_hwkm_get_reg_data(mmio_data,
 			QTI_HWKM_ICE_RG_BANK0_BANKN_STATUS,
 			RSP_FIFO_AVAILABLE_DATA, RSP_FIFO_AVAILABLE_DATA_MASK,
-			ICEMEM_SLAVE) > 0) {
+			ICEMEM_SLAVE) > 0 && --discard_limit > 0) {
 			rsp_discard = qti_hwkm_readl(mmio_data,
 				QTI_HWKM_ICE_RG_BANK0_RSP_0, ICEMEM_SLAVE);
 		}
@@ -1352,6 +1355,7 @@ err_hwkm_dev:
 static void qti_hwkm_remove(struct platform_device *pdev)
 {
 	kfree(mmio_data_ref);
+	mmio_data_ref = NULL;
 }
 
 static const struct of_device_id qti_hwkm_match[] = {

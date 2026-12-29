@@ -1745,11 +1745,10 @@ static void fts_power_supply_work(struct work_struct *work)
 #endif
 	pm_stay_awake(ts_data->dev);
 
-#ifdef CONFIG_QGKI_SYSTEM
-	is_usb_exist = !!power_supply_is_system_supplied();
-#else
-	is_usb_exist = false;
-#endif
+	ret = power_supply_is_system_supplied();
+	if (ret < 0)
+		goto out;
+	is_usb_exist = ret > 0;
 	if (is_usb_exist == ts_data->is_usb_exist)
 		goto out;
 	ret = fts_write_reg(FTS_REG_CHARGER_MODE_EN, is_usb_exist);
@@ -2294,6 +2293,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 	INIT_WORK(&ts_data->power_supply_work, fts_power_supply_work);
 	ts_data->power_supply_notifier.notifier_call = fts_power_supply_event;
 	power_supply_reg_notifier(&ts_data->power_supply_notifier);
+	queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
 
 #ifdef FTS_XIAOMI_TOUCHFEATURE
 	fts_init_xiaomi_touchfeature(ts_data);

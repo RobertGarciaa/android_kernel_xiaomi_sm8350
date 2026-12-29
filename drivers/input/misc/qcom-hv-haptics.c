@@ -2550,7 +2550,15 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
 
 	play->effect = chip->custom_effect;
 	play->brake = NULL;
-	play->vmax_mv = (magnitude * chip->custom_effect->vmax_mv) / 0x7fff;
+	/*
+	 * Xiaomi's vibratorfeature HAL encodes custom FIFO intensity [0..1]
+	 * in the upper half of s16 ([0x3fff..0x7fff]), matching renoir-5.4.
+	 */
+	if (magnitude > 0x3fff)
+		play->vmax_mv = ((u32)(magnitude - 0x3fff) *
+				 chip->custom_effect->vmax_mv) / 0x4000;
+	else
+		play->vmax_mv = 0;
 	rc = haptics_set_vmax_mv(chip, play->vmax_mv);
 	if (rc < 0)
 		goto cleanup;
@@ -2758,7 +2766,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 		struct ff_effect *effect, struct ff_effect *old)
 {
 	struct haptics_chip *chip = input_get_drvdata(dev);
-	u32 length_ms, tmp;
+	u32 length_ms = 0, tmp;
 	s16 level;
 	u8 amplitude;
 	int rc = 0;
@@ -2772,8 +2780,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 		amplitude = tmp / 0x7fff;
 		dev_dbg(chip->dev, "upload constant effect, length = %dms, amplitude = %#x\n",
 				length_ms, amplitude);
-		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
-		haptics_load_constant_effect(chip, amplitude);
+		rc = haptics_load_constant_effect(chip, amplitude);
 		if (rc < 0) {
 			dev_err(chip->dev, "set direct play failed, rc=%d\n",
 					rc);
@@ -2859,6 +2866,10 @@ static int haptics_upload_effect(struct input_dev *dev,
 		}
 		dev_dbg(chip->dev, "boost vreg is enabled\n");
 	}
+
+	if (effect->type == FF_CONSTANT && length_ms > 0)
+		mod_delayed_work(system_wq, &chip->stop_work,
+				 msecs_to_jiffies(length_ms));
 
 	return 0;
 }
@@ -5285,6 +5296,9 @@ static void haptics_remove(struct platform_device *pdev)
 	class_unregister(&chip->hap_class);
 	haptics_remove_debugfs(chip);
 	input_unregister_device(chip->input_dev);
+	cancel_delayed_work_sync(&chip->stop_work);
+	cancel_delayed_work_sync(&chip->hbst_off_work);
+	cancel_work_sync(&chip->set_gain_work);
 	dev_set_drvdata(chip->dev, NULL);
 }
 
@@ -5331,6 +5345,7 @@ static int haptics_suspend_config(struct device *dev)
 	struct haptics_play_info *play = &chip->play;
 	int rc;
 
+	cancel_delayed_work_sync(&chip->stop_work);
 	mutex_lock(&play->lock);
 	if ((play->pattern_src == FIFO) &&
 			atomic_read(&play->fifo_status.is_busy)) {

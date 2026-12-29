@@ -1548,17 +1548,16 @@ static int arm_smmu_init_domain_context(struct iommu_domain *domain,
 		cfg->irptndx = ARM_SMMU_INVALID_IRPTNDX;
 	}
 
-	mutex_unlock(&smmu_domain->init_mutex);
-
-	/* Publish page table ops for map/unmap */
+	/* Publish page table ops for map/unmap before releasing init_mutex */
 	smmu_domain->pgtbl_ops = pgtbl_ops;
+	mutex_unlock(&smmu_domain->init_mutex);
 	return 0;
 
 out_logger:
 	iommu_logger_unregister(smmu_domain->logger);
 	smmu_domain->logger = NULL;
 out_free_io_pgtable:
-	qcom_free_io_pgtable_ops(smmu_domain->pgtbl_ops);
+	qcom_free_io_pgtable_ops(pgtbl_ops);
 out_clear_smmu:
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 	smmu_domain->smmu = NULL;
