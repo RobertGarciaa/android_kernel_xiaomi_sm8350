@@ -87,3 +87,29 @@
 &tdm_hsif0_tx {
 	status = "disabled";
 };
+
+/* Disable unused TrustedVM / Gunyah / eMMC nodes */
+&{/soc/qcom,trustedvm@d0800000} {
+	status = "disabled";
+};
+
+&{/soc/qcom,guestvm_loader} {
+	status = "disabled";
+};
+
+&{/soc/qcom,svm_neuron_block} {
+	status = "disabled";
+};
+
+&{/soc/qrtr-haven} {
+	status = "disabled";
+};
+
+&sdhc_1 {
+	status = "disabled";
+};
+
+/* Disable debug UART console to prevent frame drops & SPI timeouts */
+&qupv3_se13_2uart {
+	status = "disabled";
+};
