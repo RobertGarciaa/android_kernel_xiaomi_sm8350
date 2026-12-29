@@ -445,6 +445,7 @@ static void qcom_get_related_cpus(int index, struct cpumask *m)
 		if (ret < 0)
 			continue;
 
+		of_node_put(args.np);
 		if (index == args.args[0])
 			cpumask_set_cpu(cpu, m);
 	}
@@ -802,6 +803,7 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	if (ret)
 		return ret;
 
+	of_node_put(args.np);
 	index = args.args[0];
 
 	data = policy->driver_data;

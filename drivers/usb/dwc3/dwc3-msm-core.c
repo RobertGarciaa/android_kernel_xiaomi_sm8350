@@ -6161,6 +6161,7 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 	dwc = platform_get_drvdata(mdwc->dwc3);
 	if (!dwc) {
 		dev_err(mdwc->dev, "Failed to get dwc3 device\n");
+		platform_device_put(mdwc->dwc3);
 		mdwc->dwc3 = NULL;
 		ret = -ENODEV;
 		goto depopulate;
@@ -7682,6 +7683,11 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 	/* Check OTG state */
 	switch (mdwc->drd_state) {
 	case DRD_STATE_UNDEFINED:
+		/* device_shutdown() blocks probes before asking us to disconnect. */
+		if (system_state == SYSTEM_RESTART || system_state == SYSTEM_HALT ||
+		    system_state == SYSTEM_POWER_OFF)
+			return;
+
 		if (mdwc->dpdm_nb.notifier_call) {
 			regulator_unregister_notifier(mdwc->dpdm_reg,
 					&mdwc->dpdm_nb);

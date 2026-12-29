@@ -1163,6 +1163,17 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	pval->intval = -ENODATA;
 
 	/*
+	 * The power supply core asks every supply whether it powers the whole
+	 * system or one device. This battery powers the system, and the
+	 * firmware has no property for it, so answer here instead of logging
+	 * an error each time.
+	 */
+	if (prop == POWER_SUPPLY_PROP_SCOPE) {
+		pval->intval = POWER_SUPPLY_SCOPE_SYSTEM;
+		return 0;
+	}
+
+	/*
 	 * The prop id of TIME_TO_FULL_NOW and TIME_TO_FULL_AVG is same.
 	 * So, map the prop id of TIME_TO_FULL_AVG for TIME_TO_FULL_NOW.
 	 */
@@ -1348,17 +1359,47 @@ static const struct thermal_zone_device_ops psy_tzd_ops = {
 	.get_temp = power_supply_read_temp,
 };
 
+/*
+ * Battery health in percent, as Android's health HAL looks for it: it reads
+ * state_of_health in the battery's power supply directory when the file is
+ * there. The charger firmware already reports it, for the class's soh file.
+ */
+static ssize_t state_of_health_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct battery_chg_dev *bcdev = power_supply_get_drvdata(psy);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	int rc;
+
+	rc = read_property_id(bcdev, pst, BATT_SOH);
+	if (rc < 0)
+		return rc;
+
+	return sysfs_emit(buf, "%d\n", clamp_t(int, pst->prop[BATT_SOH], 0, 100));
+}
+static DEVICE_ATTR_RO(state_of_health);
+
+static struct attribute *battery_psy_attrs[] = {
+	&dev_attr_state_of_health.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(battery_psy);
+
 static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 {
 	struct power_supply_config psy_cfg = {};
+	struct power_supply_config batt_psy_cfg;
 	int rc;
 	struct power_supply *psy;
 
 	psy_cfg.drv_data = bcdev;
 	psy_cfg.fwnode = of_fwnode_handle(bcdev->dev->of_node);
+	batt_psy_cfg = psy_cfg;
+	batt_psy_cfg.attr_grp = battery_psy_groups;
 	bcdev->psy_list[PSY_TYPE_BATTERY].psy =
 		devm_power_supply_register(bcdev->dev, &batt_psy_desc,
-						&psy_cfg);
+						&batt_psy_cfg);
 	if (IS_ERR(bcdev->psy_list[PSY_TYPE_BATTERY].psy)) {
 		rc = PTR_ERR(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
 		pr_err("Failed to register battery power supply, rc=%d\n", rc);

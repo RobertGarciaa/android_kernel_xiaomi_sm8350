@@ -19,7 +19,22 @@
 
 #include "thermal_core.h"
 
+/* same value as in dt-bindings/thermal/thermal_qti.h */
+#define THERMAL_MAX_LIMIT	(THERMAL_NO_LIMIT - 1)
+
 ANDROID_KABI_DECLONLY(trace_eval_map);
+
+/*
+ * THERMAL_MAX_LIMIT is the highest state of the cooling device and
+ * (THERMAL_MAX_LIMIT - n) is n states below it.
+ */
+static unsigned long thermal_of_state(u32 state, unsigned long max_state)
+{
+	if (state <= THERMAL_MAX_LIMIT && THERMAL_MAX_LIMIT - state <= max_state)
+		return max_state - (THERMAL_MAX_LIMIT - state);
+
+	return state;
+}
 
 /***   functions parsing device tree nodes   ***/
 
@@ -294,8 +309,8 @@ static bool thermal_of_get_cooling_spec(struct device_node *map_np, int index,
 	if (cooling_spec.np != cdev->np)
 		return false;
 
-	c->lower = cooling_spec.args[0];
-	c->upper = cooling_spec.args[1];
+	c->lower = thermal_of_state(cooling_spec.args[0], cdev->max_state);
+	c->upper = thermal_of_state(cooling_spec.args[1], cdev->max_state);
 	c->weight = weight;
 
 	return true;

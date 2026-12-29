@@ -9,6 +9,8 @@
 #include <linux/usb.h>
 #include <linux/usb/audio.h>
 #include <linux/usb/audio-v2.h>
+#include <linux/moduleparam.h>
+#include <linux/pm_qos.h>
 
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -1232,6 +1234,39 @@ static int setup_hw_info(struct snd_pcm_runtime *runtime, struct snd_usb_substre
 	return 0;
 }
 
+/*
+ * Playback refills the isochronous URBs from their completion, about once a
+ * millisecond. On SoCs whose CPU sleep states take longer than that to exit,
+ * a completion that lands on a sleeping CPU comes late, the endpoint runs dry
+ * and the DAC clicks. Keep the CPUs out of deep idle while a playback stream
+ * is open. 0 turns it off.
+ */
+static int playback_cpu_latency_us = 1000;
+module_param(playback_cpu_latency_us, int, 0644);
+MODULE_PARM_DESC(playback_cpu_latency_us,
+		 "CPU wakeup latency limit in us while playing, 0 for none");
+
+static DEFINE_MUTEX(playback_qos_lock);
+static struct pm_qos_request playback_qos;
+static unsigned int playback_qos_users;
+
+static void snd_usb_playback_qos_get(void)
+{
+	int latency = READ_ONCE(playback_cpu_latency_us);
+
+	guard(mutex)(&playback_qos_lock);
+	if (!playback_qos_users++ && latency > 0)
+		cpu_latency_qos_add_request(&playback_qos, latency);
+}
+
+static void snd_usb_playback_qos_put(void)
+{
+	guard(mutex)(&playback_qos_lock);
+	if (!--playback_qos_users &&
+	    cpu_latency_qos_request_active(&playback_qos))
+		cpu_latency_qos_remove_request(&playback_qos);
+}
+
 static int snd_usb_pcm_open(struct snd_pcm_substream *substream)
 {
 	int direction = substream->stream;
@@ -1271,6 +1306,9 @@ static int snd_usb_pcm_open(struct snd_pcm_substream *substream)
 	if (ret < 0)
 		goto err_resume;
 
+	if (direction == SNDRV_PCM_STREAM_PLAYBACK)
+		snd_usb_playback_qos_get();
+
 	return 0;
 
 err_resume:
@@ -1290,6 +1328,9 @@ static int snd_usb_pcm_close(struct snd_pcm_substream *substream)
 	struct snd_usb_substream *subs = &as->substream[direction];
 	struct snd_usb_audio *chip = subs->stream->chip;
 	int ret;
+
+	if (direction == SNDRV_PCM_STREAM_PLAYBACK)
+		snd_usb_playback_qos_put();
 
 	snd_media_stop_pipeline(subs);
 

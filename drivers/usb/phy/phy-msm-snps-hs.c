@@ -1279,11 +1279,13 @@ static int msm_hsphy_probe(struct platform_device *pdev)
 			goto err_ret;
 		}
 
-		ret = of_property_read_u32_array(dev->of_node, "qcom,refgen-voltage-level",
-						(u32 *) phy->refgen_levels,
-						ARRAY_SIZE(phy->refgen_levels));
-		if (ret)
-			dev_err(dev, "error reading qcom,refgen-voltage-level property\n");
+		if (of_property_read_bool(dev->of_node, "refgen-supply")) {
+			ret = of_property_read_u32_array(dev->of_node, "qcom,refgen-voltage-level",
+							(u32 *) phy->refgen_levels,
+							ARRAY_SIZE(phy->refgen_levels));
+			if (ret)
+				dev_err(dev, "error reading qcom,refgen-voltage-level property\n");
+		}
 
 		ret = usb2_get_regulators(phy);
 		if (ret)

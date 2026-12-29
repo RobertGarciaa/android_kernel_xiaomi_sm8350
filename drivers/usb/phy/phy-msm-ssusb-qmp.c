@@ -878,8 +878,8 @@ static int msm_ssphy_power_enable(struct msm_ssphy_qmp *phy, bool on)
 	int ret = 0;
 
 	/*
-	 * Turn off the phy's LDOs when cable is disconnected for device mode
-	 * with external vbus_id indication.
+	 * Turn off the phy's LDOs when cable is disconnected for device
+	 * & none mode with external vbus_id indication.
 	 */
 	if (!host && !phy->cable_connected) {
 		if (on) {
@@ -888,12 +888,14 @@ static int msm_ssphy_power_enable(struct msm_ssphy_qmp *phy, bool on)
 				dev_err(phy->phy.dev,
 				"msm_ssusb_qmp_ldo_enable(1) failed, ret=%d\n",
 				ret);
+			msm_ssphy_modeled_d3_to_d0(phy);
 		} else {
 			ret = msm_ssusb_qmp_ldo_enable(phy, 0);
 			if (ret)
 				dev_err(phy->phy.dev,
 					"msm_ssusb_qmp_ldo_enable(0) failed, ret=%d\n",
 					ret);
+			msm_ssphy_modeled_d0_to_d3(phy);
 		}
 	}
 
@@ -942,8 +944,6 @@ static int msm_ssphy_qmp_set_suspend(struct usb_phy *uphy, int suspend)
 		phy->in_suspend = true;
 		msm_ssphy_power_enable(phy, 0);
 
-		msm_ssphy_modeled_d0_to_d3(phy);
-
 		dev_dbg(uphy->dev, "QMP PHY is suspend\n");
 	} else {
 		if (uphy->flags & PHY_DP_MODE) {
@@ -951,7 +951,6 @@ static int msm_ssphy_qmp_set_suspend(struct usb_phy *uphy, int suspend)
 			return -EBUSY;
 		}
 
-		msm_ssphy_modeled_d3_to_d0(phy);
 		msm_ssphy_power_enable(phy, 1);
 		msm_ssphy_qmp_enable_clks(phy, true);
 		if (!phy->cable_connected) {

@@ -33,7 +33,7 @@
 	#size-cells = <2>;
 
 	chosen {
-		bootargs = "log_buf_len=256K earlycon=msm_geni_serial,0x994000 rcupdate.rcu_expedited=1 rcu_nocbs=0-7 kpti=off noirqdebug";
+		bootargs = "log_buf_len=256K rcupdate.rcu_expedited=1 rcu_nocbs=0-7 kpti=off noirqdebug reboot=warm,panic_warm";
 	};
 
 	memory { device_type = "memory"; reg = <0 0 0 0>; };
@@ -3531,6 +3531,7 @@
 
 	wlan: qcom,cnss-qca6490@b0000000 {
 		compatible = "qcom,cnss-qca6490";
+		use-pm-domain;
 		reg = <0xb0000000 0x10000>,
 		      <0xb2e5510 0x690>;
 		reg-names = "smmu_iova_ipa", "tcs_cmd";

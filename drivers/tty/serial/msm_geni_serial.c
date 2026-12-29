@@ -4184,6 +4184,7 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 	struct device *tx_dev = msm_port->wrapper_dev;
 	int ret = 0, j = 0, i, timeout;
 	unsigned long long start_time;
+	int usage_count = atomic_read(&uport->dev->power.usage_count);
 
 	UART_LOG_DBG(msm_port->ipc_log_misc, uport->dev, "%s: %d\n", __func__, true);
 	msm_port->port_state = UART_PORT_SHUTDOWN_IN_PROGRESS;
@@ -4201,7 +4202,7 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 		console_suspend(uport->cons);
 		disable_irq(uport->irq);
 	} else {
-		if (!msm_port->ioctl_count)
+		if (!usage_count)
 			msm_geni_serial_power_on(uport);
 
 		if (msm_port->xfer_mode == GENI_GPI_DMA) {
@@ -4698,6 +4699,10 @@ static void msm_geni_serial_termios_cfg(struct uart_port *uport,
  *
  * Return: 0 on success else returns a error
  */
+/*
+ * Called from the runtime resume callback, so the port is already powered and
+ * must not take a runtime PM reference here.
+ */
 static int msm_geni_serial_reconfigure_baud_rate(struct uart_port *uport)
 {
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
@@ -4711,15 +4716,6 @@ static int msm_geni_serial_reconfigure_baud_rate(struct uart_port *uport)
 		return -EINVAL;
 
 	UART_LOG_DBG(port->ipc_log_misc, uport->dev, "%s: start %d\n", __func__, true);
-
-	if (!uart_console(uport)) {
-		ret = msm_geni_serial_power_on(uport);
-		if (ret) {
-			UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-				     "%s: Failed to vote clock on:%d\n", __func__, ret);
-			return -EINVAL;
-		}
-	}
 
 	if (port->tx_wq)
 		flush_workqueue(port->tx_wq);
@@ -4743,8 +4739,6 @@ static int msm_geni_serial_reconfigure_baud_rate(struct uart_port *uport)
 			     "%s: baud %d\n", __func__, port->cur_baud);
 
 	msm_geni_serial_start_rx(uport);
-	if (!uart_console(uport))
-		msm_geni_serial_power_off(uport);
 	geni_capture_stop_time(&port->se, port->ipc_log_kpi, __func__,
 			       port->uart_kpi, start_time, 0, 0);
 	return ret;
@@ -6010,8 +6004,22 @@ static void msm_geni_serial_remove(struct platform_device *pdev)
 		pm_runtime_allow(&pdev->dev);
 	uart_remove_one_port(drv, &port->uport);
 	if (port->gsi_mode) {
-		destroy_workqueue(port->tx_wq);
-		destroy_workqueue(port->rx_wq);
+		cancel_work_sync(&port->tx_xfer_work);
+		cancel_work_sync(&port->tx_cancel_work);
+		cancel_work_sync(&port->rx_cancel_work);
+
+		if (port->gsi && port->gsi->tx_c)
+			dmaengine_pause(port->gsi->tx_c);
+
+		if (port->tx_wq) {
+			destroy_workqueue(port->tx_wq);
+			port->tx_wq = NULL;
+		}
+		if (port->rx_wq) {
+			destroy_workqueue(port->rx_wq);
+			port->rx_wq = NULL;
+		}
+		msm_geni_deallocate_chan(&port->uport);
 	}
 	if (port->rx_dma) {
 		geni_se_common_iommu_free_buf(port->wrapper_dev, &port->rx_dma,

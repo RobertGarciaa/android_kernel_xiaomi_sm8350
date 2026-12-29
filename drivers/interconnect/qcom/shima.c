@@ -1937,9 +1937,15 @@ static struct qcom_icc_bcm bcm_mm0 = {
 	.nodes = { &qns_mem_noc_hf },
 };
 
+/*
+ * The bootloader's cont-splash scanout votes MM1 through the APPS voter.
+ * Hold MM1 up until sync_state so MDP doesn't underflow and blink black
+ * before msm_drm votes.
+ */
 static struct qcom_icc_bcm bcm_mm1 = {
 	.name = "MM1",
 	.voter_idx = 0,
+	.keepalive_early = true,
 	.num_nodes = 3,
 	.nodes = { &qnm_camnoc_hf, &qnm_mdp0,
 		   &qnm_mdp1 },
