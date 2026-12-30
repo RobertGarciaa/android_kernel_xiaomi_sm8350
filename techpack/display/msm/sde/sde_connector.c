@@ -1226,8 +1226,10 @@ void sde_connector_helper_bridge_post_disable(struct drm_connector *connector)
 void sde_connector_helper_bridge_enable(struct drm_connector *connector)
 {
 	struct sde_connector *c_conn = NULL;
+	struct sde_connector_state *c_state = NULL;
 	struct dsi_display *display;
 	struct sde_kms *sde_kms;
+	bool is_dms = false;
 
 	sde_kms = sde_connector_get_kms(connector);
 	if (!sde_kms) {
@@ -1237,6 +1239,30 @@ void sde_connector_helper_bridge_enable(struct drm_connector *connector)
 
 	c_conn = to_sde_connector(connector);
 	display = (struct dsi_display *) c_conn->display;
+	if (!display)
+		return;
+
+	/*
+	 * On a seamless DMS (dynamic mode switch) the panel stays powered on
+	 * and the backlight level is unchanged, so re-pushing the backlight
+	 * (and the first-frame wait it triggers) is redundant. Keep
+	 * allow_bl_update armed so any later brightness change still applies.
+	 */
+	if (connector->state) {
+		c_state = to_sde_connector_state(connector->state);
+		is_dms = msm_is_mode_seamless_dms(&c_state->msm_mode);
+	}
+
+	if (is_dms) {
+		c_conn->allow_bl_update = true;
+		if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI &&
+		    display->panel)
+			display->panel->bl_config.allow_bl_update = true;
+		SDE_EVT32(connector->base.id, is_dms, SDE_EVTLOG_FUNC_CASE1);
+		SDE_DEBUG("skip backlight update for DMS on conn %d\n",
+			  connector->base.id);
+		return;
+	}
 
 	/*
 	 * Special handling for some panels which need atleast
