@@ -665,11 +665,6 @@ static int rmnet_frag_deaggregate_one(struct sk_buff *skb,
 	if (!pkt_len)
 		return -1;
 
-	frag_desc = rmnet_get_frag_descriptor(port);
-	if (!frag_desc)
-		return -1;
-
-	frag_desc->priority = priority;
 	pkt_len += sizeof(*maph);
 	if (port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV4) {
 		pkt_len += sizeof(struct rmnet_map_dl_csum_trailer);
@@ -702,6 +697,12 @@ static int rmnet_frag_deaggregate_one(struct sk_buff *skb,
 
 		pkt_len += hsize;
 	}
+
+	frag_desc = rmnet_get_frag_descriptor(port);
+	if (!frag_desc)
+		return -1;
+
+	frag_desc->priority = priority;
 
 	/* Add all frags containing the packet data to the descriptor */
 	for (i = start_frag; pkt_len > 0 && i < shinfo->nr_frags; ) {
@@ -881,8 +882,11 @@ static struct sk_buff *rmnet_alloc_skb(struct rmnet_frag_descriptor *frag_desc,
 			return NULL;
 
 		skb_reserve(head_skb, RMNET_MAP_DEAGGR_HEADROOM);
-		rmnet_frag_copy_data(frag_desc, 0, hdr_len,
-				     skb_put(head_skb, hdr_len));
+		if (rmnet_frag_copy_data(frag_desc, 0, hdr_len,
+					 skb_put(head_skb, hdr_len)) < 0) {
+			kfree_skb(head_skb);
+			return NULL;
+		}
 		skb_reset_network_header(head_skb);
 		if (frag_desc->trans_len)
 			skb_set_transport_header(head_skb, frag_desc->ip_len);
@@ -929,8 +933,10 @@ add_frag:
 		} else {
 			/* Alloc a new skb and try again */
 			skb = alloc_skb(0, GFP_ATOMIC);
-			if (!skb)
-				break;
+			if (!skb) {
+				kfree_skb(head_skb);
+				return NULL;
+			}
 
 			if (current_skb == head_skb)
 				shinfo->frag_list = skb;
