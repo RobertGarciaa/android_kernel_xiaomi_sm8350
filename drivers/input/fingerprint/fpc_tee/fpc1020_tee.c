@@ -574,11 +574,15 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
 
 		if (power_cfg == 1) {
 			pr_info("Try to enable fp_vdd_vreg\n");
-			vreg = regulator_get(dev, "fp_vdd_vreg");
-
-			if (vreg == NULL) {
-				dev_err(dev, "fp_vdd_vreg regulator get failed!\n");
-				goto exit;
+			if (IS_ERR_OR_NULL(vreg)) {
+				vreg = regulator_get(dev, "fp_vdd_vreg");
+				if (IS_ERR(vreg)) {
+					rc = PTR_ERR(vreg);
+					vreg = NULL;
+					dev_err(dev, "fp_vdd_vreg regulator get failed (%d)!\n",
+						rc);
+					goto exit;
+				}
 			}
 
 			if (regulator_is_enabled(vreg)) {
@@ -627,10 +631,15 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
 		usleep_range(PWR_ON_SLEEP_MIN_US, PWR_ON_SLEEP_MAX_US);
 
 		if (power_cfg == 1) {
-			rc = regulator_disable(vreg);
-			if (rc) {
-				dev_dbg(dev, "error disabling fp_vdd_vreg!\n");
-				goto exit;
+			if (!IS_ERR_OR_NULL(vreg)) {
+				if (regulator_is_enabled(vreg))
+					rc = regulator_disable(vreg);
+				regulator_put(vreg);
+				vreg = NULL;
+				if (rc) {
+					dev_dbg(dev, "error disabling fp_vdd_vreg!\n");
+					goto exit;
+				}
 			}
 		} else {
 			rc = vreg_setup(fpc1020, "vdd_ana", false);
@@ -793,7 +802,7 @@ static ssize_t vendor_update(struct device *dev,
 			     struct device_attribute *attr,
 			     const char *buf, size_t count)
 {
-	int rc;
+	int rc = 0;
 	return rc ? rc : count;
 }
 
@@ -1039,12 +1048,17 @@ static int fpc1020_probe(struct platform_device *pdev)
 	mutex_init(&fpc1020->lock);
 
 	fpc1020->ttw_wl = wakeup_source_register(dev, "fpc_ttw_wl");
-	if (!fpc1020->ttw_wl)
+	if (!fpc1020->ttw_wl) {
+		device_init_wakeup(dev, 0);
 		return -ENOMEM;
+	}
 
 	rc = sysfs_create_group(&dev->kobj, &attribute_group);
 	if (rc) {
 		dev_err(dev, "fpc could not create sysfs\n");
+		wakeup_source_unregister(fpc1020->ttw_wl);
+		fpc1020->ttw_wl = NULL;
+		device_init_wakeup(dev, 0);
 		goto exit;
 	}
 
@@ -1052,6 +1066,10 @@ static int fpc1020_probe(struct platform_device *pdev)
 	if (rc) {
 		dev_err(dev, "fpc %s: could not initialize GPIOs No.!\n",
 			__func__);
+		sysfs_remove_group(&dev->kobj, &attribute_group);
+		wakeup_source_unregister(fpc1020->ttw_wl);
+		fpc1020->ttw_wl = NULL;
+		device_init_wakeup(dev, 0);
 		goto exit;
 	}
 
@@ -1086,10 +1104,17 @@ static void fpc1020_remove(struct platform_device *pdev)
 #endif
 	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
 	(void)request_vreg_gpio(fpc1020, false);
-	mutex_destroy(&fpc1020->lock);
-	wakeup_source_unregister(fpc1020->ttw_wl);
+	if (!IS_ERR_OR_NULL(vreg)) {
+		if (regulator_is_enabled(vreg))
+			regulator_disable(vreg);
+		regulator_put(vreg);
+		vreg = NULL;
+	}
 	(void)vreg_setup(fpc1020, "vdd_ana", false);
 	(void)reset_gpio_res(fpc1020);
+	device_init_wakeup(&pdev->dev, 0);
+	wakeup_source_unregister(fpc1020->ttw_wl);
+	mutex_destroy(&fpc1020->lock);
 	/*
 	   (void)vreg_setup(fpc1020, "vdd_io", false);
 	   (void)vreg_setup(fpc1020, "vcc_spi", false);

@@ -40,13 +40,14 @@ static const char *const power_supply_usbc_text[] = {
 	(u32)((((u32)(x)&0xff000000) >> 24) | (((u32)(x)&0x00ff0000) >> 8) |   \
 	      (((u32)(x)&0x0000ff00) << 8) | (((u32)(x)&0x000000ff) << 24))
 
-int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
+static int StringToHex(const char *str, unsigned char *out,
+		       unsigned int outmax, unsigned int *outlen)
 {
-	char *p = str;
+	const char *p = str;
 	char high = 0, low = 0;
-	int tmplen = strlen(p), cnt = 0;
-	tmplen = strlen(p);
-	while (cnt < (tmplen / 2)) {
+	unsigned int tmplen = strlen(p), cnt = 0;
+
+	while (cnt < (tmplen / 2) && cnt < outmax) {
 		high = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ?
 			       *p - 48 - 7 :
 			       *p - 48;
@@ -57,15 +58,17 @@ int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
 		p++;
 		cnt++;
 	}
-	if (tmplen % 2 != 0)
+	if ((tmplen % 2 != 0) && cnt < outmax) {
 		out[cnt] = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ?
 				   *p - 48 - 7 :
 				   *p - 48;
+		cnt++;
+	}
 
 	if (outlen != NULL)
-		*outlen = tmplen / 2 + tmplen % 2;
+		*outlen = cnt;
 
-	return tmplen / 2 + tmplen % 2;
+	return cnt;
 }
 
 static int write_ss_auth_prop_id(struct battery_chg_dev *bcdev,
@@ -365,29 +368,25 @@ static ssize_t verify_digest_store(const struct class *c,
 		container_of(c, struct battery_chg_dev, battery_class);
 	u8 random[BATTERY_DIGEST_LEN] = { 0 };
 	char kbuf[2 * BATTERY_DIGEST_LEN + 1] = { 0 };
-	u8 random_1s[BATTERY_DIGEST_LEN] = { 0 };
-	char kbuf_1s[70] = { 0 };
+	unsigned int i = 0;
+	size_t copy_len;
 	int rc;
-	int i;
 
-	if (bcdev->support_2s_charging) {
-		memset(kbuf, 0, sizeof(kbuf));
-		strscpy(kbuf, buf, 2 * BATTERY_DIGEST_LEN + 1);
-		StringToHex(kbuf, random, &i);
-		pr_err("verify_digest_store  2s:%s \n", random);
-		rc = write_verify_digest_prop_id(bcdev,
-						 &bcdev->psy_list[PSY_TYPE_XM],
-						 XM_PROP_VERIFY_DIGEST, random);
-	} else {
-		memset(kbuf_1s, 0, sizeof(kbuf_1s));
-		strncpy(kbuf_1s, buf, count - 1);
-		StringToHex(kbuf_1s, random_1s, &i);
-		pr_err("verify_digest_store  1s:%s \n", random_1s);
-		rc = write_verify_digest_prop_id(bcdev,
-						 &bcdev->psy_list[PSY_TYPE_XM],
-						 XM_PROP_VERIFY_DIGEST,
-						 random_1s);
-	}
+	if (!count)
+		return -EINVAL;
+
+	copy_len = min_t(size_t, count, sizeof(kbuf) - 1);
+	memcpy(kbuf, buf, copy_len);
+	kbuf[copy_len] = '\0';
+	strim(kbuf);
+
+	StringToHex(kbuf, random, sizeof(random), &i);
+	pr_debug("verify_digest_store %s: %*phN\n",
+		 bcdev->support_2s_charging ? "2s" : "1s",
+		 (int)sizeof(random), random);
+	rc = write_verify_digest_prop_id(bcdev,
+					 &bcdev->psy_list[PSY_TYPE_XM],
+					 XM_PROP_VERIFY_DIGEST, random);
 	if (rc < 0)
 		return rc;
 
@@ -2227,17 +2226,21 @@ static ssize_t request_vdm_cmd_store(const struct class *c,
 {
 	struct battery_chg_dev *bcdev =
 		container_of(c, struct battery_chg_dev, battery_class);
-	int cmd, ret;
-	unsigned char buffer[64];
-	unsigned char data[32];
-	int ccount;
+	int cmd = 0, ret;
+	char buffer[64] = { 0 };
+	u32 data[8] = { 0 };
+	unsigned int ccount = 0;
 
-	ret = sscanf(buf, "%d,%s\n", &cmd, buffer);
+	ret = sscanf(buf, "%d,%63s", &cmd, buffer);
+	if (ret < 1)
+		return -EINVAL;
 
-	pr_info("%s:buf:%s cmd:%d, buffer:%s\n", __func__, buf, cmd, buffer);
+	pr_info("%s:cmd:%d, buffer:%s\n", __func__, cmd, buffer);
 
-	StringToHex(buffer, data, &ccount);
-	usbpd_request_vdm_cmd(bcdev, cmd, (unsigned int *)data);
+	if (ret >= 2)
+		StringToHex(buffer, (unsigned char *)data, sizeof(data),
+			    &ccount);
+	usbpd_request_vdm_cmd(bcdev, cmd, data);
 	return count;
 }
 
@@ -3528,34 +3531,34 @@ void generate_xm_charge_uvent(struct work_struct *work)
 #if defined(CONFIG_MI_WIRELESS)
 	/*add our prop start*/
 	reverse_chg_state_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[0] + 31, prop_buf, MAX_UEVENT_LENGTH - 31);
+	strscpy(uevent_string[0] + 31, prop_buf, MAX_UEVENT_LENGTH + 1 - 31);
 
 	reverse_chg_mode_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[1] + 30, prop_buf, MAX_UEVENT_LENGTH - 30);
+	strscpy(uevent_string[1] + 30, prop_buf, MAX_UEVENT_LENGTH + 1 - 30);
 
 	tx_mac_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[2] + 20, prop_buf, MAX_UEVENT_LENGTH - 20);
+	strscpy(uevent_string[2] + 20, prop_buf, MAX_UEVENT_LENGTH + 1 - 20);
 
 	rx_cep_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[3] + 20, prop_buf, MAX_UEVENT_LENGTH - 20);
+	strscpy(uevent_string[3] + 20, prop_buf, MAX_UEVENT_LENGTH + 1 - 20);
 
 	rx_cr_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[4] + 19, prop_buf, MAX_UEVENT_LENGTH - 19);
+	strscpy(uevent_string[4] + 19, prop_buf, MAX_UEVENT_LENGTH + 1 - 19);
 
 	wls_car_adapter_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[5] + 29, prop_buf, MAX_UEVENT_LENGTH - 29);
+	strscpy(uevent_string[5] + 29, prop_buf, MAX_UEVENT_LENGTH + 1 - 29);
 
 	soc_decimal_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[6] + 25, prop_buf, MAX_UEVENT_LENGTH - 25);
+	strscpy(uevent_string[6] + 25, prop_buf, MAX_UEVENT_LENGTH + 1 - 25);
 
 	soc_decimal_rate_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[7] + 30, prop_buf, MAX_UEVENT_LENGTH - 30);
+	strscpy(uevent_string[7] + 30, prop_buf, MAX_UEVENT_LENGTH + 1 - 30);
 
 	shutdown_delay_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[8] + 28, prop_buf, MAX_UEVENT_LENGTH - 28);
+	strscpy(uevent_string[8] + 28, prop_buf, MAX_UEVENT_LENGTH + 1 - 28);
 
 	vbus_disable_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[9] + 26, prop_buf, MAX_UEVENT_LENGTH - 26);
+	strscpy(uevent_string[9] + 26, prop_buf, MAX_UEVENT_LENGTH + 1 - 26);
 
 	dev_err(bcdev->dev,
 		"uevent test : %s\n %s\n %s\n %s\n %s\n %s\n %s\n %s\n %s\n %s\n",
@@ -3563,16 +3566,16 @@ void generate_xm_charge_uvent(struct work_struct *work)
 		envp[7], envp[8], envp[9]);
 #else
 	soc_decimal_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[0] + 25, prop_buf, MAX_UEVENT_LENGTH - 25);
+	strscpy(uevent_string[0] + 25, prop_buf, MAX_UEVENT_LENGTH + 1 - 25);
 
 	soc_decimal_rate_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[1] + 30, prop_buf, MAX_UEVENT_LENGTH - 30);
+	strscpy(uevent_string[1] + 30, prop_buf, MAX_UEVENT_LENGTH + 1 - 30);
 
 	shutdown_delay_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[2] + 28, prop_buf, MAX_UEVENT_LENGTH - 28);
+	strscpy(uevent_string[2] + 28, prop_buf, MAX_UEVENT_LENGTH + 1 - 28);
 
 	vbus_disable_show(&(bcdev->battery_class), NULL, prop_buf);
-	strncpy(uevent_string[3] + 26, prop_buf, MAX_UEVENT_LENGTH - 26);
+	strscpy(uevent_string[3] + 26, prop_buf, MAX_UEVENT_LENGTH + 1 - 26);
 
 	dev_err(bcdev->dev, "uevent test : %s\n %s\n %s\n %s\n", envp[0],
 		envp[1], envp[2], envp[3]);
