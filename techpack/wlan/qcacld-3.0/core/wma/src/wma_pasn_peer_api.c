@@ -144,8 +144,8 @@ wma_pasn_peer_create(struct wlan_objmgr_psoc *psoc,
 	 * use the legacy peer create API
 	 */
 	is_tgt_peer_conf_supported =
-		wlan_psoc_nif_fw_ext_cap_get(wma->psoc,
-					     WLAN_SOC_F_PEER_CREATE_RESP);
+		wlan_psoc_nif_feat_cap_get(wma->psoc,
+					   WLAN_SOC_F_PEER_CREATE_RESP);
 	if (!is_tgt_peer_conf_supported) {
 		wma_release_wakelock(&wma->wmi_cmd_rsp_wake_lock);
 		return QDF_STATUS_SUCCESS;

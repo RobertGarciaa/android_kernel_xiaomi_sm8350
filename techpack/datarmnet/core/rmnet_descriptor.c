@@ -119,7 +119,6 @@ void *rmnet_frag_pull(struct rmnet_frag_descriptor *frag_desc,
 	if (size >= frag_desc->len) {
 		pr_info("%s(): Pulling %u bytes from %u byte pkt. Dropping\n",
 			__func__, size, frag_desc->len);
-		rmnet_recycle_frag_descriptor(frag_desc, port);
 		return NULL;
 	}
 
@@ -163,7 +162,6 @@ void *rmnet_frag_trim(struct rmnet_frag_descriptor *frag_desc,
 	if (!size) {
 		pr_info("%s(): Trimming %u byte pkt to 0. Dropping\n",
 			__func__, frag_desc->len);
-		rmnet_recycle_frag_descriptor(frag_desc, port);
 		return NULL;
 	}
 
@@ -1842,6 +1840,11 @@ int rmnet_frag_process_next_hdr_packet(struct rmnet_frag_descriptor *frag_desc,
 			rmnet_recycle_frag_descriptor(frag_desc, port);
 		break;
 	case RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD:
+		if (!len || frag_desc->len < offset + sizeof(*csum_hdr) + len) {
+			rc = -EINVAL;
+			break;
+		}
+
 		if (unlikely(!(frag_desc->dev->features & NETIF_F_RXCSUM))) {
 			priv->stats.csum_sw++;
 		} else if (csum_hdr->csum_valid_required) {
@@ -1910,6 +1913,8 @@ __rmnet_frag_ingress_handler(struct rmnet_frag_descriptor *frag_desc,
 
 	mux_id = qmap->mux_id;
 	pad = qmap->pad_len;
+	if (pad > ntohs(qmap->pkt_len))
+		goto recycle;
 	len = ntohs(qmap->pkt_len) - pad;
 
 	if (qmap->cd_bit) {
@@ -1942,12 +1947,15 @@ __rmnet_frag_ingress_handler(struct rmnet_frag_descriptor *frag_desc,
 						       len))
 			goto recycle;
 	} else {
+		if (frag_desc->len < sizeof(*qmap) + (u32)len + pad)
+			goto recycle;
+
 		/* We only have the main QMAP header to worry about */
 		if (!rmnet_frag_pull(frag_desc, port, sizeof(*qmap)))
-			return;
+			goto recycle;
 
 		if (!rmnet_frag_trim(frag_desc, port, len))
-			return;
+			goto recycle;
 
 		list_add_tail(&frag_desc->list, &segs);
 	}

@@ -349,7 +349,7 @@ struct sk_buff *rmnet_map_deaggregate(struct sk_buff *skb,
 	unsigned char *data = rmnet_map_data_ptr(skb), *next_hdr = NULL;
 	u32 packet_len;
 
-	if (skb->len == 0)
+	if (skb->len < sizeof(struct rmnet_map_header))
 		return NULL;
 
 	maph = (struct rmnet_map_header *)data;
@@ -366,7 +366,7 @@ struct sk_buff *rmnet_map_deaggregate(struct sk_buff *skb,
 		}
 	}
 
-	if (((int)skb->len - (int)packet_len) < 0)
+	if (skb->len < packet_len)
 		return NULL;
 
 	/* Some hardware can send us empty frames. Catch them */
@@ -1280,6 +1280,10 @@ int rmnet_map_process_next_hdr_packet(struct sk_buff *skb,
 	u64 nlo_err_mask;
 	int rc = 0;
 
+	if (skb->len < sizeof(struct rmnet_map_header) +
+		       sizeof(struct rmnet_map_v5_csum_header))
+		return -EINVAL;
+
 	switch (rmnet_map_get_next_hdr_type(skb)) {
 	case RMNET_MAP_HEADER_TYPE_COALESCING:
 		priv->stats.coal.coal_rx++;
@@ -1292,6 +1296,10 @@ int rmnet_map_process_next_hdr_packet(struct sk_buff *skb,
 			consume_skb(skb);
 		break;
 	case RMNET_MAP_HEADER_TYPE_CSUM_OFFLOAD:
+		if (skb->len < sizeof(struct rmnet_map_header) +
+			       sizeof(struct rmnet_map_v5_csum_header) + len)
+			return -EINVAL;
+
 		if (unlikely(!(skb->dev->features & NETIF_F_RXCSUM))) {
 			priv->stats.csum_sw++;
 		} else if (rmnet_map_get_csum_valid(skb)) {

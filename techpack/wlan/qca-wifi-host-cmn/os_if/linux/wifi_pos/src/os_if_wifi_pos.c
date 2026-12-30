@@ -713,7 +713,7 @@ static int  wifi_pos_parse_ani_req(const void *data, int len, int pid,
 				(uint32_t)msg_hdr->type);
 	req->rsp_version = WIFI_POS_RSP_V1_FLAT_MEMORY;
 
-	if (msg_len < sizeof(*msg_hdr) + msg_hdr->length) {
+	if (msg_hdr->length > msg_len - sizeof(*msg_hdr)) {
 		osif_err("Insufficient length for msg_hdr buffer: %u",
 			 msg_len);
 		return OEM_ERR_INVALID_MESSAGE_LENGTH;
@@ -791,12 +791,11 @@ static int wifi_pos_parse_req(struct sk_buff *skb, struct wifi_pos_req_msg *req,
 	/* NLMSG_DATA(nlh) contains ANI msg */
 	struct nlmsghdr *nlh;
 	tAniMsgHdr *msg_hdr;
-	size_t field_info_len;
-	int interface_len;
+	size_t remaining_len;
 	char *interface = NULL;
 	uint8_t pdev_id = 0;
 	uint32_t tgt_pdev_id = 0;
-	uint8_t i;
+	uint32_t i;
 	uint32_t offset;
 	QDF_STATUS status;
 
@@ -806,7 +805,8 @@ static int wifi_pos_parse_req(struct sk_buff *skb, struct wifi_pos_req_msg *req,
 		return OEM_ERR_NULL_MESSAGE_HEADER;
 	}
 
-	if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*msg_hdr))) {
+	if (skb->len < sizeof(*nlh) || nlh->nlmsg_len > skb->len ||
+	    nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*msg_hdr))) {
 		osif_err("nlmsg_len(%d) and msg_hdr_size(%zu) mismatch",
 			 nlh->nlmsg_len, sizeof(*msg_hdr));
 		return OEM_ERR_INVALID_MESSAGE_LENGTH;
@@ -818,7 +818,7 @@ static int wifi_pos_parse_req(struct sk_buff *skb, struct wifi_pos_req_msg *req,
 		return OEM_ERR_NULL_MESSAGE_HEADER;
 	}
 
-	if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*msg_hdr) + msg_hdr->length)) {
+	if (msg_hdr->length > nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*msg_hdr))) {
 		osif_err("nlmsg_len(%d) and animsg_len(%d) mismatch",
 			 nlh->nlmsg_len, msg_hdr->length);
 		return OEM_ERR_INVALID_MESSAGE_LENGTH;
@@ -833,25 +833,45 @@ static int wifi_pos_parse_req(struct sk_buff *skb, struct wifi_pos_req_msg *req,
 	req->field_info_buf = NULL;
 	req->field_info_buf_len = 0;
 
-	field_info_len = nlh->nlmsg_len -
-		(NLMSG_LENGTH(sizeof(*msg_hdr) + msg_hdr->length +
-			      sizeof(struct wifi_pos_interface)));
-	if (field_info_len) {
-		req->field_info_buf =
-			(struct wifi_pos_field_info *)(req->buf + req->buf_len);
-		req->field_info_buf_len = sizeof(struct wifi_pos_field_info);
+	remaining_len = nlh->nlmsg_len -
+		NLMSG_LENGTH(sizeof(*msg_hdr) + msg_hdr->length);
+	if (remaining_len >= sizeof(struct wifi_pos_field_info)) {
+		struct wifi_pos_field_info *field_info;
+		uint32_t expected_len;
+
+		field_info = (struct wifi_pos_field_info *)(req->buf +
+							    req->buf_len);
+		if (field_info->count) {
+			if ((field_info->count - 1) >
+			    ((UINT_MAX - sizeof(*field_info)) /
+			     sizeof(struct wifi_pos_field)))
+				return OEM_ERR_INVALID_MESSAGE_LENGTH;
+
+			expected_len = sizeof(*field_info) +
+				(field_info->count - 1) *
+				sizeof(struct wifi_pos_field);
+		} else {
+			expected_len = sizeof(*field_info);
+		}
+
+		if (remaining_len < expected_len) {
+			osif_err("Insufficient len %zu for %u fields",
+				 remaining_len, field_info->count);
+			return OEM_ERR_INVALID_MESSAGE_LENGTH;
+		}
+
+		req->field_info_buf = field_info;
+		req->field_info_buf_len = expected_len;
+		remaining_len -= expected_len;
 	}
 
-	interface_len = nlh->nlmsg_len -
-		(NLMSG_LENGTH(sizeof(*msg_hdr) + msg_hdr->length +
-			      req->field_info_buf_len));
-
-	if (interface_len) {
+	if (remaining_len) {
 		interface = (char *)(req->buf + req->buf_len +
 				     req->field_info_buf_len);
 		req->interface.length = *interface;
 
-		if (req->interface.length > sizeof(req->interface.dev_name)) {
+		if (req->interface.length > sizeof(req->interface.dev_name) ||
+		    remaining_len < sizeof(uint8_t) + req->interface.length) {
 			osif_err("interface length exceeds array length");
 			return OEM_ERR_INVALID_MESSAGE_LENGTH;
 		}
@@ -880,6 +900,12 @@ static int wifi_pos_parse_req(struct sk_buff *skb, struct wifi_pos_req_msg *req,
 			if (req->field_info_buf->fields[i].id ==
 					META_DATA_PDEV) {
 				offset = req->field_info_buf->fields[i].offset;
+				if (req->buf_len < sizeof(uint32_t) ||
+				    offset > req->buf_len - sizeof(uint32_t)) {
+					osif_err("field offset out of bounds: %u",
+						 offset);
+					return OEM_ERR_INVALID_MESSAGE_LENGTH;
+				}
 				*((uint32_t *)&req->buf[offset]) = tgt_pdev_id;
 			}
 		}

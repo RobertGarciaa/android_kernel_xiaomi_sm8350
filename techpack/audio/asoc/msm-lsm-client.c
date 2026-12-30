@@ -7,6 +7,7 @@
 #include <linux/compat.h>
 #include <linux/init.h>
 #include <linux/err.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/time.h>
 #include <linux/wait.h>
@@ -139,6 +140,8 @@ static struct snd_pcm_hw_constraint_list constraints_sample_rates = {
 };
 
 struct lsm_priv {
+	struct kref refcount;
+	bool closing;
 	struct snd_pcm_substream *substream;
 	struct lsm_client *lsm_client;
 	struct snd_lsm_event_status_v3 *event_status;
@@ -162,6 +165,21 @@ enum { /* lsm session states */
 	IDLE = 0,
 	RUNNING,
 };
+
+static void msm_lsm_priv_release(struct kref *ref)
+{
+	struct lsm_priv *prtd = container_of(ref, struct lsm_priv, refcount);
+	unsigned long flags;
+
+	spin_lock_irqsave(&prtd->event_lock, flags);
+	kfree(prtd->event_status);
+	prtd->event_status = NULL;
+	kfree(prtd->det_event);
+	prtd->det_event = NULL;
+	spin_unlock_irqrestore(&prtd->event_lock, flags);
+	mutex_destroy(&prtd->lsm_api_lock);
+	kfree(prtd);
+}
 
 static int msm_lsm_queue_lab_buffer(struct lsm_priv *prtd, int i)
 {
@@ -1650,6 +1668,7 @@ static int msm_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 		mutex_unlock(&prtd->lsm_api_lock);
 		rc = wait_event_freezable(prtd->event_wait,
 				(cmpxchg(&prtd->event_avail, 1, 0) ||
+				 READ_ONCE(prtd->closing) ||
 				 (xchg = atomic_cmpxchg(&prtd->event_wait_stop,
 							1, 0))));
 		dev_dbg(rtd->dev, "%s: wait event is done\n", __func__);
@@ -1741,6 +1760,7 @@ static int msm_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 		mutex_unlock(&prtd->lsm_api_lock);
 		rc = wait_event_freezable(prtd->event_wait,
 				(cmpxchg(&prtd->event_avail, 1, 0) ||
+				 READ_ONCE(prtd->closing) ||
 				(xchg = atomic_cmpxchg(&prtd->event_wait_stop,
 							1, 0))));
 		mutex_lock(&prtd->lsm_api_lock);
@@ -3073,6 +3093,8 @@ static int msm_lsm_open(struct snd_soc_component *component, struct snd_pcm_subs
 		       __func__);
 		return -ENOMEM;
 	}
+	kref_init(&prtd->refcount);
+	prtd->closing = false;
 	mutex_init(&prtd->lsm_api_lock);
 	spin_lock_init(&prtd->event_lock);
 	spin_lock_init(&prtd->xrun_lock);
@@ -3279,7 +3301,6 @@ static int msm_lsm_prepare(struct snd_soc_component *component, struct snd_pcm_s
 
 static int msm_lsm_close(struct snd_soc_component *component, struct snd_pcm_substream *substream)
 {
-	unsigned long flags;
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct lsm_priv *prtd = NULL;
 	struct snd_soc_pcm_runtime *rtd;
@@ -3415,8 +3436,9 @@ static int msm_lsm_close(struct snd_soc_component *component, struct snd_pcm_sub
 
 	q6lsm_client_free(prtd->lsm_client);
 
+	WRITE_ONCE(prtd->closing, true);
 	atomic_set(&prtd->event_wait_stop, 1);
-	wake_up(&prtd->event_wait);
+	wake_up_all(&prtd->event_wait);
 #ifdef ENABLE_SVA_MIXER_CTL
 	if (substream->pcm)
 		msm_lsm_cdev_session_lut(NULL, CLEAR_INFO,
@@ -3425,15 +3447,8 @@ static int msm_lsm_close(struct snd_soc_component *component, struct snd_pcm_sub
 	mutex_lock(&prtd->lsm_api_lock);
 	mutex_unlock(&prtd->lsm_api_lock);
 
-	spin_lock_irqsave(&prtd->event_lock, flags);
-	kfree(prtd->event_status);
-	prtd->event_status = NULL;
-	kfree(prtd->det_event);
-	prtd->det_event = NULL;
-	spin_unlock_irqrestore(&prtd->event_lock, flags);
-	mutex_destroy(&prtd->lsm_api_lock);
-	kfree(prtd);
 	runtime->private_data = NULL;
+	kref_put(&prtd->refcount, msm_lsm_priv_release);
 	mutex_unlock(&lsm_dev->lock);
 
 	return 0;
@@ -5087,13 +5102,14 @@ static long msm_lsm_cdev_ioctl(struct file *file,
 			return -EINVAL;
 		}
 		prtd = runtime->private_data;
-		if (!prtd) {
+		if (!prtd || READ_ONCE(prtd->closing)) {
 			if (lsm_dev)
 				mutex_unlock(&lsm_dev->lock);
-			pr_err("%s: NULL prtd for dev %d, session closed\n",
+			pr_err("%s: NULL or closing prtd for dev %d\n",
 			       __func__, lsm_info.dev_num);
 			return -EINVAL;
 		}
+		kref_get(&prtd->refcount);
 		rtd = substream.private_data;
 		atomic_set(&prtd->event_wait_stop, 0);
 		if (lsm_dev)
@@ -5101,24 +5117,30 @@ static long msm_lsm_cdev_ioctl(struct file *file,
 
 		rc = wait_event_freezable(prtd->event_wait,
 				(cmpxchg(&prtd->event_avail, 1, 0) ||
+				 READ_ONCE(prtd->closing) ||
 				 (xchg = atomic_cmpxchg(&prtd->event_wait_stop,
 							1, 0))));
 		if (lsm_dev) {
 			mutex_lock(&lsm_dev->lock);
-			if (msm_lsm_cdev_session_lut(&substream, GET_INFO,
+			if (READ_ONCE(prtd->closing) ||
+			    msm_lsm_cdev_session_lut(&substream, GET_INFO,
 						     lsm_info.dev_num) ||
 			    !substream.runtime ||
-			    !substream.runtime->private_data) {
+			    substream.runtime->private_data != prtd) {
 				mutex_unlock(&lsm_dev->lock);
+				kref_put(&prtd->refcount, msm_lsm_priv_release);
 				pr_err("%s: session closed during wait\n",
 				       __func__);
 				return -EINVAL;
 			}
-			prtd = substream.runtime->private_data;
 			rtd = substream.private_data;
 			mutex_lock(&prtd->lsm_api_lock);
 			mutex_unlock(&lsm_dev->lock);
 		} else {
+			if (READ_ONCE(prtd->closing)) {
+				kref_put(&prtd->refcount, msm_lsm_priv_release);
+				return -EINVAL;
+			}
 			mutex_lock(&prtd->lsm_api_lock);
 		}
 
@@ -5145,6 +5167,7 @@ static long msm_lsm_cdev_ioctl(struct file *file,
 						__func__,
 						"SNDRV_LSM_GENERIC_DET_EVENT");
 				mutex_unlock(&prtd->lsm_api_lock);
+				kref_put(&prtd->refcount, msm_lsm_priv_release);
 				return -EINVAL;
 			}
 
@@ -5155,6 +5178,7 @@ static long msm_lsm_cdev_ioctl(struct file *file,
 			rc = 0;
 		}
 		mutex_unlock(&prtd->lsm_api_lock);
+		kref_put(&prtd->refcount, msm_lsm_priv_release);
 
 		if (copy_to_user((void *)arg, &lsm_info, sizeof(lsm_info)))
 		{

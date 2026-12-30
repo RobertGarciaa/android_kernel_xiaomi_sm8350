@@ -187,7 +187,7 @@ static QDF_STATUS wifi_pos_get_host_pdev_id(
 static QDF_STATUS wifi_pos_process_data_req(struct wlan_objmgr_psoc *psoc,
 					struct wifi_pos_req_msg *req)
 {
-	uint8_t idx;
+	uint32_t idx;
 	uint32_t sub_type = 0;
 	uint32_t channel_mhz = 0;
 	uint32_t host_pdev_id = 0, tgt_pdev_id = 0;
@@ -210,10 +210,36 @@ static QDF_STATUS wifi_pos_process_data_req(struct wlan_objmgr_psoc *psoc,
 			req->pid, req->buf_len);
 
 	/* look for fields */
-	if (req->field_info_buf)
-		for (idx = 0; idx < req->field_info_buf->count; idx++) {
+	if (req->field_info_buf) {
+		uint32_t count;
+
+		if (req->field_info_buf_len < sizeof(*req->field_info_buf)) {
+			wifi_pos_err("Insufficient field_info_buf_len: %u",
+				     req->field_info_buf_len);
+			return QDF_STATUS_E_INVAL;
+		}
+		count = req->field_info_buf->count;
+		if (count) {
+			uint32_t expected_len;
+
+			if ((count - 1) >
+			    ((UINT_MAX - sizeof(*req->field_info_buf)) /
+			     sizeof(struct wifi_pos_field))) {
+				wifi_pos_err("field_info count overflow: %u",
+					     count);
+				return QDF_STATUS_E_INVAL;
+			}
+			expected_len = sizeof(*req->field_info_buf) +
+				(count - 1) * sizeof(struct wifi_pos_field);
+			if (req->field_info_buf_len < expected_len) {
+				wifi_pos_err("Insufficient field_info_buf_len %u for %u fields",
+					     req->field_info_buf_len, count);
+				return QDF_STATUS_E_INVAL;
+			}
+		}
+		for (idx = 0; idx < count; idx++) {
 			offset = req->field_info_buf->fields[idx].offset;
-			if (req->buf_len < sizeof(uint32_t) ||
+			if (!req->buf || req->buf_len < sizeof(uint32_t) ||
 			    offset > req->buf_len - sizeof(uint32_t)) {
 				wifi_pos_err("field offset out of bounds: %u",
 					     offset);
@@ -249,6 +275,7 @@ static QDF_STATUS wifi_pos_process_data_req(struct wlan_objmgr_psoc *psoc,
 				continue;
 			}
 		}
+	}
 
 	switch (sub_type) {
 	case TARGET_OEM_CAPABILITY_REQ:
