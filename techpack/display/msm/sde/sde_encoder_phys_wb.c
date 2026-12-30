@@ -38,6 +38,8 @@
 #define SDE_WB_ROT_MAX_SRCW 4096
 #define SDE_WB_ROT_MAX_SRCH 4096
 
+#define POLL_WB_DETACH_TIMEOUT_US 33000
+
 static const u32 cwb_irq_tbl[PINGPONG_MAX] = {SDE_NONE, INTR_IDX_PP1_OVFL,
 	INTR_IDX_PP2_OVFL, INTR_IDX_PP3_OVFL, INTR_IDX_PP4_OVFL,
 	INTR_IDX_PP5_OVFL, SDE_NONE, SDE_NONE};
@@ -796,6 +798,57 @@ static void _sde_encoder_phys_wb_setup_ctl(struct sde_encoder_phys *phys_enc,
 
 }
 
+static void _sde_enc_phys_wb_check_pending_disable(struct sde_encoder_phys *phys_enc,
+		struct drm_crtc_state *crtc_state)
+{
+	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
+	struct sde_encoder_virt *sde_enc;
+	u32 sleep, loop_count = 20, i;
+	bool cwb_enc_disable_pending = false;
+	char atrace_buf[32];
+
+	sde_enc = to_sde_encoder_virt(phys_enc->parent);
+	sleep = POLL_WB_DETACH_TIMEOUT_US / loop_count;
+
+	/*
+	 * Userspace already waits on retire fence of the main connector before
+	 * switching the CWB drm connector. In some cases, wakeup of commit
+	 * thread of main connector can race with new CWB request. Fix this
+	 * race by polling for disable pending.
+	 */
+	mutex_lock(&sde_enc->enc_lock);
+	if (sde_enc->crtc && crtc_state->crtc) {
+		if (sde_enc->crtc->base.id != crtc_state->crtc->base.id) {
+			cwb_enc_disable_pending = true;
+			snprintf(atrace_buf, sizeof(atrace_buf),
+				"cwb_enc_disable_pending %d %d",
+				sde_enc->crtc->base.id, crtc_state->crtc->base.id);
+		}
+	}
+	mutex_unlock(&sde_enc->enc_lock);
+
+	if (cwb_enc_disable_pending) {
+		for (i = 0; i < loop_count; i++) {
+			SDE_ATRACE_BEGIN(atrace_buf);
+			usleep_range(sleep, sleep * 2);
+			SDE_ATRACE_END(atrace_buf);
+
+			mutex_lock(&sde_enc->enc_lock);
+			cwb_enc_disable_pending = sde_enc->crtc ? true : false;
+			mutex_unlock(&sde_enc->enc_lock);
+
+			if (!cwb_enc_disable_pending)
+				break;
+		}
+	}
+
+	if (cwb_enc_disable_pending) {
+		SDE_DEBUG("[enc:%d wb:%d] CWB disable pending timed out\n",
+				DRMID(phys_enc->parent), WBID(wb_enc));
+		SDE_EVT32(DRMID(phys_enc->parent), i, WBID(wb_enc), SDE_EVTLOG_ERROR);
+	}
+}
+
 static void _sde_enc_phys_wb_detect_cwb(struct sde_encoder_phys *phys_enc,
 		struct drm_crtc_state *crtc_state)
 {
@@ -1243,6 +1296,8 @@ static int sde_encoder_phys_wb_atomic_check(struct sde_encoder_phys *phys_enc,
 
 	sde_conn_state = to_sde_connector_state(conn_state);
 	clone_mode_curr = phys_enc->in_clone_mode;
+
+	_sde_enc_phys_wb_check_pending_disable(phys_enc, crtc_state);
 
 	_sde_enc_phys_wb_detect_cwb(phys_enc, crtc_state);
 
