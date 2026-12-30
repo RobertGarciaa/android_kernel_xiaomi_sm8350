@@ -2038,6 +2038,7 @@ static int spi_geni_mas_setup(struct spi_controller *spi)
 		if (IS_ERR_OR_NULL(mas->tx)) {
 			dev_info(mas->dev, "Failed to get tx DMA ch %ld\n",
 						PTR_ERR(mas->tx));
+			mas->tx = NULL;
 			goto setup_ipc;
 		}
 		mas->rx = dma_request_slave_channel(mas->dev, "rx");
@@ -2045,6 +2046,8 @@ static int spi_geni_mas_setup(struct spi_controller *spi)
 			dev_info(mas->dev, "Failed to get rx DMA ch %ld\n",
 						PTR_ERR(mas->rx));
 			dma_release_channel(mas->tx);
+			mas->tx = NULL;
+			mas->rx = NULL;
 			goto setup_ipc;
 		}
 		mas->gsi = devm_kzalloc(mas->dev,

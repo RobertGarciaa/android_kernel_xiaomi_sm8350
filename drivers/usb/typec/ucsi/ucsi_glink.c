@@ -14,6 +14,7 @@
 #include <linux/notifier.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/usb/typec.h>
@@ -80,6 +81,7 @@ struct ucsi_dev {
 	struct device			*dev;
 	struct ucsi			*ucsi;
 	struct pmic_glink_client	*client;
+	struct rw_semaphore		client_sem;
 	struct completion		read_ack;
 	struct completion		write_ack;
 	struct completion		sync_write_ack;
@@ -368,8 +370,15 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
 		reinit_completion(&udev->sync_write_ack);
 	}
 
+	down_read(&udev->client_sem);
+	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN || !udev->client) {
+		up_read(&udev->client_sem);
+		rc = 0;
+		goto out;
+	}
 	rc = pmic_glink_write(udev->client, &ucsi_buf,
 					sizeof(ucsi_buf));
+	up_read(&udev->client_sem);
 	if (rc < 0) {
 		pr_err("Error in sending message rc=%d\n", rc);
 		goto out;
@@ -526,8 +535,15 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
 
 	pr_debug("read offset %s len %zu\n", offset_to_name(offset), val_len);
 	reinit_completion(&udev->read_ack);
+	down_read(&udev->client_sem);
+	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN || !udev->client) {
+		up_read(&udev->client_sem);
+		rc = 0;
+		goto out;
+	}
 	rc = pmic_glink_write(udev->client, &ucsi_buf,
 					sizeof(ucsi_buf));
+	up_read(&udev->client_sem);
 	if (rc < 0) {
 		pr_err("Error in sending message rc=%d\n", rc);
 		goto out;
@@ -732,6 +748,7 @@ static int ucsi_probe(struct platform_device *pdev)
 	mutex_init(&udev->write_lock);
 	mutex_init(&udev->notify_lock);
 	mutex_init(&udev->state_lock);
+	init_rwsem(&udev->client_sem);
 	init_completion(&udev->read_ack);
 	init_completion(&udev->write_ack);
 	init_completion(&udev->sync_write_ack);
@@ -762,9 +779,20 @@ static int ucsi_probe(struct platform_device *pdev)
 
 	rc = ucsi_setup(udev);
 	if (rc) {
+		struct pmic_glink_client *client;
+
+		atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+		down_write(&udev->client_sem);
+		client = udev->client;
+		udev->client = NULL;
+		up_write(&udev->client_sem);
+		complete_all(&udev->read_ack);
+		complete_all(&udev->write_ack);
+		complete_all(&udev->sync_write_ack);
+		if (client)
+			pmic_glink_unregister_client(client);
 		ipc_log_context_destroy(ucsi_ipc_log);
 		ucsi_ipc_log = NULL;
-		pmic_glink_unregister_client(udev->client);
 	}
 
 	return rc;
@@ -774,12 +802,25 @@ static void ucsi_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct ucsi_dev *udev = dev_get_drvdata(dev);
+	struct pmic_glink_client *client;
 	struct ucsi *ucsi = NULL;
 	int rc;
 
-	rc = pmic_glink_unregister_client(udev->client);
-	if (rc < 0)
-		dev_err(dev, "pmic_glink_unregister_client failed rc=%d\n", rc);
+	atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+	down_write(&udev->client_sem);
+	client = udev->client;
+	udev->client = NULL;
+	up_write(&udev->client_sem);
+
+	complete_all(&udev->read_ack);
+	complete_all(&udev->write_ack);
+	complete_all(&udev->sync_write_ack);
+
+	if (client) {
+		rc = pmic_glink_unregister_client(client);
+		if (rc < 0)
+			dev_err(dev, "pmic_glink_unregister_client failed rc=%d\n", rc);
+	}
 
 	atomic_set(&udev->pending_connectors, 0);
 	cancel_work_sync(&udev->connector_work);

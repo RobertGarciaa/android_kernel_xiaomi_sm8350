@@ -577,14 +577,21 @@ static void fsa4480_remove(struct i2c_client *i2c)
 	if (fsa_priv->use_powersupply) {
 		/* deregister from PMI */
 		power_supply_unreg_notifier(&fsa_priv->nb);
-		if (fsa_priv->iio_ch)
-			iio_channel_release(fsa_priv->iio_ch);
-		power_supply_put(fsa_priv->usb_psy);
 	} else {
 		unregister_ucsi_glink_notifier(&fsa_priv->nb);
 	}
 	cancel_work_sync(&fsa_priv->usbc_analog_work);
 	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+	if (fsa_priv->use_powersupply) {
+		if (fsa_priv->iio_ch) {
+			iio_channel_release(fsa_priv->iio_ch);
+			fsa_priv->iio_ch = NULL;
+		}
+		if (fsa_priv->usb_psy) {
+			power_supply_put(fsa_priv->usb_psy);
+			fsa_priv->usb_psy = NULL;
+		}
+	}
 	pm_relax(fsa_priv->dev);
 	device_init_wakeup(fsa_priv->dev, false);
 	mutex_destroy(&fsa_priv->notification_lock);

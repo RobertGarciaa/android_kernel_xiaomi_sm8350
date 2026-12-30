@@ -1291,6 +1291,7 @@ static int geni_i2c_gsi_request_channel(struct geni_i2c_dev *gi2c)
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
 				    "rx dma req slv chan ret :%d\n", ret);
 			dma_release_channel(gi2c->tx_c);
+			gi2c->tx_c = NULL;
 			return -EIO;
 		}
 	}
@@ -3234,11 +3235,13 @@ static void geni_i2c_remove(struct platform_device *pdev)
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
 				    "%s: clearing tx dma resource\n", __func__);
 			dma_release_channel(gi2c->tx_c);
+			gi2c->tx_c = NULL;
 		}
 		if (gi2c->rx_c) {
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
 				    "%s: clearing rx dma resource\n", __func__);
 			dma_release_channel(gi2c->rx_c);
+			gi2c->rx_c = NULL;
 		}
 	}
 

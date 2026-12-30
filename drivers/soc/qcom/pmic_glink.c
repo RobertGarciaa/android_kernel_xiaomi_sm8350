@@ -373,20 +373,26 @@ EXPORT_SYMBOL(pmic_glink_register_client);
 int pmic_glink_unregister_client(struct pmic_glink_client *client)
 {
 	struct pmic_glink_client *pos, *tmp;
+	struct pmic_glink_dev *pgdev;
 
 	if (!client || !client->pgdev)
 		return -ENODEV;
 
-	mutex_lock(&client->pgdev->client_lock);
-	list_for_each_entry_safe(pos, tmp, &client->pgdev->client_dev_list,
-				node) {
+	pgdev = client->pgdev;
+
+	mutex_lock(&pgdev->client_lock);
+	list_for_each_entry_safe(pos, tmp, &pgdev->client_dev_list, node) {
 		if (pos == client)
 			list_del(&client->node);
 	}
-	idr_remove(&client->pgdev->client_idr, client->id);
-	mutex_unlock(&client->pgdev->client_lock);
+	idr_remove(&pgdev->client_idr, client->id);
+	mutex_unlock(&pgdev->client_lock);
 
-	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
+	/* Ensure any in-flight rx_work callback finishes before freeing client */
+	if (pgdev->rx_wq)
+		flush_work(&pgdev->rx_work);
+
+	pmic_glink_dbg(pgdev, "Unregistered client %s\n", client->name);
 	kfree(client->name);
 	kfree(client);
 	return 0;
@@ -726,16 +732,20 @@ static void pmic_glink_remove(struct platform_device *pdev)
 {
 	struct pmic_glink_dev *pgdev = dev_get_drvdata(&pdev->dev);
 
-	ipc_log_context_destroy(pgdev->ipc_log);
-	pdr_handle_release(pgdev->pdr_handle);
-	qcom_unregister_ssr_notifier(pgdev->subsys_handle, &pgdev->ssr_nb);
+	if (pgdev->pdr_handle)
+		pdr_handle_release(pgdev->pdr_handle);
+	if (pgdev->subsys_handle)
+		qcom_unregister_ssr_notifier(pgdev->subsys_handle, &pgdev->ssr_nb);
+	cancel_work_sync(&pgdev->init_work);
+	of_platform_depopulate(&pdev->dev);
+	pgdev->child_probed = false;
 	device_init_wakeup(pgdev->dev, false);
 	debugfs_remove_recursive(pgdev->debugfs_dir);
 	flush_workqueue(pgdev->rx_wq);
 	destroy_workqueue(pgdev->rx_wq);
+	pgdev->rx_wq = NULL;
 	idr_destroy(&pgdev->client_idr);
-	of_platform_depopulate(&pdev->dev);
-	pgdev->child_probed = false;
+	ipc_log_context_destroy(pgdev->ipc_log);
 	pmic_glink_dev_remove(pgdev);
 }
 

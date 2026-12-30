@@ -343,7 +343,8 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
 	struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
 
 	#ifdef CONFIG_PM
-	if (cd->tp_pm_suspend) {
+	if (READ_ONCE(cd->tp_pm_suspend)) {
+		smp_rmb();
 		ts_info("device in suspend, wait to resume.");
 		ret = wait_for_completion_timeout(&cd->pm_resume_completion, msecs_to_jiffies(300));
 		if (!ret) {

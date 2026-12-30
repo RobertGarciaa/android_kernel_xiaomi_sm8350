@@ -1382,7 +1382,8 @@ static irqreturn_t goodix_ts_threadirq_func(int irq, void *data)
 	}
 
 #ifdef CONFIG_PM
-	if (core_data->tp_pm_suspend) {
+	if (READ_ONCE(core_data->tp_pm_suspend)) {
+		smp_rmb();
 		ts_info("device in suspend, wait to resume");
 		ret = wait_for_completion_timeout(&core_data->pm_resume_completion, msecs_to_jiffies(300));
 		if (!ret) {
@@ -2130,8 +2131,9 @@ static int goodix_ts_pm_suspend(struct device *dev)
 	if (device_may_wakeup(dev) && core_data->gesture_enabled) {
 		enable_irq_wake(core_data->irq);
 	}
-	core_data->tp_pm_suspend = true;
 	reinit_completion(&core_data->pm_resume_completion);
+	smp_wmb();
+	WRITE_ONCE(core_data->tp_pm_suspend, true);
 	return 0;
 }
 /**
@@ -2152,8 +2154,8 @@ static int goodix_ts_pm_resume(struct device *dev)
 	if (device_may_wakeup(dev) && core_data->gesture_enabled) {
 		disable_irq_wake(core_data->irq);
 	}
-	core_data->tp_pm_suspend = false;
-	complete(&core_data->pm_resume_completion);
+	WRITE_ONCE(core_data->tp_pm_suspend, false);
+	complete_all(&core_data->pm_resume_completion);
 	return 0;
 }
 #endif

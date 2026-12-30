@@ -108,16 +108,17 @@ static int battery_chg_fw_write(struct battery_chg_dev *bcdev, void *data,
 {
 	int rc;
 
+	reinit_completion(&bcdev->fw_buf_ack);
 	down_read(&bcdev->state_sem);
-	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
+	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN ||
+	    !bcdev->client) {
 		pr_debug("glink state is down\n");
 		up_read(&bcdev->state_sem);
 		return -ENOTCONN;
 	}
-	up_read(&bcdev->state_sem);
 
-	reinit_completion(&bcdev->fw_buf_ack);
 	rc = pmic_glink_write(bcdev->client, data, len);
+	up_read(&bcdev->state_sem);
 	if (!rc) {
 		rc = wait_for_completion_timeout(&bcdev->fw_buf_ack,
 					msecs_to_jiffies(WLS_FW_WAIT_TIME_MS));
@@ -136,19 +137,6 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 				int len)
 {
 	int rc;
-
-	/*
-	 * When the subsystem goes down, it's better to return the last
-	 * known values until it comes back up. Hence, return 0 so that
-	 * pmic_glink_write() is not attempted until pmic glink is up.
-	 */
-	down_read(&bcdev->state_sem);
-	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
-		pr_debug("glink state is down\n");
-		up_read(&bcdev->state_sem);
-		return 0;
-	}
-	up_read(&bcdev->state_sem);
 
 	if (bcdev->debug_battery_detected && bcdev->block_tx)
 		return 0;
@@ -175,7 +163,27 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 		WRITE_ONCE(bcdev->expected_prop_id, -1);
 	}
 	reinit_completion(&bcdev->ack);
+
+	/*
+	 * When the subsystem goes down, it's better to return the last
+	 * known values until it comes back up. Hence, return 0 so that
+	 * pmic_glink_write() is not attempted until pmic glink is up.
+	 * Hold state_sem across pmic_glink_write() so remove() cannot free
+	 * bcdev->client while a write is in flight.
+	 */
+	down_read(&bcdev->state_sem);
+	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN ||
+	    !bcdev->client) {
+		pr_debug("glink state is down\n");
+		up_read(&bcdev->state_sem);
+		WRITE_ONCE(bcdev->expected_opcode, U32_MAX);
+		WRITE_ONCE(bcdev->expected_prop_id, -1);
+		mutex_unlock(&bcdev->rw_lock);
+		return 0;
+	}
+
 	rc = pmic_glink_write(bcdev->client, data, len);
+	up_read(&bcdev->state_sem);
 	if (!rc) {
 		rc = wait_for_completion_timeout(&bcdev->ack,
 					msecs_to_jiffies(BC_WAIT_TIME_MS));
@@ -272,9 +280,11 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
 	pr_debug("state: %d\n", state);
 
 	down_write(&bcdev->state_sem);
-	atomic_set(&bcdev->state, state);
-	if (state == PMIC_GLINK_STATE_UP && bcdev->initialized)
-		schedule_work(&bcdev->subsys_up_work);
+	if (READ_ONCE(bcdev->initialized)) {
+		atomic_set(&bcdev->state, state);
+		if (state == PMIC_GLINK_STATE_UP)
+			schedule_work(&bcdev->subsys_up_work);
+	}
 	up_write(&bcdev->state_sem);
 }
 
@@ -727,14 +737,11 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
 	pr_debug("owner: %u type: %u opcode: %#x len: %zu\n", hdr->owner,
 		hdr->type, hdr->opcode, len);
 
-	down_read(&bcdev->state_sem);
-	if (!bcdev->initialized) {
+	if (!READ_ONCE(bcdev->initialized)) {
 		pr_debug("Driver initialization failed: Dropping glink callback message: state %d\n",
 			 atomic_read(&bcdev->state));
-		up_read(&bcdev->state_sem);
 		return 0;
 	}
-	up_read(&bcdev->state_sem);
 
 	if (hdr->opcode == BC_NOTIFY_IND)
 		handle_notification(bcdev, data, len);
@@ -2348,7 +2355,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	down_write(&bcdev->state_sem);
 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
-	bcdev->initialized = true;
+	WRITE_ONCE(bcdev->initialized, true);
 	up_write(&bcdev->state_sem);
 
 	bcdev->reboot_notifier.notifier_call = battery_chg_ship_mode;
@@ -2401,13 +2408,22 @@ static int battery_chg_probe(struct platform_device *pdev)
 	dev_err(dev, "battery_chg_probe done\n");
 	return 0;
 error:
-	down_write(&bcdev->state_sem);
-	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
-	bcdev->initialized = false;
-	up_write(&bcdev->state_sem);
+	{
+		struct pmic_glink_client *client;
 
-	complete(&bcdev->ack);
-	pmic_glink_unregister_client(bcdev->client);
+		down_write(&bcdev->state_sem);
+		atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
+		WRITE_ONCE(bcdev->initialized, false);
+		client = bcdev->client;
+		bcdev->client = NULL;
+		up_write(&bcdev->state_sem);
+
+		complete_all(&bcdev->ack);
+		complete_all(&bcdev->fw_buf_ack);
+		complete_all(&bcdev->fw_update_ack);
+		if (client)
+			pmic_glink_unregister_client(client);
+	}
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->fb_notifier_work);
@@ -2425,12 +2441,19 @@ error:
 static void battery_chg_remove(struct platform_device *pdev)
 {
 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
+	struct pmic_glink_client *client;
 	int rc;
 
 	down_write(&bcdev->state_sem);
 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
-	bcdev->initialized = false;
+	WRITE_ONCE(bcdev->initialized, false);
+	client = bcdev->client;
+	bcdev->client = NULL;
 	up_write(&bcdev->state_sem);
+
+	complete_all(&bcdev->ack);
+	complete_all(&bcdev->fw_buf_ack);
+	complete_all(&bcdev->fw_update_ack);
 
 	device_init_wakeup(bcdev->dev, false);
 #if !defined(CONFIG_RENOIR_FOR_BUILD)
@@ -2438,9 +2461,11 @@ static void battery_chg_remove(struct platform_device *pdev)
 #endif
 	debugfs_remove_recursive(bcdev->debugfs_dir);
 	class_unregister(&bcdev->battery_class);
-	rc = pmic_glink_unregister_client(bcdev->client);
-	if (rc < 0) {
-		pr_err("Error unregistering from pmic_glink, rc=%d\n", rc);
+	if (client) {
+		rc = pmic_glink_unregister_client(client);
+		if (rc < 0)
+			pr_err("Error unregistering from pmic_glink, rc=%d\n",
+			       rc);
 	}
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->usb_type_work);
