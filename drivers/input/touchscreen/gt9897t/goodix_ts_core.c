@@ -3153,6 +3153,7 @@ static void goodix_ts_remove(struct platform_device *pdev)
 	if (core_data->init_stage >= CORE_INIT_STAGE2) {
 		hw_ops->irq_enable(core_data, false);
 		mi_disp_unregister_client(&core_data->notifier);
+		power_supply_unreg_notifier(&core_data->charger_notifier);
 		core_module_prob_sate = CORE_MODULE_REMOVED;
 		if (atomic_read(&core_data->ts_esd.esd_on))
 			goodix_ts_esd_off(core_data);

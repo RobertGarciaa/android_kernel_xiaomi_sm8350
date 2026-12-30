@@ -2158,6 +2158,8 @@ int fts_fwupg_init(struct fts_ts_data *ts_data)
 int fts_fwupg_exit(struct fts_ts_data *ts_data)
 {
 	FTS_FUNC_ENTER();
+	if (ts_data)
+		cancel_work_sync(&ts_data->fwupg_work);
 	if (fwupgrade) {
 		if (fwupgrade->fw_from_request) {
 			vfree(fwupgrade->fw);

@@ -34,6 +34,7 @@ struct cma_heap {
 	u32 max_align;
 	bool uncached;
 	bool is_nomap;
+	size_t size;
 };
 
 struct dmabuf_cma_info {
@@ -100,6 +101,13 @@ struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 
 	cma_heap = dma_heap_get_drvdata(heap);
 
+	if (!size || size < len)
+		return ERR_PTR(-EINVAL);
+
+	/* Can never fit; avoid invoking cma_alloc() on impossible requests */
+	if (cma_heap->size && size > cma_heap->size)
+		return ERR_PTR(-ENOMEM);
+
 	info = kzalloc(sizeof(*info), GFP_KERNEL);
 	if (!info)
 		return ERR_PTR(-ENOMEM);
@@ -128,9 +136,12 @@ struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 		}
 		cma_pages = pfn_to_page(PFN_DOWN(info->handle));
 	} else {
-		cma_pages = cma_alloc(cma_heap->cma, nr_pages, align, false);
-		if (!cma_pages)
+		cma_pages = cma_alloc(cma_heap->cma, nr_pages, align, true);
+		if (!cma_pages) {
+			pr_warn_ratelimited("%s: CMA allocation of %zu bytes failed\n",
+					    dma_heap_get_name(heap), size);
 			goto free_info;
+		}
 
 		if (PageHighMem(cma_pages)) {
 			unsigned long nr_clear_pages = nr_pages;
@@ -221,6 +232,7 @@ static int __add_cma_heap(struct platform_heap *heap_data, void *data)
 	if (heap_data->max_align)
 		cma_heap->max_align = heap_data->max_align;
 	cma_heap->uncached = heap_data->is_uncached;
+	cma_heap->size = heap_data->size;
 
 	exp_info.name = heap_data->name;
 	exp_info.ops = &cma_heap_ops;

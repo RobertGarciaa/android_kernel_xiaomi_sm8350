@@ -2056,7 +2056,7 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 	if (!hwsched->ctxt_bad)
 		return -ENOMEM;
 
-	hwsched->worker = kthread_create_worker(0, "kgsl_hwsched");
+	hwsched->worker = kthread_run_worker(0, "kgsl_hwsched");
 	if (IS_ERR(hwsched->worker)) {
 		kfree(hwsched->ctxt_bad);
 		return PTR_ERR(hwsched->worker);

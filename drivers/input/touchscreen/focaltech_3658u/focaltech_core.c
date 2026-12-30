@@ -2366,9 +2366,6 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 
 	power_supply_unreg_notifier(&ts_data->power_supply_notifier);
 
-	if (ts_data->ts_workqueue)
-		destroy_workqueue(ts_data->ts_workqueue);
-
 #if defined(CONFIG_DRM)
 	if (mi_disp_unregister_client(&ts_data->fb_notif))
 		FTS_ERROR("[DRM]Error occurred while unregistering fb_notifier.\n");
@@ -2378,6 +2375,9 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
 	unregister_early_suspend(&ts_data->early_suspend);
 #endif
+
+	if (ts_data->ts_workqueue)
+		destroy_workqueue(ts_data->ts_workqueue);
 
 	if (gpio_is_valid(ts_data->pdata->reset_gpio))
 		gpio_free(ts_data->pdata->reset_gpio);

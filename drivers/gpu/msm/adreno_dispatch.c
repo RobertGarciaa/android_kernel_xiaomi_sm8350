@@ -2804,7 +2804,7 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 	if (ret)
 		return ret;
 
-	dispatcher->worker = kthread_create_worker(0, "kgsl_dispatcher");
+	dispatcher->worker = kthread_run_worker(0, "kgsl_dispatcher");
 	if (IS_ERR(dispatcher->worker)) {
 		kobject_put(&dispatcher->kobj);
 		return PTR_ERR(dispatcher->worker);
