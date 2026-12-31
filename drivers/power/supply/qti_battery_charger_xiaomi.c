@@ -40,35 +40,37 @@ static const char *const power_supply_usbc_text[] = {
 	(u32)((((u32)(x)&0xff000000) >> 24) | (((u32)(x)&0x00ff0000) >> 8) |   \
 	      (((u32)(x)&0x0000ff00) << 8) | (((u32)(x)&0x000000ff) << 24))
 
-static int StringToHex(const char *str, unsigned char *out,
-		       unsigned int outmax, unsigned int *outlen)
+static int xm_parse_vdm_hex(const char *str, u8 *out, size_t max_bytes)
 {
-	const char *p = str;
-	char high = 0, low = 0;
-	unsigned int tmplen = strlen(p), cnt = 0;
+	size_t len = strlen(str);
+	size_t idx = 0;
+	int hi, lo;
 
-	while (cnt < (tmplen / 2) && cnt < outmax) {
-		high = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ?
-			       *p - 48 - 7 :
-			       *p - 48;
-		low = (*(++p) > '9' && ((*p <= 'F') || (*p <= 'f'))) ?
-			      *(p)-48 - 7 :
-			      *(p)-48;
-		out[cnt] = ((high & 0x0f) << 4 | (low & 0x0f));
-		p++;
-		cnt++;
-	}
-	if ((tmplen % 2 != 0) && cnt < outmax) {
-		out[cnt] = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ?
-				   *p - 48 - 7 :
-				   *p - 48;
-		cnt++;
+	if (!len || !strncasecmp(str, "null", 4))
+		return 0;
+
+	while (len >= 2) {
+		if (idx >= max_bytes)
+			return -EINVAL;
+		hi = hex_to_bin(str[0]);
+		lo = hex_to_bin(str[1]);
+		if (hi < 0 || lo < 0)
+			return -EINVAL;
+		out[idx++] = (hi << 4) | lo;
+		str += 2;
+		len -= 2;
 	}
 
-	if (outlen != NULL)
-		*outlen = cnt;
+	if (len == 1) {
+		if (idx >= max_bytes)
+			return -EINVAL;
+		lo = hex_to_bin(str[0]);
+		if (lo < 0)
+			return -EINVAL;
+		out[idx++] = lo;
+	}
 
-	return cnt;
+	return 0;
 }
 
 static int write_ss_auth_prop_id(struct battery_chg_dev *bcdev,
@@ -367,20 +369,27 @@ static ssize_t verify_digest_store(const struct class *c,
 	struct battery_chg_dev *bcdev =
 		container_of(c, struct battery_chg_dev, battery_class);
 	u8 random[BATTERY_DIGEST_LEN] = { 0 };
-	char kbuf[2 * BATTERY_DIGEST_LEN + 1] = { 0 };
-	unsigned int i = 0;
-	size_t copy_len;
+	const char *p = buf;
+	size_t len;
 	int rc;
 
 	if (!count)
 		return -EINVAL;
 
-	copy_len = min_t(size_t, count, sizeof(kbuf) - 1);
-	memcpy(kbuf, buf, copy_len);
-	kbuf[copy_len] = '\0';
-	strim(kbuf);
+	len = strnlen(buf, count);
+	while (len && (*p == ' ' || *p == '\t')) {
+		p++;
+		len--;
+	}
+	while (len && (p[len - 1] == '\n' || p[len - 1] == '\r' ||
+		       p[len - 1] == ' ' || p[len - 1] == '\t'))
+		len--;
+	if (!len || (len % 2) != 0 || len / 2 > sizeof(random))
+		return -EINVAL;
 
-	StringToHex(kbuf, random, sizeof(random), &i);
+	if (hex2bin(random, p, len / 2))
+		return -EINVAL;
+
 	pr_debug("verify_digest_store %s: %*phN\n",
 		 bcdev->support_2s_charging ? "2s" : "1s",
 		 (int)sizeof(random), random);
@@ -408,6 +417,7 @@ static ssize_t verify_digest_show(const struct class *c, const struct class_attr
 	if (rc < 0)
 		return rc;
 
+	buf[0] = '\0';
 	for (i = 0; i < BATTERY_DIGEST_LEN; i++) {
 		memset(digest_buf, 0, sizeof(digest_buf));
 		snprintf(digest_buf, sizeof(digest_buf) - 1, "%02x",
@@ -416,8 +426,8 @@ static ssize_t verify_digest_show(const struct class *c, const struct class_attr
 	}
 	len = strlen(buf);
 	buf[len] = '\0';
-	pr_err("verify_digest_show :%s \n", buf);
-	return strlen(buf) + 1;
+	pr_debug("verify_digest_show :%s\n", buf);
+	return len;
 }
 static CLASS_ATTR_RW(verify_digest);
 
@@ -2159,8 +2169,8 @@ static void usbpd_sha256_bitswap32(unsigned int *array, int len)
 	}
 }
 
-static void usbpd_request_vdm_cmd(struct battery_chg_dev *bcdev,
-				  enum uvdm_state cmd, unsigned int *data)
+static int usbpd_request_vdm_cmd(struct battery_chg_dev *bcdev,
+				 enum uvdm_state cmd, unsigned int *data)
 {
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
 	u32 prop_id, val = 0;
@@ -2218,6 +2228,8 @@ static void usbpd_request_vdm_cmd(struct battery_chg_dev *bcdev,
 					   prop_id, data);
 	} else
 		rc = write_property_id(bcdev, pst, prop_id, val);
+
+	return rc;
 }
 
 static ssize_t request_vdm_cmd_store(const struct class *c,
@@ -2226,21 +2238,25 @@ static ssize_t request_vdm_cmd_store(const struct class *c,
 {
 	struct battery_chg_dev *bcdev =
 		container_of(c, struct battery_chg_dev, battery_class);
-	int cmd = 0, ret;
-	char buffer[64] = { 0 };
+	int cmd = 0, parsed, rc;
+	char cmd_buf[68] = { 0 };
 	u32 data[8] = { 0 };
-	unsigned int ccount = 0;
 
-	ret = sscanf(buf, "%d,%63s", &cmd, buffer);
-	if (ret < 1)
+	parsed = sscanf(buf, "%d,%67s", &cmd, cmd_buf);
+	if (parsed < 1)
 		return -EINVAL;
 
-	pr_info("%s:cmd:%d, buffer:%s\n", __func__, cmd, buffer);
+	pr_info("%s:cmd:%d, buffer:%s\n", __func__, cmd, cmd_buf);
 
-	if (ret >= 2)
-		StringToHex(buffer, (unsigned char *)data, sizeof(data),
-			    &ccount);
-	usbpd_request_vdm_cmd(bcdev, cmd, data);
+	if (parsed == 2) {
+		rc = xm_parse_vdm_hex(cmd_buf, (u8 *)data, sizeof(data));
+		if (rc < 0)
+			return rc;
+	}
+	rc = usbpd_request_vdm_cmd(bcdev, cmd, data);
+	if (rc < 0)
+		return rc;
+
 	return count;
 }
 

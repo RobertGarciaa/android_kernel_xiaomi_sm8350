@@ -330,8 +330,9 @@ int update_palm_sensor_value(int value)
 		pr_info("%s value:%d\n", __func__, value);
 		touch_pdata->palm_value = value;
 		touch_pdata->palm_changed = true;
-		sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,
-		     "palm_sensor");
+		if (xiaomi_touch_dev.dev)
+			sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,
+				     "palm_sensor");
 	}
 
 	mutex_unlock(&xiaomi_touch_dev.palm_mutex);
@@ -385,8 +386,9 @@ int update_prox_sensor_value(int value)
 		pr_info("%s value:%d\n", __func__, value);
 		touch_pdata->prox_value = value;
 		touch_pdata->prox_changed = true;
-		sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,
-		     "prox_sensor");
+		if (xiaomi_touch_dev.dev)
+			sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,
+				     "prox_sensor");
 	}
 
 	mutex_unlock(&xiaomi_touch_dev.prox_mutex);
@@ -527,6 +529,9 @@ EXPORT_SYMBOL_GPL(copy_touch_rawdata);
 
 int update_touch_rawdata(void)
 {
+	if (!xiaomi_touch_dev.dev)
+		return -ENODEV;
+
 	sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,  "update_rawdata");
 
 	return 0;
@@ -667,7 +672,8 @@ struct device_attribute *attr, const char *buf, size_t count)
 	memcpy(touch_data->thp_cmd_buf, input, sizeof(int) * para_cnt);
 	touch_data->thp_cmd_size = para_cnt;
 	mutex_unlock(&xiaomi_touch_dev.mutex);
-	sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL, "touch_thp_cmd");
+	if (xiaomi_touch_device && xiaomi_touch_device->dev)
+		sysfs_notify(&xiaomi_touch_device->dev->kobj, NULL, "touch_thp_cmd");
 
 	return count;
 }
@@ -951,6 +957,9 @@ struct device_attribute *attr, char *buf)
 
 int update_clicktouch_raw(void)
 {
+	if (!xiaomi_touch_dev.dev)
+		return -ENODEV;
+
 	sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,  "clicktouch_raw");
 
 	return 0;
@@ -959,7 +968,7 @@ EXPORT_SYMBOL_GPL(update_clicktouch_raw);
 
 int xiaomi_touch_set_suspend_state(int state)
 {
-	if (!touch_pdata) {
+	if (!touch_pdata || !xiaomi_touch_dev.dev) {
 		return -ENODEV;
 	}
 	touch_pdata->suspend_state = state;
@@ -995,8 +1004,9 @@ int update_fod_press_status(int value)
 	if (value != touch_pdata->fod_press_status_value) {
 		pr_info("%s: value:%d\n", __func__, value);
 		touch_pdata->fod_press_status_value = value;
-		sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,
-			     "fod_press_status");
+		if (xiaomi_touch_dev.dev)
+			sysfs_notify(&xiaomi_touch_dev.dev->kobj, NULL,
+				     "fod_press_status");
 	}
 
 	mutex_unlock(&xiaomi_touch_dev.fod_press_status_mutex);
@@ -1313,6 +1323,7 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 	return ret;
 
 sys_group_err:
+	touch_pdata = NULL;
 	if (pdata->touch_data[0]) {
 		kfree(pdata->touch_data[0]);
 		pdata->touch_data[0] = NULL;
@@ -1327,10 +1338,12 @@ sys_group_err:
 	}
 data_mem_err:
 	device_destroy(xiaomi_touch_dev.class, 'T');
+	xiaomi_touch_dev.dev = NULL;
 device_create_err:
 	class_destroy(xiaomi_touch_dev.class);
 	xiaomi_touch_dev.class = NULL;
 class_create_err:
+	xiaomi_touch_device = NULL;
 	misc_deregister(&xiaomi_touch_dev.misc_dev);
 parse_dt_err:
 	if (pdata->raw_data) {
@@ -1349,7 +1362,13 @@ parse_dt_err:
 
 static void xiaomi_touch_remove(struct platform_device *pdev)
 {
+	struct xiaomi_touch_pdata *pdata;
 	int i;
+
+	if (touch_pdata && touch_pdata->last_touch_events_proc != NULL) {
+		proc_remove(touch_pdata->last_touch_events_proc);
+		touch_pdata->last_touch_events_proc = NULL;
+	}
 
 	if (xiaomi_touch_dev.dev)
 		sysfs_remove_group(&xiaomi_touch_dev.dev->kobj, &xiaomi_touch_dev.attrs);
@@ -1358,40 +1377,48 @@ static void xiaomi_touch_remove(struct platform_device *pdev)
 		class_destroy(xiaomi_touch_dev.class);
 		xiaomi_touch_dev.class = NULL;
 	}
+
+	mutex_lock(&xiaomi_touch_dev.mutex);
+	mutex_lock(&xiaomi_touch_dev.palm_mutex);
+	mutex_lock(&xiaomi_touch_dev.prox_mutex);
+	mutex_lock(&xiaomi_touch_dev.fod_press_status_mutex);
+	pdata = touch_pdata;
+	touch_pdata = NULL;
 	xiaomi_touch_dev.dev = NULL;
+	xiaomi_touch_device = NULL;
+	mutex_unlock(&xiaomi_touch_dev.fod_press_status_mutex);
+	mutex_unlock(&xiaomi_touch_dev.prox_mutex);
+	mutex_unlock(&xiaomi_touch_dev.palm_mutex);
+	mutex_unlock(&xiaomi_touch_dev.mutex);
+
 	misc_deregister(&xiaomi_touch_dev.misc_dev);
-	if (!touch_pdata)
+	if (!pdata)
 		return;
-	if (touch_pdata->raw_data) {
-		kfree(touch_pdata->raw_data);
-		touch_pdata->raw_data = NULL;
+	if (pdata->raw_data) {
+		kfree(pdata->raw_data);
+		pdata->raw_data = NULL;
 	}
 
 	for (i = 0; i < RAW_BUF_NUM; i++) {
-		if (touch_pdata->raw_buf[i]) {
-			kfree(touch_pdata->raw_buf[i]);
-			touch_pdata->raw_buf[i] = NULL;
+		if (pdata->raw_buf[i]) {
+			kfree(pdata->raw_buf[i]);
+			pdata->raw_buf[i] = NULL;
 		}
 	}
 
-	if (touch_pdata->last_touch_events) {
-		kfree(touch_pdata->last_touch_events);
-		touch_pdata->last_touch_events = NULL;
-	}
-	if (touch_pdata->last_touch_events_proc != NULL) {
-		remove_proc_entry("last_touch_events", NULL);
-		touch_pdata->last_touch_events_proc = NULL;
+	if (pdata->last_touch_events) {
+		kfree(pdata->last_touch_events);
+		pdata->last_touch_events = NULL;
 	}
 
-	if (touch_pdata->touch_data[0]) {
-		kfree(touch_pdata->touch_data[0]);
-		touch_pdata->touch_data[0] = NULL;
+	if (pdata->touch_data[0]) {
+		kfree(pdata->touch_data[0]);
+		pdata->touch_data[0] = NULL;
 	}
-	if (touch_pdata->touch_data[1]) {
-		kfree(touch_pdata->touch_data[1]);
-		touch_pdata->touch_data[1] = NULL;
+	if (pdata->touch_data[1]) {
+		kfree(pdata->touch_data[1]);
+		pdata->touch_data[1] = NULL;
 	}
-	touch_pdata = NULL;
 }
 
 static struct platform_driver xiaomi_touch_device_driver = {

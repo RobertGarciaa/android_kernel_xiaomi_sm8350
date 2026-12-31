@@ -842,12 +842,15 @@ static ssize_t power_cfg_set(struct device *dev,
 
 	mutex_lock(&fpc1020->lock);
 
-	if (!strncmp(buf, "1V8", strlen("1V8")))
+	if (fpc1020->prepared || !IS_ERR_OR_NULL(vreg)) {
+		rc = -EBUSY;
+	} else if (!strncmp(buf, "1V8", strlen("1V8"))) {
 		power_cfg = 0;
-	else if (!strncmp(buf, "3V3", strlen("3V3")))
+	} else if (!strncmp(buf, "3V3", strlen("3V3"))) {
 		power_cfg = 1;
-	else
+	} else {
 		rc = -EINVAL;
+	}
 
 	mutex_unlock(&fpc1020->lock);
 
@@ -1103,6 +1106,7 @@ static void fpc1020_remove(struct platform_device *pdev)
 	mi_disp_unregister_client(&fpc1020->notifier);
 #endif
 	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
+	(void)device_prepare(fpc1020, false);
 	(void)request_vreg_gpio(fpc1020, false);
 	if (!IS_ERR_OR_NULL(vreg)) {
 		if (regulator_is_enabled(vreg))
