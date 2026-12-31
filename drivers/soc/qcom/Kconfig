@@ -382,6 +382,18 @@ config QCOM_SECURE_BUFFER
 	  use this memory and no unauthorized access is made to the
 	  buffer.
 
+config QCOM_SMCINVOKE
+	bool "Secure QSEE object based IPC support"
+	depends on QCOM_SCM && QTEE_SHM_BRIDGE
+	depends on QCOM_MEM_BUF_DEV=y
+	depends on QSEECOM=y || QSEECOM_PROXY=y
+	help
+	  Enable the SMCInvoke driver (/dev/smcinvoke), which supports
+	  capability based secure communication between QSEE and HLOS
+	  userspace. The stock Widevine (liboemcrypto), QTEE connector and
+	  ssgtzd binaries load and talk to their trusted applications
+	  through it.
+
 config QCOM_WDT_CORE
 	tristate "Qualcomm Technologies, Inc. Watchdog Support"
 	depends on ARCH_QCOM
