@@ -39,6 +39,7 @@ struct memshare_driver {
 	struct device *dev;
 	struct mutex mem_share;
 	struct work_struct memshare_init_work;
+	void *ssr_handle;
 };
 
 struct memshare_child {
@@ -50,6 +51,7 @@ struct memshare_child {
 	struct kobject *client_kobject;
 	struct kobject kobject_member;
 	const char *client_name;
+	bool has_reserved_mem;
 };
 
 static struct memshare_driver *memsh_drv;
@@ -950,6 +952,7 @@ static int memshare_child_probe(struct platform_device *pdev)
 				rc);
 			return rc;
 		}
+		drv->has_reserved_mem = true;
 		dev_info(&pdev->dev, "memshare: Memory allocation from shared DMA pool\n");
 	} else {
 		dev_info(&pdev->dev, "memshare: Continuing with allocation from CMA\n");
@@ -1066,28 +1069,85 @@ static int memshare_probe(struct platform_device *pdev)
 	INIT_WORK(&drv->memshare_init_work, memshare_init_worker);
 	schedule_work(&drv->memshare_init_work);
 
-	qcom_register_ssr_notifier("mpss", &nb);
+	drv->ssr_handle = qcom_register_ssr_notifier("mpss", &nb);
+	if (IS_ERR(drv->ssr_handle)) {
+		dev_err(memsh_drv->dev,
+			"memshare: Failed to register mpss SSR notifier: %ld\n",
+			PTR_ERR(drv->ssr_handle));
+		drv->ssr_handle = NULL;
+	}
 	dev_dbg(memsh_drv->dev, "memshare: Memshare inited\n");
 
 	return 0;
 }
 
+static void memshare_child_remove(struct platform_device *pdev)
+{
+	struct memshare_child *child_node = platform_get_drvdata(pdev);
+	int i;
+
+	if (!child_node)
+		return;
+
+	if (memsh_drv) {
+		mutex_lock(&memsh_drv->mem_share);
+		for (i = 0; i < num_clients; i++) {
+			if (memsh_child[i] != child_node)
+				continue;
+
+			if (child_node->client_kobject) {
+				sysfs_remove_group(child_node->client_kobject,
+						   &child_node->client_attr_grp);
+				kobject_put(child_node->client_kobject);
+				child_node->client_kobject = NULL;
+			}
+			if (memblock[i].subdev && !IS_ERR(memblock[i].subdev)) {
+				root_device_unregister(memblock[i].subdev);
+				memblock[i].subdev = NULL;
+			}
+			if (memblock[i].allotted && memblock[i].virtual_addr) {
+				uint32_t free_size = memblock[i].size;
+
+				if (memblock[i].hyp_mapping)
+					shared_hyp_unmapping(i);
+				if (memblock[i].guard_band)
+					free_size += MEMSHARE_GUARD_BYTES;
+				dma_free_attrs(child_node->dev, free_size,
+					       memblock[i].virtual_addr,
+					       memblock[i].phy_addr, attrs);
+				free_client(i);
+			}
+			memsh_child[i] = NULL;
+			break;
+		}
+		mutex_unlock(&memsh_drv->mem_share);
+	}
+
+	if (child_node->has_reserved_mem) {
+		of_reserved_mem_device_release(&pdev->dev);
+		child_node->has_reserved_mem = false;
+	}
+}
+
 static void memshare_remove(struct platform_device *pdev)
 {
 	int i;
-	struct memshare_child *child_node;
+
+	if (of_device_is_compatible(pdev->dev.of_node,
+				    "qcom,memshare-peripheral")) {
+		memshare_child_remove(pdev);
+		return;
+	}
 
 	if (!memsh_drv)
-		return ;
+		return;
 
-	for (i = 0; i < num_clients; i++) {
-		child_node = memsh_child[i];
-		if (child_node && child_node->client_kobject) {
-			sysfs_remove_group(child_node->client_kobject,
-					&child_node->client_attr_grp);
-			kobject_put(child_node->client_kobject);
-		}
+	if (!IS_ERR_OR_NULL(memsh_drv->ssr_handle)) {
+		qcom_unregister_ssr_notifier(memsh_drv->ssr_handle, &nb);
+		memsh_drv->ssr_handle = NULL;
 	}
+
+	cancel_work_sync(&memsh_drv->memshare_init_work);
 
 	if (mem_share_svc_handle) {
 		qmi_handle_release(mem_share_svc_handle);
@@ -1095,12 +1155,18 @@ static void memshare_remove(struct platform_device *pdev)
 		mem_share_svc_handle = NULL;
 	}
 
+	of_platform_depopulate(&pdev->dev);
+
 	for (i = 0; i < MAX_CLIENTS; i++) {
 		if (!memblock[i].subdev || IS_ERR(memblock[i].subdev))
 			continue;
 
 		root_device_unregister(memblock[i].subdev);
+		memblock[i].subdev = NULL;
 	}
+
+	num_clients = 0;
+	memsh_drv = NULL;
 }
 
 static const struct of_device_id memshare_match_table[] = {

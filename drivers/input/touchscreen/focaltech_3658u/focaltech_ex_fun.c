@@ -92,8 +92,8 @@ static ssize_t fts_debug_write(
 	struct fts_ts_data *ts_data = fts_data;
 	struct ftxxxx_proc *proc = &ts_data->proc;
 
-	if (buflen <= 1) {
-		FTS_ERROR("apk proc wirte count(%d) fail", buflen);
+	if (buflen <= 1 || count > 65536) {
+		FTS_ERROR("apk proc wirte count(%zu) fail", count);
 		return -EINVAL;
 	}
 
@@ -133,6 +133,11 @@ static ssize_t fts_debug_write(
 		break;
 
 	case PROC_WRITE_REGISTER:
+		if (buflen < 3) {
+			FTS_ERROR("PROC_WRITE_REGISTER short count(%d)", buflen);
+			ret = -EINVAL;
+			goto proc_write_err;
+		}
 		ret = fts_write_reg(writebuf[1], writebuf[2]);
 		if (ret < 0) {
 			FTS_ERROR("PROC_WRITE_REGISTER write error");
@@ -163,11 +168,17 @@ static ssize_t fts_debug_write(
 		break;
 
 	case PROC_HW_RESET:
-		snprintf(tmp, PROC_BUF_SIZE, "%s", writebuf + 1);
-		tmp[buflen - 1] = '\0';
-		if (strncmp(tmp, "focal_driver", 12) == 0) {
-			FTS_INFO("APK execute HW Reset");
-			fts_reset_proc(0);
+		if (buflen < PROC_BUF_SIZE) {
+			memcpy(tmp, writebuf + 1, buflen - 1);
+			tmp[buflen - 1] = '\0';
+			if (strncmp(tmp, "focal_driver", 12) == 0) {
+				FTS_INFO("APK execute HW Reset");
+				fts_reset_proc(0);
+			}
+		} else {
+			FTS_ERROR("PROC_HW_RESET count(%d) too large", buflen);
+			ret = -EINVAL;
+			goto proc_write_err;
 		}
 		break;
 
@@ -212,8 +223,8 @@ static ssize_t fts_debug_read(
 	struct fts_ts_data *ts_data = fts_data;
 	struct ftxxxx_proc *proc = &ts_data->proc;
 
-	if (buflen <= 0) {
-		FTS_ERROR("apk proc read count(%d) fail", buflen);
+	if (buflen <= 0 || count > 65536) {
+		FTS_ERROR("apk proc read count(%zu) fail", count);
 		return -EINVAL;
 	}
 

@@ -2225,7 +2225,7 @@ static ssize_t tp_selftest_read(struct file *file, char __user *buf, size_t coun
 
 ssize_t tp_selftest_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
-	char tmp[6];
+	char tmp[6] = { 0 };
 	int ret;
 	struct fts_test *tdata = fts_ftest;
 	struct fts_ts_data *ts_data = fts_data;
@@ -2239,7 +2239,7 @@ ssize_t tp_selftest_write(struct file *file, const char __user *buf, size_t coun
 
 	input_dev = ts_data->input_dev;
 
-	if (!tdata || !tdata->func || count > sizeof(tmp)) {
+	if (!tdata || !tdata->func || !count || count >= sizeof(tmp)) {
 		ret = -EINVAL;
 		goto out;
 	}

@@ -863,6 +863,7 @@ static void goodix_ts_proc_exit(struct goodix_ts_core *core_data)
 	proc_remove(core_data->tp_lockdown_info_proc);
 	proc_remove(core_data->tp_fw_version_proc);
 	proc_remove(core_data->tp_selftest_proc);
+	remove_proc_subtree("goodix_ts", NULL);
 }
 
 static void goodix_ts_wq_exit(struct goodix_ts_core *core_data)
@@ -2868,7 +2869,10 @@ static ssize_t goodix_selftest_write(struct file *file, const char __user *buf,
 	struct goodix_fw_version chip_ver;
 	struct goodix_ts_hw_ops *hw_ops;
 	int retval = 0;
-	char tmp[6];
+	char tmp[6] = { 0 };
+
+	if (!count || count >= sizeof(tmp))
+		return -EINVAL;
 
 	if (copy_from_user(tmp, buf, count)) {
 		retval = -EFAULT;
@@ -2946,9 +2950,13 @@ static ssize_t tpdbg_write(struct file *file, const char __user *buf,
 {
 	struct goodix_ts_core *core_data = file->private_data;
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
-	char *cmd = kzalloc(size + 1, GFP_KERNEL);
+	char *cmd;
 	int ret = size;
 
+	if (!size || size > 64)
+		return -EINVAL;
+
+	cmd = kzalloc(size + 1, GFP_KERNEL);
 	if (!cmd)
 		return -ENOMEM;
 
@@ -3146,7 +3154,7 @@ static void goodix_ts_remove(struct platform_device *pdev)
 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
 
 	if (goodix_unregister_all_module())
-		return;
+		ts_err("failed unregistering external modules, continuing teardown");
 
 	goodix_ts_unregister_notifier(&core_data->ts_notifier);
 

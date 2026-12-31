@@ -1674,15 +1674,20 @@ static ssize_t tpdbg_read(struct file *file, char __user *buf, size_t size, loff
 static ssize_t tpdbg_write(struct file *file, const char __user *buf, size_t size, loff_t *ppos)
 {
 	struct fts_ts_data *ts_data = file->private_data;
-	char *cmd = kzalloc(size, GFP_KERNEL);
+	char *cmd;
 	int ret = size;
 
+	if (!size || size > 64)
+		return -EINVAL;
+
+	cmd = kzalloc(size + 1, GFP_KERNEL);
 	if (!cmd)
 		return -ENOMEM;
 	if (copy_from_user(cmd, buf, size)) {
 		ret = -EFAULT;
 		goto out;
 	}
+	cmd[size] = '\0';
 
 	if (!strncmp(cmd, "irq-disable", 11))
 		fts_irq_disable();
