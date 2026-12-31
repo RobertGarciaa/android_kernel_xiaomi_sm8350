@@ -25,7 +25,7 @@ struct dsp_loader_data {
 	const char *name;
 	/* DT property naming the PIL node's qcom,firmware-name, if any */
 	const char *fw_prop;
-	/* also provide the 5.4 sensors_ssc "ssr" file (write 1: restart) */
+	/* also provide the 5.4 "ssr" file (write 1: restart) */
 	bool ssr;
 };
 
@@ -180,6 +180,7 @@ static void dsp_loader_remove(struct platform_device *pdev)
 
 static const struct dsp_loader_data adsp_loader_data = {
 	.name = "adsp",
+	.ssr = true,
 };
 
 /* qcom,proc-img-to-load = "cdsp" */
