@@ -1869,10 +1869,41 @@
 
 		/* DLL HSR settings. Refer go/hsr - <Target> DLL settings */
 		qcom,dll-hsr-list = <0x0007642c 0x0 0x10 0x2C010800 0x80040868>;
+		/* the same DLL_CONFIG and DDR_CONFIG for the upstream sdhci-msm */
+		qcom,dll-config = <0x0007642c>;
+		qcom,ddr-config = <0x80040868>;
 
 		qcom,devfreq,freq-table = <50000000 202000000>;
 
+		operating-points-v2 = <&sdhc2_opp_table>;
+
 		status = "disabled";
+
+		/* sdhci-msm votes the paths above only through the OPPs */
+		sdhc2_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			/* 25 MB/s */
+			opp-50000000 {
+				opp-hz = /bits/ 64 <50000000>;
+				opp-avg-kBps = <50000 30000>;
+				opp-peak-kBps = <590000 1590000>;
+			};
+
+			/* 50 MB/s */
+			opp-100000000 {
+				opp-hz = /bits/ 64 <100000000>;
+				opp-avg-kBps = <80000 40000>;
+				opp-peak-kBps = <590000 1590000>;
+			};
+
+			/* 200 MB/s */
+			opp-202000000 {
+				opp-hz = /bits/ 64 <202000000>;
+				opp-avg-kBps = <261438 300000>;
+				opp-peak-kBps = <2060000 6440000>;
+			};
+		};
 
 		qos0 {
 			mask = <0x0f>;
