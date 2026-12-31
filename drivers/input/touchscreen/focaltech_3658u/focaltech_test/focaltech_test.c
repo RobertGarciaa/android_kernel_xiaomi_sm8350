@@ -2210,22 +2210,17 @@ static int tp_selftest_open(struct inode *inode, struct file *file)
 
 static ssize_t tp_selftest_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
 {
-	char tmp[5];
+	char tmp[16];
 	int cnt;
 
-	if (*pos != 0)
-		return 0;
-
-	cnt = snprintf(tmp, sizeof(tp_selftest_result), "%d\n", tp_selftest_result);
-	if (copy_to_user(buf, tmp, strlen(tmp)))
-		return -EFAULT;
-	*pos += cnt;
-	return cnt;
+	cnt = scnprintf(tmp, sizeof(tmp), "%d\n", tp_selftest_result);
+	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
 }
 
 ssize_t tp_selftest_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
-	char tmp[6] = { 0 };
+	char tmp[16] = { 0 };
+	char *cmd;
 	int ret;
 	struct fts_test *tdata = fts_ftest;
 	struct fts_ts_data *ts_data = fts_data;
@@ -2248,6 +2243,7 @@ ssize_t tp_selftest_write(struct file *file, const char __user *buf, size_t coun
 		ret = -EFAULT;
 		goto out;
 	}
+	cmd = strim(tmp);
 
 	mutex_lock(&input_dev->mutex);
 	fts_irq_disable();
@@ -2258,11 +2254,11 @@ ssize_t tp_selftest_write(struct file *file, const char __user *buf, size_t coun
 		goto test_err;
 	}
 
-	if (!strncmp(tmp, "short", 5) && tdata->func->short_test)
+	if (!strcmp(cmd, "short") && tdata->func->short_test)
 		tp_selftest_result = tdata->func->short_test();
-	else if (!strncmp(tmp, "open", 4) && tdata->func->open_test)
+	else if (!strcmp(cmd, "open") && tdata->func->open_test)
 		tp_selftest_result = tdata->func->open_test();
-	else if (!strncmp(tmp, "i2c", 3))
+	else if (!strcmp(cmd, "i2c"))
 		tp_selftest_result = fts_spi_test();
 
 	ret = tp_selftest_result;

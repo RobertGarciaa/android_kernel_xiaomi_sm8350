@@ -401,7 +401,8 @@ static void handle_alloc_generic_req(struct qmi_handle *handle,
 	}
 
 	for (i = 0; i < num_clients; i++) {
-		if (memsh_child[i]->client_id == alloc_req->client_id) {
+		if (memsh_child[i] &&
+		    memsh_child[i]->client_id == alloc_req->client_id) {
 			client_node = memsh_child[i];
 			dev_dbg(memsh_drv->dev,
 				"memshare_alloc: found client with client_id: %d, index: %d\n",
@@ -523,7 +524,8 @@ static void handle_free_generic_req(struct qmi_handle *handle,
 	}
 
 	for (i = 0; i < num_clients; i++) {
-		if (memsh_child[i]->client_id == free_req->client_id) {
+		if (memsh_child[i] &&
+		    memsh_child[i]->client_id == free_req->client_id) {
 			client_node = memsh_child[i];
 			dev_info(memsh_drv->dev,
 				"memshare_free: found client with client_id: %d, index: %d\n",
@@ -646,7 +648,8 @@ static void handle_query_size_req(struct qmi_handle *handle,
 	}
 
 	for (i = 0; i < num_clients; i++) {
-		if (memsh_child[i]->client_id == query_req->client_id) {
+		if (memsh_child[i] &&
+		    memsh_child[i]->client_id == query_req->client_id) {
 			client_node = memsh_child[i];
 			dev_dbg(memsh_drv->dev,
 				"memshare_query: found client with client_id: %d, index: %d\n",
@@ -1000,7 +1003,8 @@ static int memshare_child_probe(struct platform_device *pdev)
 			if (!drv->client_kobject) {
 				dev_err(memsh_drv->dev,
 						"memshare: failed to create kobject\n");
-				return -ENOMEM;
+				rc = -ENOMEM;
+				goto err_cleanup;
 			}
 
 			rc = sysfs_create_group(drv->client_kobject, &memshare_attribute_group);
@@ -1008,7 +1012,9 @@ static int memshare_child_probe(struct platform_device *pdev)
 				dev_err(memsh_drv->dev,
 					"memshare: failed to created attribute, rc: %d\n", rc);
 				kobject_put(drv->client_kobject);
-				return -ENOMEM;
+				drv->client_kobject = NULL;
+				rc = -ENOMEM;
+				goto err_cleanup;
 			}
 
 			if (!of_property_read_u32(pdev->dev.of_node,
@@ -1030,6 +1036,29 @@ static int memshare_child_probe(struct platform_device *pdev)
 	num_clients++;
 
 	return 0;
+
+err_cleanup:
+	if (memblock[num_clients].allotted && memblock[num_clients].virtual_addr) {
+		uint32_t free_size = memblock[num_clients].size;
+
+		if (memblock[num_clients].hyp_mapping)
+			shared_hyp_unmapping(num_clients);
+		if (memblock[num_clients].guard_band)
+			free_size += MEMSHARE_GUARD_BYTES;
+		dma_free_attrs(drv->dev, free_size,
+			       memblock[num_clients].virtual_addr,
+			       memblock[num_clients].phy_addr, attrs);
+		free_client(num_clients);
+	}
+	memblock[num_clients].client_id = DHMS_MEM_CLIENT_INVALID;
+	memblock[num_clients].peripheral = 0;
+	memblock[num_clients].init_size = 0;
+	memblock[num_clients].size = 0;
+	if (drv->has_reserved_mem) {
+		of_reserved_mem_device_release(&pdev->dev);
+		drv->has_reserved_mem = false;
+	}
+	return rc;
 }
 
 static int memshare_probe(struct platform_device *pdev)
@@ -1084,7 +1113,7 @@ static int memshare_probe(struct platform_device *pdev)
 static void memshare_child_remove(struct platform_device *pdev)
 {
 	struct memshare_child *child_node = platform_get_drvdata(pdev);
-	int i;
+	int i, j;
 
 	if (!child_node)
 		return;
@@ -1117,7 +1146,18 @@ static void memshare_child_remove(struct platform_device *pdev)
 					       memblock[i].phy_addr, attrs);
 				free_client(i);
 			}
-			memsh_child[i] = NULL;
+			for (j = i; j + 1 < num_clients; j++) {
+				memsh_child[j] = memsh_child[j + 1];
+				memblock[j] = memblock[j + 1];
+			}
+			num_clients--;
+			memsh_child[num_clients] = NULL;
+			memset(&memblock[num_clients], 0,
+			       sizeof(memblock[num_clients]));
+			memblock[num_clients].client_id =
+				DHMS_MEM_CLIENT_INVALID;
+			memblock[num_clients].sequence_id = -1;
+			memblock[num_clients].memory_type = MEMORY_CMA;
 			break;
 		}
 		mutex_unlock(&memsh_drv->mem_share);

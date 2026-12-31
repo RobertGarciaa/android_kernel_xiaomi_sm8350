@@ -2,6 +2,8 @@
 
 static struct xiaomi_touch_pdata *touch_pdata;
 static struct xiaomi_touch *xiaomi_touch_device;
+static struct xiaomi_touch xiaomi_touch_dev;
+static DEFINE_SPINLOCK(touch_pdata_lock);
 
 #define RAW_SIZE (PAGE_SIZE * 12)
 
@@ -67,6 +69,10 @@ static long xiaomi_touch_dev_ioctl(struct file *file, unsigned int cmd,
 
 	dev = pdata->device;
 	mutex_lock(&dev->mutex);
+	if (!touch_pdata || pdata != touch_pdata) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (copy_from_user(buf, (int __user *)argp, sizeof(int) * MAX_BUF_SIZE)) {
 		ret = -EFAULT;
 		goto out;
@@ -173,30 +179,29 @@ static int xiaomi_touch_dev_mmap(struct file *file, struct vm_area_struct *vma)
 	unsigned long offset = vma->vm_pgoff << PAGE_SHIFT;
 	unsigned long page;
 	unsigned long pos;
-
-	if (!pdata || !pdata->raw_data) {
-		pr_err("%s invalid memory\n", __func__);
-		return -ENOMEM;
-	}
+	int ret = 0;
 
 	if (vma->vm_pgoff > (RAW_SIZE >> PAGE_SHIFT) ||
 	    size > RAW_SIZE - offset)
 		return -EINVAL;
 
-	/*
-	tx_num = pdata->touch_data->get_touch_tx_num();
-	rx_num = pdata->touch_data->get_touch_rx_num();
-	*/
+	mutex_lock(&xiaomi_touch_dev.mutex);
+	if (!pdata || !touch_pdata || pdata != touch_pdata || !pdata->raw_data) {
+		mutex_unlock(&xiaomi_touch_dev.mutex);
+		pr_err("%s invalid memory\n", __func__);
+		return -ENOMEM;
+	}
 
 	pos = (unsigned long)pdata->phy_base + offset;
 	page = pos >> PAGE_SHIFT;
 
-	if(remap_pfn_range(vma, start, page, size, PAGE_SHARED)) {
-		return -EAGAIN;
+	if (remap_pfn_range(vma, start, page, size, PAGE_SHARED)) {
+		ret = -EAGAIN;
 	} else {
-		pr_info( "%s remap_pfn_range %u, size:%ld, success\n", __func__, (unsigned int)page, size);
+		pr_info("%s remap_pfn_range %u, size:%ld, success\n", __func__, (unsigned int)page, size);
 	}
-	return 0;
+	mutex_unlock(&xiaomi_touch_dev.mutex);
+	return ret;
 }
 
 
@@ -511,17 +516,21 @@ static ssize_t xiaomi_touch_y_resolution_show(struct device *dev, struct device_
 
 int copy_touch_rawdata(char *raw_base,  int len)
 {
-	struct xiaomi_touch *dev = NULL;
+	unsigned long flags;
 
-	if (!touch_pdata || len < 0 || len > RAW_SIZE) {
+	if (len < 0 || len > RAW_SIZE)
+		return -EINVAL;
+
+	spin_lock_irqsave(&touch_pdata_lock, flags);
+	if (!touch_pdata) {
+		spin_unlock_irqrestore(&touch_pdata_lock, flags);
 		return -ENODEV;
 	}
 
-	dev = touch_pdata->device;
-
-	if (touch_pdata->raw_data) {
-		memcpy((unsigned char *)touch_pdata->raw_data,  (unsigned char *)raw_base,  len);
-	}
+	if (touch_pdata->raw_data)
+		memcpy((unsigned char *)touch_pdata->raw_data,
+		       (unsigned char *)raw_base, len);
+	spin_unlock_irqrestore(&touch_pdata_lock, flags);
 
 	return 0;
 }
@@ -1177,10 +1186,17 @@ void last_touch_events_collect(int slot, int state)
 	struct touch_event *event_info;
 	struct last_touch_event *event;
 	static int event_state[MAX_TOUCH_ID] = {0};
+	unsigned long flags;
 
-	if (!touch_pdata || !touch_pdata->last_touch_events || slot < 0 ||
-	    slot >= MAX_TOUCH_ID || event_state[slot] == state)
+	if (slot < 0 || slot >= MAX_TOUCH_ID)
 		return;
+
+	spin_lock_irqsave(&touch_pdata_lock, flags);
+	if (!touch_pdata || !touch_pdata->last_touch_events ||
+	    event_state[slot] == state) {
+		spin_unlock_irqrestore(&touch_pdata_lock, flags);
+		return;
+	}
 	event_state[slot] = state;
 	event = touch_pdata->last_touch_events;
 
@@ -1190,6 +1206,7 @@ void last_touch_events_collect(int slot, int state)
 	ktime_get_real_ts64(&event_info->touch_time);
 	event->head++;
 	event->head &= LAST_TOUCH_EVENTS_MAX - 1;
+	spin_unlock_irqrestore(&touch_pdata_lock, flags);
 }
 EXPORT_SYMBOL_GPL(last_touch_events_collect);
 
@@ -1363,6 +1380,7 @@ parse_dt_err:
 static void xiaomi_touch_remove(struct platform_device *pdev)
 {
 	struct xiaomi_touch_pdata *pdata;
+	unsigned long flags;
 	int i;
 
 	if (touch_pdata && touch_pdata->last_touch_events_proc != NULL) {
@@ -1382,10 +1400,12 @@ static void xiaomi_touch_remove(struct platform_device *pdev)
 	mutex_lock(&xiaomi_touch_dev.palm_mutex);
 	mutex_lock(&xiaomi_touch_dev.prox_mutex);
 	mutex_lock(&xiaomi_touch_dev.fod_press_status_mutex);
+	spin_lock_irqsave(&touch_pdata_lock, flags);
 	pdata = touch_pdata;
 	touch_pdata = NULL;
 	xiaomi_touch_dev.dev = NULL;
 	xiaomi_touch_device = NULL;
+	spin_unlock_irqrestore(&touch_pdata_lock, flags);
 	mutex_unlock(&xiaomi_touch_dev.fod_press_status_mutex);
 	mutex_unlock(&xiaomi_touch_dev.prox_mutex);
 	mutex_unlock(&xiaomi_touch_dev.palm_mutex);

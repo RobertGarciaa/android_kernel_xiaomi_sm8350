@@ -2745,26 +2745,21 @@ static int goodix_start_later_init(struct goodix_ts_core *ts_core)
 static ssize_t goodix_lockdown_info_read(struct file *file, char __user *buf,
 					 size_t count, loff_t *pos)
 {
-	int cnt = 0, ret = 0;
+	int cnt = 0;
 #define TP_INFO_MAX_LENGTH 50
 	char tmp[TP_INFO_MAX_LENGTH];
 
-	if (*pos != 0 || !goodix_core_data)
+	if (!goodix_core_data)
 		return 0;
 
-	cnt = snprintf(tmp, TP_INFO_MAX_LENGTH,
+	cnt = scnprintf(tmp, sizeof(tmp),
 			"0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x\n",
 			goodix_core_data->lockdown_info[0], goodix_core_data->lockdown_info[1],
 			goodix_core_data->lockdown_info[2], goodix_core_data->lockdown_info[3],
 			goodix_core_data->lockdown_info[4], goodix_core_data->lockdown_info[5],
 			goodix_core_data->lockdown_info[6], goodix_core_data->lockdown_info[7]);
 
-	ret = copy_to_user(buf, tmp, cnt);
-	*pos += cnt;
-	if (ret != 0)
-		return 0;
-	else
-		return cnt;
+	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
 }
 static const struct proc_ops goodix_lockdown_info_ops = {
 	.proc_read = goodix_lockdown_info_read,
@@ -2773,21 +2768,24 @@ static const struct proc_ops goodix_lockdown_info_ops = {
 static ssize_t goodix_fw_version_info_read(struct file *file, char __user *buf,
 					 size_t count, loff_t *pos)
 {
-	struct goodix_ts_hw_ops *hw_ops = goodix_core_data->hw_ops;
-	struct goodix_fw_version chip_ver = goodix_core_data->fw_version;
+	struct goodix_ts_hw_ops *hw_ops;
+	struct goodix_fw_version chip_ver;
 	char k_buf[100] = {0};
 	int ret = 0;
-	int cnt = -EINVAL;
+	int cnt = 0;
 
-	if (*pos != 0 || !hw_ops)
+	if (!goodix_core_data || !goodix_core_data->hw_ops)
 		return 0;
+
+	hw_ops = goodix_core_data->hw_ops;
+	chip_ver = goodix_core_data->fw_version;
 	if (hw_ops->read_version) {
 		ret = hw_ops->read_version(goodix_core_data, &chip_ver);
 		if (!ret) {
-			cnt = snprintf(&k_buf[0], PAGE_SIZE,
+			cnt += scnprintf(k_buf + cnt, sizeof(k_buf) - cnt,
 				"patch_pid:%s\n",
 				chip_ver.patch_pid);
-			cnt += snprintf(&k_buf[cnt], PAGE_SIZE,
+			cnt += scnprintf(k_buf + cnt, sizeof(k_buf) - cnt,
 				"patch_vid:%02x%02x%02x%02x\n",
 				chip_ver.patch_vid[0], chip_ver.patch_vid[1],
 				chip_ver.patch_vid[2], chip_ver.patch_vid[3]);
@@ -2797,17 +2795,11 @@ static ssize_t goodix_fw_version_info_read(struct file *file, char __user *buf,
 	if (hw_ops->get_ic_info) {
 		ret = hw_ops->get_ic_info(goodix_core_data, &goodix_core_data->ic_info, false);
 		if (!ret) {
-			cnt += snprintf(&k_buf[cnt], PAGE_SIZE,
+			cnt += scnprintf(k_buf + cnt, sizeof(k_buf) - cnt,
 				"config_version:%x\n", goodix_core_data->ic_info.version.config_version);
 		}
 	}
-	cnt = cnt > count ? count : cnt;
-	ret = copy_to_user(buf, k_buf, cnt);
-	*pos += cnt;
-	if (ret != 0)
-		return 0;
-	else
-		return cnt;
+	return simple_read_from_buffer(buf, count, pos, k_buf, cnt);
 }
 static const struct proc_ops goodix_fw_version_info_ops = {
 	.proc_read = goodix_fw_version_info_read,
@@ -2816,18 +2808,14 @@ static const struct proc_ops goodix_fw_version_info_ops = {
 static ssize_t goodix_selftest_read(struct file *file, char __user *buf,
 				size_t count, loff_t *pos)
 {
-	char tmp[5] = { 0 };
+	char tmp[16];
 	int cnt;
 
-	if (*pos != 0 || !goodix_core_data)
+	if (!goodix_core_data)
 		return 0;
-	cnt = snprintf(tmp, sizeof(goodix_core_data->result_type), "%d\n",
+	cnt = scnprintf(tmp, sizeof(tmp), "%d\n",
 			goodix_core_data->result_type);
-	if (copy_to_user(buf, tmp, strlen(tmp))) {
-		return -EFAULT;
-	}
-	*pos += cnt;
-	return cnt;
+	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
 }
 
 static int goodix_short_open_test(void)
@@ -2869,7 +2857,8 @@ static ssize_t goodix_selftest_write(struct file *file, const char __user *buf,
 	struct goodix_fw_version chip_ver;
 	struct goodix_ts_hw_ops *hw_ops;
 	int retval = 0;
-	char tmp[6] = { 0 };
+	char tmp[16] = { 0 };
+	char *cmd;
 
 	if (!count || count >= sizeof(tmp))
 		return -EINVAL;
@@ -2878,14 +2867,15 @@ static ssize_t goodix_selftest_write(struct file *file, const char __user *buf,
 		retval = -EFAULT;
 		goto out;
 	}
+	cmd = strim(tmp);
 	if (!goodix_core_data)
 		return GTP_RESULT_INVALID;
 	else
 		hw_ops = goodix_core_data->hw_ops;
 
-	if (!strncmp("short", tmp, 5) || !strncmp("open", tmp, 4)) {
+	if (!strcmp("short", cmd) || !strcmp("open", cmd)) {
 		retval = goodix_short_open_test();
-	} else if (!strncmp("i2c", tmp, 3)) {
+	} else if (!strcmp("i2c", cmd)) {
 		hw_ops->read_version(goodix_core_data, &chip_ver);
 		if (chip_ver.sensor_id == 255)
 			retval = GTP_RESULT_PASS;

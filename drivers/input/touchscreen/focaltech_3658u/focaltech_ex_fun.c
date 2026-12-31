@@ -313,17 +313,12 @@ static ssize_t fts_fw_version_read(struct file *filp,
 	fts_esdcheck_proc_busy(0);
 #endif
 	if ((ret < 0) || (fwver == 0xFF) || (fwver == 0x00))
-		cnt = snprintf(tmp, PROC_BUF_SIZE, "get tp fw version fail!\n");
+		cnt = scnprintf(tmp, PROC_BUF_SIZE, "get tp fw version fail!\n");
 	else
-		cnt = snprintf(tmp, PROC_BUF_SIZE, "%02x\n", fwver);
+		cnt = scnprintf(tmp, PROC_BUF_SIZE, "%02x\n", fwver);
 	mutex_unlock(&ts_data->input_dev->mutex);
 
-	ret = copy_to_user(buf, tmp, cnt);
-	*pos += cnt;
-	if (ret != 0)
-		return 0;
-	else
-		return cnt;
+	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
 }
 
 static const struct proc_ops tp_fw_version_fops = {
@@ -333,25 +328,17 @@ static const struct proc_ops tp_fw_version_fops = {
 static ssize_t fts_lockdown_info_read(struct file *filp,
 			char __user *buf, size_t count, loff_t *pos)
 {
-	int cnt = 0, ret = 0;
+	int cnt = 0;
 	char tmp[PROC_BUF_SIZE];
 	struct fts_ts_data *ts_data = fts_data;
 
-	if (*pos != 0)
-		return 0;
-
-	cnt = snprintf(tmp, PROC_BUF_SIZE,
+	cnt = scnprintf(tmp, PROC_BUF_SIZE,
 			"0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x\n",
 			ts_data->lockdown_info[0], ts_data->lockdown_info[1],
 			ts_data->lockdown_info[2], ts_data->lockdown_info[3],
 			ts_data->lockdown_info[4], ts_data->lockdown_info[5],
 			ts_data->lockdown_info[6], ts_data->lockdown_info[7]);
-	ret = copy_to_user(buf, tmp, cnt);
-	*pos += cnt;
-	if (ret != 0)
-		return 0;
-	else
-		return cnt;
+	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
 }
 
 static const struct proc_ops tp_lockdown_info_fops = {

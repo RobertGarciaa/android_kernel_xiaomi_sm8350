@@ -39,6 +39,7 @@ struct iio_buffer *iio_kefifo_allocate(void);
 void iio_kefifo_free(struct iio_buffer *r);
 
 static struct us_prox_data *g_us_prox;
+static DEFINE_SPINLOCK(g_us_prox_lock);
 
 struct us_prox_data {
 	struct platform_device	*pdev;
@@ -140,6 +141,7 @@ exit_free_trigger:
 int us_afe_callback(int data)
 {
 	int ret;
+	unsigned long flags;
 	struct us_prox_el_data el_data = { 0 };
 	el_data.timestamp = ktime_get_real_ns();
 	pr_info("%s: data = %d\n", __func__, data);
@@ -149,11 +151,13 @@ int us_afe_callback(int data)
 	else
 		el_data.data1 = 5;
 
-	if (g_us_prox) {
+	spin_lock_irqsave(&g_us_prox_lock, flags);
+	if (g_us_prox && g_us_prox->prox_idev) {
 		ret = iio_push_to_buffers(g_us_prox->prox_idev, (unsigned char *)&el_data);
 		if (ret < 0)
 			pr_err("%s: failed to push us prox data to buffer, err=%d\n", __func__, ret);
 	}
+	spin_unlock_irqrestore(&g_us_prox_lock, flags);
 
 	return 0;
 }
@@ -178,7 +182,7 @@ static ssize_t us_show_dump_output(struct device *dev,
 static ssize_t us_store_dump_output(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t size)
 {
-	return 0;
+	return size;
 }
 
 static DEVICE_ATTR(dump_output, S_IWUSR | S_IRUGO,
@@ -323,6 +327,7 @@ static int us_proximity_teardown(struct us_prox_data *data)
 static int us_prox_probe(struct platform_device *pdev)
 {
 	int ret = 0;
+	unsigned long flags;
 	struct us_prox_data *us_prox;
 
 	pr_info("%s: start\n", __func__);
@@ -334,17 +339,18 @@ static int us_prox_probe(struct platform_device *pdev)
 	us_prox->pdev = pdev;
 	dev_set_drvdata(&pdev->dev, us_prox);
 
-	g_us_prox = us_prox;
-
 	mutex_init(&us_prox->mutex);
 	ret = us_proximity_iio_setup(us_prox);
 	if (ret < 0) {
 		pr_err("%s: iio setup failed ret = %d\n", __func__, ret);
-		g_us_prox = NULL;
 		dev_set_drvdata(&pdev->dev, NULL);
 		kfree(us_prox);
 		return ret;
 	}
+
+	spin_lock_irqsave(&g_us_prox_lock, flags);
+	g_us_prox = us_prox;
+	spin_unlock_irqrestore(&g_us_prox_lock, flags);
 
 	pr_info("%s: end\n", __func__);
 	return ret;
@@ -353,10 +359,13 @@ static int us_prox_probe(struct platform_device *pdev)
 static void us_prox_remove(struct platform_device *pdev)
 {
 	struct us_prox_data *us_prox;
+	unsigned long flags;
 
 	us_prox = dev_get_drvdata(&pdev->dev);
 
+	spin_lock_irqsave(&g_us_prox_lock, flags);
 	g_us_prox = NULL;
+	spin_unlock_irqrestore(&g_us_prox_lock, flags);
 	dev_set_drvdata(&pdev->dev, NULL);
 
 	if (us_prox) {
