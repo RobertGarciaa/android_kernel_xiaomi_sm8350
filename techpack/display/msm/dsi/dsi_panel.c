@@ -3893,7 +3893,7 @@ static int dsi_panel_parse_calib_data(struct dsi_panel *panel,
 		rc = kstrtoint(token, 16, &val);
 		if (rc) {
 			DSI_ERR("Error converting %s: %d, aborting calibration data\n",
-					rc, token);
+					token, rc);
 			kvfree(panel->calib_data.data);
 			panel->calib_data.data = NULL;
 			panel->calib_data.len = 0;

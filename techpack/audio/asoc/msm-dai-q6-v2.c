@@ -12176,7 +12176,8 @@ static void msm_dai_q6_tdm_shutdown(struct snd_pcm_substream *substream,
 					msm_dai_q6_tdm_set_clk(dai_data,
 						dai->id, false);
 				}
-				pr_err("%s:AFE Paired Rx Port Not disabled");
+				pr_err("%s: AFE Paired Rx Port Not disabled\n",
+					__func__);
 			}
 		}
 		if (msm_dai_q6_get_tdm_clk_ref(group_idx) == 0) {
