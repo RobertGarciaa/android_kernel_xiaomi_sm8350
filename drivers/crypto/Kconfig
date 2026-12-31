@@ -544,6 +544,16 @@ source "drivers/crypto/cavium/nitrox/Kconfig"
 source "drivers/crypto/marvell/Kconfig"
 source "drivers/crypto/intel/Kconfig"
 
+config CRYPTO_DEV_QCEDEV
+	bool "Qualcomm crypto engine buffer mapping device"
+	depends on ARCH_QCOM
+	depends on QCOM_DMABUF_HEAPS
+	help
+	  This provides /dev/qce for the stock Qualcomm DRM libraries, which
+	  use it to map dma-bufs in the SMMU context banks of the crypto
+	  engine on behalf of a trusted application. The cipher and hash
+	  requests of the msm-5.4 qcedev driver are not supported.
+
 config CRYPTO_DEV_QCE
 	tristate "Qualcomm crypto engine accelerator"
 	depends on ARCH_QCOM || COMPILE_TEST
