@@ -2456,7 +2456,8 @@ assert_reset:
 	return ret;
 }
 
-static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+/* kretprobed by dwc3-msm-ops.c, see dwc3_gadget_run_stop() for the __used */
+static noinline __used int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 {
 	u32 reg;
 	int i;

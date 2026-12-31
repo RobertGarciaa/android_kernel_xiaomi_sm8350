@@ -2645,7 +2645,12 @@ static void __dwc3_gadget_set_speed(struct dwc3 *dwc)
 	dwc3_writel(dwc, DWC3_DCFG, reg);
 }
 
-static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
+/*
+ * dwc3-msm-ops.c has kretprobes on this function and __dwc3_gadget_start().
+ * __used keeps ThinLTO from promoting them, which appends .llvm.<hash> to the
+ * symbol name and makes the probes fail to register.
+ */
+static noinline __used int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 {
 	u32			reg;
 	u32			timeout = 2000;
@@ -2723,7 +2728,7 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 
 static void dwc3_gadget_disable_irq(struct dwc3 *dwc);
 static void __dwc3_gadget_stop(struct dwc3 *dwc);
-static noinline int __dwc3_gadget_start(struct dwc3 *dwc);
+static noinline __used int __dwc3_gadget_start(struct dwc3 *dwc);
 
 static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 {
@@ -2941,7 +2946,7 @@ static void dwc3_gadget_setup_nump(struct dwc3 *dwc)
 	dwc3_writel(dwc, DWC3_DCFG, reg);
 }
 
-static noinline int __dwc3_gadget_start(struct dwc3 *dwc)
+static noinline __used int __dwc3_gadget_start(struct dwc3 *dwc)
 {
 	struct dwc3_ep		*dep;
 	int			ret = 0;
