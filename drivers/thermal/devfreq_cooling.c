@@ -14,6 +14,7 @@
 #include <linux/devfreq_cooling.h>
 #include <linux/energy_model.h>
 #include <linux/export.h>
+#include <linux/idr.h>
 #include <linux/slab.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
@@ -24,8 +25,12 @@
 
 #define SCALE_ERROR_MITIGATION	100
 
+static DEFINE_IDA(devfreq_ida);
+
 /**
  * struct devfreq_cooling_device - Devfreq cooling device
+ *		devfreq_cooling_device registered.
+ * @id:		unique integer value corresponding to each
  *		devfreq_cooling_device registered.
  * @cdev:	Pointer to associated thermal cooling device.
  * @cooling_ops: devfreq callbacks to thermal cooling device ops
@@ -48,6 +53,7 @@
  * @em_pd:		Energy Model for the associated Devfreq device
  */
 struct devfreq_cooling_device {
+	int id;
 	struct thermal_cooling_device *cdev;
 	struct thermal_cooling_device_ops cooling_ops;
 	struct devfreq *devfreq;
@@ -449,10 +455,20 @@ of_devfreq_cooling_register_power(struct device_node *np, struct devfreq *df,
 	if (err < 0)
 		goto free_table;
 
-	err = -ENOMEM;
-	name = kasprintf(GFP_KERNEL, "devfreq-%s", dev_name(dev));
-	if (!name)
+	err = ida_alloc(&devfreq_ida, GFP_KERNEL);
+	if (err < 0)
 		goto remove_qos_req;
+
+	dfc->id = err;
+
+	/*
+	 * Keep the numbered name of 5.4: the thermal daemon in the vendor
+	 * partition looks for the GPU as "thermal-devfreq-0".
+	 */
+	err = -ENOMEM;
+	name = kasprintf(GFP_KERNEL, "thermal-devfreq-%d", dfc->id);
+	if (!name)
+		goto release_ida;
 
 	cdev = thermal_of_cooling_device_register(np, name, dfc, ops);
 	kfree(name);
@@ -462,13 +478,15 @@ of_devfreq_cooling_register_power(struct device_node *np, struct devfreq *df,
 		dev_err(dev,
 			"Failed to register devfreq cooling device (%d)\n",
 			err);
-		goto remove_qos_req;
+		goto release_ida;
 	}
 
 	dfc->cdev = cdev;
 
 	return cdev;
 
+release_ida:
+	ida_free(&devfreq_ida, dfc->id);
 remove_qos_req:
 	dev_pm_qos_remove_request(&dfc->req_max_freq);
 free_table:
@@ -569,6 +587,7 @@ void devfreq_cooling_unregister(struct thermal_cooling_device *cdev)
 
 	em_dev_unregister_perf_domain(dev);
 
+	ida_free(&devfreq_ida, dfc->id);
 	kfree(dfc->freq_table);
 	kfree(dfc);
 }
