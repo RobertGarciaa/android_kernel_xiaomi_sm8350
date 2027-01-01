@@ -2311,16 +2311,10 @@ static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
 		goto unlock;
 
 	/*
-	 * Always enable LRA auto resonance for DIRECT_PLAY, with a 6 cycles
-	 * delay as suggested by QTI for tundra.
+	 * Xiaomi has tuned the LRA without auto resonance: it is driven at the
+	 * frequency that the bootloader has measured.
 	 */
-	rc = haptics_masked_write(chip, chip->cfg_addr_base,
-			HAP_CFG_AUTORES_CFG_REG, AUTORES_EN_DLY_MASK,
-			AUTORES_EN_DLY_6_CYCLES << AUTORES_EN_DLY_SHIFT);
-	if (rc < 0)
-		goto unlock;
-
-	rc = haptics_enable_autores(chip, !chip->config.is_erm);
+	rc = haptics_enable_autores(chip, false);
 	if (rc < 0)
 		goto unlock;
 
@@ -4153,6 +4147,9 @@ static int haptics_parse_dt(struct haptics_chip *chip)
 			goto free_pbs;
 		}
 		verify_brake_samples(&config->brake);
+		/* Samples must not turn on a brake that is disabled in the DT */
+		if (of_property_read_bool(node, "qcom,brake-disable"))
+			config->brake.disabled = true;
 	} else {
 		if (config->brake.mode == OL_BRAKE ||
 				config->brake.mode == CL_BRAKE)
@@ -5263,8 +5260,11 @@ static int haptics_probe(struct platform_device *pdev)
 		goto destroy_ff;
 	}
 
-	chip->hboost_nb.notifier_call = haptics_boost_notifier;
-	register_hboost_event_notifier(&chip->hboost_nb);
+	/* VREG_RDY has to stay forced if hBoost does not power the haptics */
+	if (!is_haptics_external_powered(chip)) {
+		chip->hboost_nb.notifier_call = haptics_boost_notifier;
+		register_hboost_event_notifier(&chip->hboost_nb);
+	}
 	rc = haptics_create_debugfs(chip);
 	if (rc < 0)
 		dev_err(chip->dev, "Creating debugfs failed, rc=%d\n", rc);
