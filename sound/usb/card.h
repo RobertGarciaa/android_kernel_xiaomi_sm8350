@@ -3,6 +3,8 @@
 #define __USBAUDIO_CARD_H
 
 #include <linux/android_kabi.h>
+#include <linux/mutex.h>
+#include <sound/pcm.h>
 
 #define MAX_NR_RATES	1024
 #define MAX_PACKS	6		/* per URB */
@@ -205,6 +207,11 @@ struct snd_usb_substream {
 	bool trigger_tstamp_pending_update; /* trigger timestamp being updated from initial estimate */
 	bool lowlatency_playback;	/* low-latency playback mode */
 	struct media_ctl *media_ctl;
+
+	/* USB audio offload, see snd_usb_offload_start() */
+	struct mutex offload_mutex;	/* setup by the PCM against the offload */
+	bool offloaded;			/* the audio DSP has the endpoints */
+	struct snd_pcm_hw_params hw_params;	/* last setup by the PCM */
 
 	ANDROID_KABI_RESERVE(1);
 };

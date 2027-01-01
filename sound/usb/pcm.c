@@ -604,8 +604,17 @@ static int snd_usb_pcm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *hw_params)
 {
 	struct snd_usb_substream *subs = substream->runtime->private_data;
+	int ret;
 
-	return snd_usb_hw_params(subs, hw_params);
+	guard(mutex)(&subs->offload_mutex);
+	if (subs->offloaded)
+		return -EBUSY;
+
+	ret = snd_usb_hw_params(subs, hw_params);
+	if (!ret)
+		subs->hw_params = *hw_params;
+
+	return ret;
 }
 
 int snd_usb_hw_free(struct snd_usb_substream *subs)
@@ -636,8 +645,112 @@ static int snd_usb_pcm_hw_free(struct snd_pcm_substream *substream)
 {
 	struct snd_usb_substream *subs = substream->runtime->private_data;
 
+	guard(mutex)(&subs->offload_mutex);
+	/* the endpoints are the ones of the audio DSP */
+	if (subs->offloaded)
+		return 0;
+
 	return snd_usb_hw_free(subs);
 }
+
+/**
+ * snd_usb_offload_start - hand the endpoints of a substream to the audio DSP
+ * @subs: USB substream
+ * @params: format, rate and channels the DSP wants
+ *
+ * With USB audio offload the audio DSP queues the transfers itself, e.g. for
+ * the sound of a phone call, and needs the transfer rings for itself. User
+ * space may have the same PCM open at that time. Stop it with an xrun and keep
+ * it from starting again until snd_usb_offload_stop(); its next prepare after
+ * that sets up the endpoints with the parameters it had.
+ *
+ * Return: 0 on success, negative error otherwise.
+ */
+int snd_usb_offload_start(struct snd_usb_substream *subs,
+			  struct snd_pcm_hw_params *params)
+{
+	struct snd_usb_audio *chip = subs->stream->chip;
+	struct snd_pcm_substream *substream;
+	int ret;
+
+	guard(mutex)(&subs->offload_mutex);
+	if (subs->offloaded)
+		return -EBUSY;
+
+	/* checked by the callbacks of the PCM, set it before stopping the PCM */
+	subs->offloaded = true;
+
+	substream = subs->pcm_substream;
+	if (substream) {
+		scoped_guard(pcm_stream_lock_irq, substream) {
+			switch (substream->runtime->state) {
+			case SNDRV_PCM_STATE_PREPARED:
+			case SNDRV_PCM_STATE_RUNNING:
+			case SNDRV_PCM_STATE_DRAINING:
+			case SNDRV_PCM_STATE_PAUSED:
+				snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
+				break;
+			default:
+				break;
+			}
+		}
+		sync_pending_stops(subs);
+	}
+
+	/* the DSP expects a transfer ring nobody has used yet */
+	snd_usb_hw_free(subs);
+
+	ret = snd_usb_hw_params(subs, params);
+	if (ret < 0)
+		goto release;
+
+	ret = snd_usb_lock_shutdown(chip);
+	if (ret < 0)
+		goto free;
+
+	if (subs->sync_endpoint)
+		ret = snd_usb_endpoint_prepare(chip, subs->sync_endpoint);
+	if (ret >= 0)
+		ret = snd_usb_endpoint_prepare(chip, subs->data_endpoint);
+	if (ret > 0)
+		snd_usb_set_format_quirk(subs, subs->cur_audiofmt);
+
+	snd_usb_unlock_shutdown(chip);
+	if (ret < 0)
+		goto free;
+
+	return 0;
+
+free:
+	snd_usb_hw_free(subs);
+release:
+	subs->offloaded = false;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(snd_usb_offload_start);
+
+/**
+ * snd_usb_offload_stop - take the endpoints back from the audio DSP
+ * @subs: USB substream
+ *
+ * The DSP must not use the transfer rings any more.
+ */
+void snd_usb_offload_stop(struct snd_usb_substream *subs)
+{
+	guard(mutex)(&subs->offload_mutex);
+	if (!subs->offloaded)
+		return;
+
+	snd_usb_hw_free(subs);
+	if (!subs->pcm_substream) {
+		CLASS(snd_usb_lock, pm)(subs->stream->chip);
+		if (!pm.err)
+			snd_usb_pcm_change_state(subs, UAC3_PD_STATE_D1);
+	}
+
+	subs->offloaded = false;
+}
+EXPORT_SYMBOL_GPL(snd_usb_offload_stop);
 
 /* free-wheeling mode? (e.g. dmix) */
 static int in_free_wheeling_mode(struct snd_pcm_runtime *runtime)
@@ -676,6 +789,17 @@ static int snd_usb_pcm_prepare(struct snd_pcm_substream *substream)
 	struct snd_usb_audio *chip = subs->stream->chip;
 	int retry = 0;
 	int ret;
+
+	guard(mutex)(&subs->offload_mutex);
+	if (subs->offloaded)
+		return -EBUSY;
+
+	/* the audio DSP had the endpoints in the meantime, set them up again */
+	if (!subs->data_endpoint) {
+		ret = snd_usb_hw_params(subs, &subs->hw_params);
+		if (ret < 0)
+			return ret;
+	}
 
 	CLASS(snd_usb_lock, pm)(chip);
 	if (pm.err < 0)
@@ -1277,7 +1401,7 @@ static int snd_usb_pcm_open(struct snd_pcm_substream *substream)
 	int ret;
 
 	scoped_guard(mutex, &chip->mutex) {
-		if (subs->opened)
+		if (subs->opened || subs->offloaded)
 			return -EBUSY;
 		subs->opened = 1;
 	}
@@ -1334,7 +1458,10 @@ static int snd_usb_pcm_close(struct snd_pcm_substream *substream)
 
 	snd_media_stop_pipeline(subs);
 
-	{
+	guard(mutex)(&subs->offload_mutex);
+	subs->pcm_substream = NULL;
+
+	if (!subs->offloaded) {
 		CLASS(snd_usb_lock, pm)(subs->stream->chip);
 		if (pm.err)
 			return pm.err;
@@ -1343,7 +1470,6 @@ static int snd_usb_pcm_close(struct snd_pcm_substream *substream)
 			return ret;
 	}
 
-	subs->pcm_substream = NULL;
 	snd_usb_autosuspend(subs->stream->chip);
 	scoped_guard(mutex, &chip->mutex) {
 		subs->opened = 0;
@@ -1766,6 +1892,8 @@ static int snd_usb_substream_playback_trigger(struct snd_pcm_substream *substrea
 		subs->trigger_tstamp_pending_update = true;
 		fallthrough;
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (subs->offloaded || !subs->data_endpoint)
+			return -EBUSY;
 		snd_usb_endpoint_set_callback(subs->data_endpoint,
 					      prepare_playback_urb,
 					      retire_playback_urb,
@@ -1817,6 +1945,11 @@ static int snd_usb_substream_capture_trigger(struct snd_pcm_substream *substream
 {
 	int err;
 	struct snd_usb_substream *subs = substream->runtime->private_data;
+
+	if ((cmd == SNDRV_PCM_TRIGGER_START ||
+	     cmd == SNDRV_PCM_TRIGGER_PAUSE_RELEASE) &&
+	    (subs->offloaded || !subs->data_endpoint))
+		return -EBUSY;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:

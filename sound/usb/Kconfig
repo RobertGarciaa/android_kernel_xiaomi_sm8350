@@ -188,6 +188,21 @@ config SND_BCD2000
 	  To compile this driver as a module, choose M here: the module
 	  will be called snd-bcd2000.
 
+config SND_USB_AUDIO_QMI_LEGACY
+	tristate "Qualcomm USB audio offload for the APR/q6 audio DSP"
+	depends on QCOM_QMI_HELPERS && SND_USB_AUDIO
+	depends on USB_XHCI_HCD && USB_XHCI_SIDEBAND
+	help
+	  The QMI service of the downstream Qualcomm kernels for audio DSP
+	  firmware with the AFE ports USB_AUDIO_RX/TX (SM8350, SM7350 and
+	  older). When a stream on one of these ports starts, for example the
+	  sound of a phone call on a USB headset, the DSP asks this service
+	  for the endpoint and the transfer ring and then queues the transfers
+	  itself. Without the service the start of the port fails.
+
+	  SND_USB_AUDIO_QMI is the driver for the ASoC backend q6usb of newer
+	  audio DSPs.
+
 config SND_USB_AUDIO_QMI
 	tristate "Qualcomm Audio Offload driver"
 	depends on QCOM_QMI_HELPERS && SND_USB_AUDIO && SND_SOC_USB

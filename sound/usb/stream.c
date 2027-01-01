@@ -85,6 +85,7 @@ static void snd_usb_init_substream(struct snd_usb_stream *as,
 
 	INIT_LIST_HEAD(&subs->fmt_list);
 	spin_lock_init(&subs->lock);
+	mutex_init(&subs->offload_mutex);
 
 	subs->stream = as;
 	subs->direction = stream;
