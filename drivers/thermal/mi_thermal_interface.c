@@ -62,15 +62,19 @@ static void mi_cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
 {
 	struct mi_cpu_freq_limit *entry = NULL, *iter;
 	struct cpufreq_policy *policy;
+	unsigned int first;
 	int ret;
 
 	policy = cpufreq_cpu_get(cpu);
 	if (!policy)
 		return;
 
+	/* policy->cpu changes when that CPU goes offline */
+	first = cpumask_first(policy->related_cpus);
+
 	mutex_lock(&mi_cpu_limit_lock);
 	list_for_each_entry(iter, &mi_cpu_limit_list, node) {
-		if (iter->cpu == policy->cpu) {
+		if (iter->cpu == first) {
 			entry = iter;
 			break;
 		}
@@ -79,7 +83,7 @@ static void mi_cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
 	if (!entry) {
 		entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 		if (entry) {
-			entry->cpu = policy->cpu;
+			entry->cpu = first;
 			ret = freq_qos_add_request(&policy->constraints,
 						   &entry->qos_req,
 						   FREQ_QOS_MAX,
@@ -330,7 +334,7 @@ static int __init mi_thermal_interface_init(void)
 	ret = sysfs_create_group(&mi_thermal_dev.dev->kobj,
 				 &mi_thermal_attr_group);
 	if (ret) {
-		device_destroy(mi_thermal_dev.class, 0);
+		device_unregister(mi_thermal_dev.dev);
 		mi_thermal_dev.dev = NULL;
 		return ret;
 	}
@@ -354,7 +358,7 @@ static void __exit mi_thermal_interface_exit(void)
 	if (mi_thermal_dev.dev) {
 		sysfs_remove_group(&mi_thermal_dev.dev->kobj,
 				   &mi_thermal_attr_group);
-		device_destroy(mi_thermal_dev.class, 0);
+		device_unregister(mi_thermal_dev.dev);
 		mi_thermal_dev.dev = NULL;
 	}
 

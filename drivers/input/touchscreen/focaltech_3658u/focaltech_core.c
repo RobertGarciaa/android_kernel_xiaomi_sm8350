@@ -1393,14 +1393,12 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
 	ret = of_get_named_gpio(np, "focaltech,reset-gpio", 0);
 	if (ret < 0)
 		FTS_ERROR("Unable to get reset_gpio");
-	else
-		pdata->reset_gpio = ret;
+	pdata->reset_gpio = ret;
 
 	ret = of_get_named_gpio(np, "focaltech,irq-gpio", 0);
 	if (ret < 0)
 		FTS_ERROR("Unable to get irq_gpio");
-	else
-		pdata->irq_gpio = ret;
+	pdata->irq_gpio = ret;
 
 	ret = of_property_read_u32(np, "focaltech,max-touch-number", &temp_val);
 	if (ret < 0) {
