@@ -75,8 +75,21 @@ static int cam_jpeg_process_next_hw_update(void *priv, void *data,
 	}
 
 	ctx_data = (struct cam_jpeg_hw_ctx_data *)data;
+	if (!ctx_data->cdm_cmd) {
+		CAM_ERR(CAM_JPEG, "Invalid ctx_data->cdm_cmd");
+		buf_data->evt_param = CAM_SYNC_JPEG_EVENT_INVLD_CMD;
+		return -EINVAL;
+	}
+
 	dev_type = ctx_data->jpeg_dev_acquire_info.dev_type;
 	p_cfg_req = hw_mgr->dev_hw_cfg_args[dev_type][0];
+	if (!p_cfg_req) {
+		CAM_ERR(CAM_JPEG, "cfg req is NULL for dev_type %u, device may have been flushed",
+			dev_type);
+		buf_data->evt_param = CAM_SYNC_JPEG_EVENT_INVLD_CMD;
+		return -EINVAL;
+	}
+
 	config_args = (struct cam_hw_config_args *)&p_cfg_req->hw_cfg_args;
 
 	if (!hw_mgr->devices[dev_type][0]->hw_ops.reset) {
@@ -555,7 +568,6 @@ static int cam_jpeg_mgr_process_cmd(void *priv, void *data)
 
 	if (!config_args->num_hw_update_entries) {
 		CAM_ERR(CAM_JPEG, "No hw update enteries are available");
-		mutex_unlock(&hw_mgr->hw_mgr_mutex);
 		rc = -EINVAL;
 		goto end_unusedev;
 	}
@@ -563,7 +575,6 @@ static int cam_jpeg_mgr_process_cmd(void *priv, void *data)
 	ctx_data = (struct cam_jpeg_hw_ctx_data *)config_args->ctxt_to_hw_map;
 	if (!ctx_data->in_use) {
 		CAM_ERR(CAM_JPEG, "ctx is not in use");
-		mutex_unlock(&hw_mgr->hw_mgr_mutex);
 		rc = -EINVAL;
 		goto end_unusedev;
 	}
@@ -619,7 +630,6 @@ static int cam_jpeg_mgr_process_cmd(void *priv, void *data)
 	return rc;
 
 end_callcb:
-	mutex_unlock(&hw_mgr->hw_mgr_mutex);
 	if (p_cfg_req) {
 		hw_cfg_args = &p_cfg_req->hw_cfg_args;
 		buf_data.num_handles =
@@ -634,7 +644,6 @@ end_callcb:
 			CAM_CTX_EVT_ID_ERROR, &buf_data);
 	}
 end_unusedev:
-	mutex_lock(&hw_mgr->hw_mgr_mutex);
 	hw_mgr->device_in_use[p_cfg_req->dev_type][0] = false;
 	hw_mgr->dev_hw_cfg_args[p_cfg_req->dev_type][0] = NULL;
 
@@ -1127,6 +1136,7 @@ static int cam_jpeg_mgr_release_hw(void *hw_mgr_priv, void *release_hw_args)
 		return -EINVAL;
 	}
 
+	mutex_lock(&hw_mgr->hw_mgr_mutex);
 	ctx_data = (struct cam_jpeg_hw_ctx_data *)release_hw->ctxt_to_hw_map;
 	if (!ctx_data->in_use) {
 		CAM_ERR(CAM_JPEG, "ctx is not in use");
@@ -1135,7 +1145,6 @@ static int cam_jpeg_mgr_release_hw(void *hw_mgr_priv, void *release_hw_args)
 	}
 	dev_type = ctx_data->jpeg_dev_acquire_info.dev_type;
 
-	mutex_lock(&hw_mgr->hw_mgr_mutex);
 	if (hw_mgr->cdm_info[dev_type][0].ref_cnt == 0) {
 		mutex_unlock(&hw_mgr->hw_mgr_mutex);
 		CAM_ERR(CAM_JPEG, "Error Unbalanced deinit");
@@ -1153,21 +1162,19 @@ static int cam_jpeg_mgr_release_hw(void *hw_mgr_priv, void *release_hw_args)
 		cam_cdm_release(hw_mgr->cdm_info[dev_type][0].cdm_handle);
 	}
 
-	mutex_unlock(&hw_mgr->hw_mgr_mutex);
-
-	rc = cam_jpeg_mgr_release_ctx(hw_mgr, ctx_data);
-	if (rc) {
-		mutex_unlock(&hw_mgr->hw_mgr_mutex);
-		CAM_ERR(CAM_JPEG, "JPEG release ctx failed");
-		CAM_MEM_FREE(ctx_data->cdm_cmd);
-		ctx_data->cdm_cmd = NULL;
-
-		return -EINVAL;
-	}
-
+	/*
+	 * Free the command before the context can be taken again: both are
+	 * done under hw_mgr_mutex, which cam_jpeg_mgr_acquire_hw() holds, too.
+	 */
 	CAM_MEM_FREE(ctx_data->cdm_cmd);
 	ctx_data->cdm_cmd = NULL;
+
+	rc = cam_jpeg_mgr_release_ctx(hw_mgr, ctx_data);
+	if (rc)
+		CAM_ERR(CAM_JPEG, "JPEG release ctx failed");
+
 	CAM_DBG(CAM_JPEG, "handle %llu", ctx_data);
+	mutex_unlock(&hw_mgr->hw_mgr_mutex);
 
 	return rc;
 }
