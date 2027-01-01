@@ -557,11 +557,15 @@ cur_state_store(struct device *dev, struct device_attribute *attr,
 
 	guard(cooling_dev)(cdev);
 
-	result = cdev->ops->set_cur_state(cdev, state);
+	/*
+	 * Remember the request and apply the deepest state of all requests.
+	 * User space only writes on a change, so a thermal zone that is done
+	 * with the cooling device must not take this limit away with its own.
+	 */
+	cdev->user_state = state;
+	result = __thermal_cdev_update(cdev);
 	if (result)
 		return result;
-
-	thermal_cooling_device_stats_update(cdev, state);
 
 	return count;
 }
