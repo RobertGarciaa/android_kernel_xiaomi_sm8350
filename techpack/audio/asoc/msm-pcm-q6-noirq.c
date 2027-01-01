@@ -505,6 +505,7 @@ static int msm_pcm_mmap_fd(struct snd_pcm_substream *substream,
 	if (!fptr)
 		return -EBADF;
 	fptr->f_mode = fptr->f_mode | FMODE_WRITE;
+	fput(fptr);
 
 	mmap_fd->dir = dir;
 	mmap_fd->actual_size = ab->actual_size;

@@ -26,6 +26,7 @@
 #include "adsp_err.h"
 
 #define TIMEOUT_MS 1000
+#define TOPO_REG_MAX_RETRIES 5
 /*
  * AVS bring up in the modem is optimized for the new
  * Sub System Restart design and 100 milliseconds timeout
@@ -1777,6 +1778,7 @@ static int q6core_send_custom_topologies(void)
 {
 	int ret = 0;
 	int ret2 = 0;
+	int retry_count = 0;
 	int32_t adsp_ready = 0;
 	unsigned long timeout;
 	struct cal_block_data *cal_block = NULL;
@@ -1806,6 +1808,9 @@ static int q6core_send_custom_topologies(void)
 		}
 	}
 
+retry:
+	ret = 0;
+	ret2 = 0;
 	memset(&reg_top, 0, sizeof(reg_top));
 	mutex_lock(&q6core_lcl.cal_data[CUST_TOP_CAL]->lock);
 	mutex_lock(&q6core_lcl.cmd_lock);
@@ -1871,9 +1876,11 @@ static int q6core_send_custom_topologies(void)
 	if (!ret) {
 		pr_err("%s: wait_event timeout for Register topologies\n",
 			__func__);
+		ret = -ETIMEDOUT;
 		goto unmap;
 	}
 
+	ret = 0;
 	if (q6core_lcl.adsp_status < 0)
 		ret = q6core_lcl.adsp_status;
 unmap:
@@ -1888,6 +1895,15 @@ unmap:
 unlock:
 	mutex_unlock(&q6core_lcl.cmd_lock);
 	mutex_unlock(&q6core_lcl.cal_data[CUST_TOP_CAL]->lock);
+
+	/* Parts of the ADSP can still be starting when the boot gets here */
+	if (ret < 0 && !ret2 && retry_count < TOPO_REG_MAX_RETRIES) {
+		retry_count++;
+		pr_warn("%s: failed to register topologies (%d), retry %d/%d\n",
+			__func__, ret, retry_count, TOPO_REG_MAX_RETRIES);
+		msleep(20);
+		goto retry;
+	}
 
 	return ret;
 }

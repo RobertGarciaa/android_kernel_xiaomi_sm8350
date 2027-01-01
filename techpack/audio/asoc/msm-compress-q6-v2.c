@@ -4377,9 +4377,10 @@ static int msm_compr_rtic_event_ack_put(struct snd_kcontrol *kcontrol,
 
 	memcpy(&param_length, ucontrol->value.bytes.data,
 		sizeof(param_length));
-	if ((param_length + sizeof(param_length))
-		>= sizeof(ucontrol->value.bytes.data)) {
-		pr_err("%s param length=%d  exceeds limit",
+	if (param_length < 0 ||
+	    param_length > sizeof(ucontrol->value.bytes.data) -
+						sizeof(param_length)) {
+		pr_err("%s invalid param length=%d\n",
 			__func__, param_length);
 		ret = -EINVAL;
 		goto done;
