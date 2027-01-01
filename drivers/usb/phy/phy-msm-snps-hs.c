@@ -904,7 +904,13 @@ static int msm_hsphy_set_power(struct usb_phy *uphy, unsigned int mA)
 {
 	struct msm_hsphy *phy = container_of(uphy, struct msm_hsphy, phy);
 
-	if (phy->cable_connected && (mA == 0))
+	/*
+	 * Less than one unit load is either 0 (disconnect, nothing to set) or
+	 * the 2 mA of a suspended bus. The charger firmware would keep the
+	 * latter until the next replug and stop charging for good, just
+	 * because the PC went to sleep once.
+	 */
+	if (mA < 100)
 		return 0;
 
 	phy->vbus_draw = mA;
