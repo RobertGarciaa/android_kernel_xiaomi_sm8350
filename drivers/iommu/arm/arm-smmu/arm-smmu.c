@@ -2220,29 +2220,8 @@ static size_t arm_smmu_unmap_pages(struct iommu_domain *domain, unsigned long io
 		return 0;
 
 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);
-	if (ret) {
-		unsigned long flags;
-		bool skip_tlb;
-
+	if (ret)
 		trace_unmap_pages(smmu_domain, iova, pgsize, pgcount);
-
-		spin_lock_irqsave(&smmu_domain->iotlb_gather_lock, flags);
-		skip_tlb = smmu_domain->skip_tlb_management;
-		spin_unlock_irqrestore(&smmu_domain->iotlb_gather_lock, flags);
-
-		/*
-		 * Invalidate the context's TLB right away so an IOVA unmapped
-		 * read-only and remapped writable cannot retain a stale entry.
-		 * Respect skip_tlb_management (e.g. KGSL GPU slumber) and check
-		 * arm_smmu_rpm_get() before touching SMMU TLB registers.
-		 */
-		if (!skip_tlb && smmu_domain->flush_ops && smmu_domain->smmu) {
-			if (arm_smmu_rpm_get(smmu_domain->smmu) >= 0) {
-				smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
-				arm_smmu_rpm_put(smmu_domain->smmu);
-			}
-		}
-	}
 
 	return ret;
 }
