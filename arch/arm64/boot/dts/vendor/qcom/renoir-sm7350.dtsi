@@ -8,6 +8,11 @@ And public attribution of xiaomi platforms(like K9 and so and)
 #include "renoir-audio-overlay.dtsi"
 #include "camera/renoir-sm7350-camera-sensor.dtsi"
 
+/* 5.4 value, pm8350b.dtsi has 7000 */
+&ibat_lvl0 {
+	temperature = <6000>;
+};
+
 &qupv3_se1_i2c {
 	status = "ok";
 	tfa98xx_1@34 {
