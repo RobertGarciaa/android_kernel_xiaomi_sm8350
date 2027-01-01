@@ -144,6 +144,9 @@ static int32_t cam_flash_driver_cmd(struct cam_flash_ctrl *fctrl,
 	}
 	case CAM_QUERY_CAP: {
 		struct cam_flash_query_cap_info flash_cap = {0};
+		/* The struct of the 5.4 camera HAL ends before flash_supplier */
+		size_t cap_size = offsetof(struct cam_flash_query_cap_info,
+					   flash_supplier);
 #ifdef CONFIG_CAMERA_FLASH_IIC_COMPATIBLE
 		uint32_t flash_iic_supplier[3];
 		uint32_t flashid=0;
@@ -197,9 +200,10 @@ static int32_t cam_flash_driver_cmd(struct cam_flash_ctrl *fctrl,
 				goto release_mutex;
 			}
 		}
+		cap_size = sizeof(flash_cap);
 #endif
 		if (copy_to_user(u64_to_user_ptr(cmd->handle),
-			&flash_cap, sizeof(struct cam_flash_query_cap_info))) {
+			&flash_cap, cap_size)) {
 			CAM_ERR(CAM_FLASH, "Failed Copy to User");
 			rc = -EFAULT;
 			goto release_mutex;
