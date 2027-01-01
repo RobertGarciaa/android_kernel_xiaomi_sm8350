@@ -4658,7 +4658,18 @@ static int voice_setup_vocproc(struct voice_data *v)
 					ret);
 			goto fail;
 		}
+	}
 
+	ret = voice_send_cvp_topology_commit_cmd(v);
+	if (ret < 0) {
+		pr_err("%s: Set topology commit failed err:%d\n",
+			__func__, ret);
+		goto fail;
+	}
+
+	/* The modules of the topology only exist after the commit */
+	if (voice_get_cvd_int_version(common.cvd_version) !=
+			CVD_INT_VERSION_2_3) {
 		/* Send MFC config only when the no of channels are more than 1 */
 		if (v->dev_rx.no_of_channels > NUM_CHANNELS_MONO) {
 			ret = voice_send_cvp_mfc_config_cmd(v);
@@ -4670,13 +4681,6 @@ static int voice_setup_vocproc(struct voice_data *v)
 
 		mod_inst_info.module_id = MODULE_ID_VOICE_MODULE_ST;
 		mod_inst_info.instance_id = INSTANCE_ID_0;
-	}
-
-	ret = voice_send_cvp_topology_commit_cmd(v);
-	if (ret < 0) {
-		pr_err("%s: Set topology commit failed err:%d\n",
-			__func__, ret);
-		goto fail;
 	}
 
 	voice_send_cvs_register_cal_cmd(v);
