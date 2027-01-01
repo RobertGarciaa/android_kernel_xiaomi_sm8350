@@ -1411,6 +1411,19 @@ static long snd_compr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 	stream = &data->stream;
 
+#ifdef CONFIG_AUDIO_QGKI
+	switch (cmd) {
+	case SNDRV_COMPRESS_IOCTL_VERSION:
+	case SNDRV_COMPRESS_GET_CAPS:
+	case SNDRV_COMPRESS_GET_CODEC_CAPS:
+	case SNDRV_COMPRESS_TSTAMP:
+	case SNDRV_COMPRESS_AVAIL:
+	case SNDRV_COMPRESS_DRAIN:
+	case SNDRV_COMPRESS_PARTIAL_DRAIN:
+		return snd_compress_simple_ioctls(f, stream, cmd, arg);
+	}
+#endif
+
 	guard(mutex)(&stream->device->lock);
 	switch (cmd) {
 	case SNDRV_COMPRESS_IOCTL_VERSION:
@@ -1473,6 +1486,10 @@ static long snd_compr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return snd_compr_partial_drain(stream);
 	case SNDRV_COMPRESS_NEXT_TRACK:
 		return snd_compr_next_track(stream);
+#ifdef CONFIG_AUDIO_QGKI
+	case SNDRV_COMPRESS_SET_NEXT_TRACK_PARAM:
+		return snd_compr_set_next_track_param(stream, arg);
+#endif
 	}
 
 	return -ENOTTY;
