@@ -1193,12 +1193,15 @@ static inline int adreno_is_a6xx(struct adreno_device *adreno_dev)
 			ADRENO_GPUREV(adreno_dev) <= 702;
 }
 
+/* The device tree of shima names its A660 variant A642 */
 static inline int adreno_is_a660_shima(struct adreno_device *adreno_dev)
 {
 	return (ADRENO_GPUREV(adreno_dev) == ADRENO_REV_A660) &&
 		(adreno_dev->gpucore->compatible &&
+		(!strcmp(adreno_dev->gpucore->compatible,
+		"qcom,adreno-gpu-a660-shima") ||
 		!strcmp(adreno_dev->gpucore->compatible,
-		"qcom,adreno-gpu-a660-shima"));
+		"qcom,adreno-gpu-a642")));
 }
 
 ADRENO_TARGET(a610, ADRENO_REV_A610)
