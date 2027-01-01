@@ -616,6 +616,9 @@ struct dwc3_msm {
 	struct delayed_work	perf_vote_work;
 	struct mutex		suspend_resume_mutex;
 	struct mutex		role_switch_mutex;
+	bool			usb_data_enabled;
+	/* role to take once USB data gets enabled again */
+	enum usb_role		pending_role;
 
 	enum usb_device_speed	override_usb_speed;
 	enum usb_device_speed	max_hw_supp_speed;
@@ -5281,15 +5284,13 @@ static enum usb_role dwc3_msm_usb_role_switch_get_role(struct usb_role_switch *s
 	return role;
 }
 
-static int dwc3_msm_set_role(struct dwc3_msm *mdwc, enum usb_role role)
+/*
+ * Called with role_switch_mutex held. Returns true if the caller has to run the
+ * state machine after it released the mutex.
+ */
+static bool __dwc3_msm_set_role(struct dwc3_msm *mdwc, enum usb_role role)
 {
-	enum usb_role cur_role;
-
-	if (!dwc3_msm_role_allowed(mdwc, role))
-		return -EINVAL;
-
-	mutex_lock(&mdwc->role_switch_mutex);
-	cur_role = dwc3_msm_get_role(mdwc);
+	enum usb_role cur_role = dwc3_msm_get_role(mdwc);
 
 	dbg_log_string("cur_role:%s new_role:%s refcnt:%d\n", dwc3_msm_usb_role_string(cur_role),
 				dwc3_msm_usb_role_string(role), mdwc->refcnt_dp_usb);
@@ -5301,8 +5302,7 @@ static int dwc3_msm_set_role(struct dwc3_msm *mdwc, enum usb_role role)
 	 */
 	if (mdwc->drd_state != DRD_STATE_UNDEFINED && cur_role == role) {
 		dbg_log_string("no USB role change");
-		mutex_unlock(&mdwc->role_switch_mutex);
-		return 0;
+		return false;
 	}
 
 	switch (role) {
@@ -5325,8 +5325,7 @@ static int dwc3_msm_set_role(struct dwc3_msm *mdwc, enum usb_role role)
 			mdwc->refcnt_dp_usb--;
 			dbg_log_string("DP (%d)session active, refcnt:%d\n",
 					mdwc->dp_state, mdwc->refcnt_dp_usb);
-			mutex_unlock(&mdwc->role_switch_mutex);
-			return 0;
+			return false;
 		}
 
 		mdwc->vbus_active = false;
@@ -5336,9 +5335,27 @@ static int dwc3_msm_set_role(struct dwc3_msm *mdwc, enum usb_role role)
 	}
 	dbg_log_string("new_role:%s refcnt:%d\n",
 		dwc3_msm_usb_role_string(role), mdwc->refcnt_dp_usb);
+
+	return true;
+}
+
+static int dwc3_msm_set_role(struct dwc3_msm *mdwc, enum usb_role role)
+{
+	bool changed;
+
+	if (!dwc3_msm_role_allowed(mdwc, role))
+		return -EINVAL;
+
+	mutex_lock(&mdwc->role_switch_mutex);
+	if (!mdwc->usb_data_enabled) {
+		mdwc->pending_role = role;
+		role = USB_ROLE_NONE;
+	}
+	changed = __dwc3_msm_set_role(mdwc, role);
 	mutex_unlock(&mdwc->role_switch_mutex);
 
-	dwc3_ext_event_notify(mdwc);
+	if (changed)
+		dwc3_ext_event_notify(mdwc);
 	return 0;
 }
 
@@ -5665,6 +5682,42 @@ static ssize_t dynamic_disable_store(struct device *dev, struct device_attribute
 }
 static DEVICE_ATTR_WO(dynamic_disable);
 
+static ssize_t usb_data_enabled_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct dwc3_msm *mdwc = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n",
+			  mdwc->usb_data_enabled ? "enabled" : "disabled");
+}
+
+/* While USB data is disabled, a cable only charges */
+static ssize_t usb_data_enabled_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct dwc3_msm *mdwc = dev_get_drvdata(dev);
+	bool enabled, changed = false;
+
+	if (kstrtobool(buf, &enabled))
+		return -EINVAL;
+
+	mutex_lock(&mdwc->role_switch_mutex);
+	if (enabled && !mdwc->usb_data_enabled) {
+		changed = __dwc3_msm_set_role(mdwc, mdwc->pending_role);
+	} else if (!enabled && mdwc->usb_data_enabled) {
+		mdwc->pending_role = dwc3_msm_get_role(mdwc);
+		changed = __dwc3_msm_set_role(mdwc, USB_ROLE_NONE);
+	}
+	mdwc->usb_data_enabled = enabled;
+	mutex_unlock(&mdwc->role_switch_mutex);
+
+	if (changed)
+		dwc3_ext_event_notify(mdwc);
+
+	return count;
+}
+static DEVICE_ATTR_RW(usb_data_enabled);
+
 static struct attribute *dwc3_msm_attrs[] = {
 	&dev_attr_orientation.attr,
 	&dev_attr_mode.attr,
@@ -5673,6 +5726,7 @@ static struct attribute *dwc3_msm_attrs[] = {
 	&dev_attr_enable_l1_suspend.attr,
 	&dev_attr_xhci_test.attr,
 	&dev_attr_dynamic_disable.attr,
+	&dev_attr_usb_data_enabled.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(dwc3_msm);
@@ -6759,6 +6813,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 
 	mutex_init(&mdwc->suspend_resume_mutex);
 	mutex_init(&mdwc->role_switch_mutex);
+	mdwc->usb_data_enabled = true;
 
 	if (of_property_read_bool(node, "usb-role-switch")) {
 		struct usb_role_switch_desc role_desc = {
