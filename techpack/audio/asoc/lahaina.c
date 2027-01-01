@@ -5779,13 +5779,14 @@ static int msm_mi2s_snd_startup(struct snd_pcm_substream *substream)
 			atomic_inc(&(pdata->mi2s_gpio_ref_count[index]));
 		}
 
+		/* The stub codec has none of these callbacks: -ENOTSUPP is fine */
 		for(i = 0; i < rtd->dai_link->num_codecs; i++) {
 			ret = snd_soc_dai_set_fmt(codec_dais[i],
 				SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_I2S);
-			if (ret) {
+			if (ret && ret != -ENOTSUPP) {
 				dev_err(rtd->card->dev, "%s: Failed to set codec fmt, error %d\n",
 					__func__, ret);
-				return ret;
+				goto clk_off;
 			}
 
 			ret = snd_soc_component_set_sysclk(codec_dais[i]->component, 0, 0,
@@ -5794,16 +5795,16 @@ static int msm_mi2s_snd_startup(struct snd_pcm_substream *substream)
 			if (ret && ret != -ENOTSUPP) {
 				dev_err(rtd->card->dev, "%s: Failed to set codec sycclk, error %d\n",
 					__func__, ret);
-				return ret;
+				goto clk_off;
 			}
 
 			ret = snd_soc_dai_set_sysclk(codec_dais[i], 0,
 				Q6AFE_LPASS_IBIT_CLK_1_P536_MHZ,
 				SND_SOC_CLOCK_IN);
-			if (ret) {
+			if (ret && ret != -ENOTSUPP) {
 				dev_err(rtd->card->dev, "%s: Failed to set dai sycclk, error %d\n",
 					__func__, ret);
-				return ret;
+				goto clk_off;
 			}
 		}
 	}
