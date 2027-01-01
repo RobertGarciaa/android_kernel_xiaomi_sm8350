@@ -5869,6 +5869,12 @@ static int fastrpc_session_alloc_locked(struct fastrpc_channel_ctx *chan,
 	struct fastrpc_apps *me = &gfa;
 	uint64_t idx = 0;
 	int err = 0;
+	/*
+	 * Only libraries which tell their PD type ask for a shared context
+	 * bank. Device trees without "pd-type" belong to older libraries: as
+	 * on 5.4, any free session is good for them, shared or not.
+	 */
+	bool any_cb = !sharedcb && !me->cb_pd_type;
 
 	/*
 	 * PD type can be either unused(DEFAULT_UNUSED) (or) if PD type
@@ -5878,7 +5884,7 @@ static int fastrpc_session_alloc_locked(struct fastrpc_channel_ctx *chan,
 		for (idx = 0; idx < chan->sesscount; ++idx) {
 			if (!chan->session[idx].used &&
 				chan->session[idx].smmu.secure == secure &&
-				chan->session[idx].smmu.sharedcb == sharedcb &&
+				(any_cb || chan->session[idx].smmu.sharedcb == sharedcb) &&
 				(pd_type == DEFAULT_UNUSED ||
 					chan->session[idx].smmu.pd_type == pd_type)) {
 				chan->session[idx].used = 1;
