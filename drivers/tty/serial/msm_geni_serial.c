@@ -4289,6 +4289,8 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 					     "%s: Failed to suspend ret=%d\n",
 					     __func__, ret);
 			if (ret == -EBUSY) {
+				/* The port has no user left who would try again */
+				pm_request_autosuspend(uport->dev);
 				do {
 					UART_LOG_DBG(msm_port->ipc_log_pwr, uport->dev,
 						     "%s: Failed to suspend ret:%d retry:%d\n",
@@ -4316,7 +4318,12 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 					     __func__);
 		}
 
-		if (!IS_ERR_OR_NULL(msm_port->serial_rsc.geni_gpio_shutdown)) {
+		/*
+		 * Leave the pins of a port that is still on alone, the next open
+		 * only sets them up when it has to resume the port.
+		 */
+		if (!IS_ERR_OR_NULL(msm_port->serial_rsc.geni_gpio_shutdown) &&
+		    pm_runtime_status_suspended(uport->dev)) {
 			ret = pinctrl_select_state(
 				msm_port->serial_rsc.geni_pinctrl,
 				msm_port->serial_rsc.geni_gpio_shutdown);
@@ -6205,6 +6212,13 @@ static int msm_geni_serial_runtime_suspend(struct device *dev)
 
 	UART_LOG_DBG(port->ipc_log_pwr, dev, "%s: End %d\n", __func__, ret);
 exit_runtime_suspend:
+	/*
+	 * The PM core only tries again when the port was used in the meantime.
+	 * Without that the port stays on, and geni_wake with it, until the next
+	 * transfer.
+	 */
+	if (ret == -EBUSY)
+		pm_runtime_mark_last_busy(dev);
 	mutex_unlock(&port->suspend_resume_lock);
 	return ret;
 }
