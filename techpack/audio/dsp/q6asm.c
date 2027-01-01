@@ -7428,6 +7428,14 @@ static int __q6asm_media_format_block_multi_ch_pcm_v5(struct audio_client *ac,
 			 PCM_FORMAT_MAX_NUM_CHANNEL_V8);
 	}
 
+	/* A channel without a position would be lost: use the default ones */
+	if (channels == 2 && (!channel_mapping[0] || !channel_mapping[1])) {
+		channel_mapping[0] = PCM_CHANNEL_FL;
+		channel_mapping[1] = PCM_CHANNEL_FR;
+	} else if (channels == 1) {
+		channel_mapping[0] = PCM_CHANNEL_FC;
+	}
+
 	rc = apr_send_pkt(ac->apr, (uint32_t *) &fmt);
 	if (rc < 0) {
 		pr_err("%s: Comamnd open failed %d\n", __func__, rc);
@@ -11407,6 +11415,10 @@ static int q6asm_get_asm_topology_apptype(struct q6asm_cal_info *cal_info, struc
 		cal_block->cal_info)->topology;
 	cal_info->app_type = ((struct audio_cal_info_asm_top *)
 		cal_block->cal_info)->app_type;
+
+	/* The DSP refuses a stream without a topology */
+	if (!cal_info->topology_id)
+		cal_info->topology_id = NULL_POPP_TOPOLOGY;
 
 	cal_utils_mark_cal_used(cal_block);
 
