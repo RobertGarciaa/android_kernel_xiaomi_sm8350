@@ -152,7 +152,7 @@ static struct adm_multi_ch_map port_channel_map[AFE_MAX_PORTS];
 static int adm_get_parameters[MAX_COPPS_PER_PORT * ADM_GET_PARAMETER_LENGTH];
 static int adm_module_topo_list[MAX_COPPS_PER_PORT *
 				ADM_GET_TOPO_MODULE_INSTANCE_LIST_LENGTH];
-static struct mutex dts_srs_lock;
+static DEFINE_MUTEX(dts_srs_lock);
 
 void msm_dts_srs_acquire_lock(void)
 {
