@@ -2786,21 +2786,25 @@ static void dp_sawf_dynamic_ast_update(struct htt_soc *soc, uint32_t *msg_word,
  * time_allow_print() - time allow print
  * @htt_bp_handler:	backpressure handler
  * @ring_id:		ring_id (index)
+ * @num_rings:		number of entries of @htt_bp_handler
  * @th_time:		threshold time
  *
  * Return: 1 for successfully saving timestamp in array
  *	and 0 for timestamp falling within 2 seconds after last one
  */
 static bool time_allow_print(struct bp_handler *htt_bp_handler,
-			     u_int8_t ring_id, u_int32_t th_time)
+			     u_int8_t ring_id, u_int8_t num_rings,
+			     u_int32_t th_time)
 {
 	unsigned long tstamp;
-	struct bp_handler *path = &htt_bp_handler[ring_id];
+	struct bp_handler *path;
 
-	tstamp = qdf_get_system_timestamp();
-
-	if (!path)
+	/* ring_id comes from the firmware */
+	if (!htt_bp_handler || ring_id >= num_rings)
 		return 0; //unable to print backpressure messages
+
+	path = &htt_bp_handler[ring_id];
+	tstamp = qdf_get_system_timestamp();
 
 	if (path->bp_start_tt == -1) {
 		path->bp_start_tt = tstamp;
@@ -3273,14 +3277,16 @@ static void dp_htt_bkp_event_alert(u_int32_t *msg_word, struct htt_soc *soc)
 
 	switch (ring_type) {
 	case HTT_SW_RING_TYPE_UMAC:
-		if (!time_allow_print(radio_tt->umac_path, ring_id, th_time))
+		if (!time_allow_print(radio_tt->umac_path, ring_id,
+				      HTT_SW_UMAC_RING_IDX_MAX, th_time))
 			return;
 		dp_htt_alert_print(msg_type, pdev, ring_id, hp_idx, tp_idx,
 				   bkp_time, radio_tt->umac_path,
 				   "HTT_SW_RING_TYPE_UMAC");
 	break;
 	case HTT_SW_RING_TYPE_LMAC:
-		if (!time_allow_print(radio_tt->lmac_path, ring_id, th_time))
+		if (!time_allow_print(radio_tt->lmac_path, ring_id,
+				      HTT_SW_LMAC_RING_IDX_MAX, th_time))
 			return;
 		dp_check_backpressure_in_monitor(ring_id, pdev);
 		dp_htt_alert_print(msg_type, pdev, ring_id, hp_idx, tp_idx,

@@ -335,7 +335,7 @@ long audio_in_ioctl(struct file *file,
 		 */
 		if ((cfg.buffer_size < (audio->min_frame_size +
 			sizeof(struct meta_out_dsp))) ||
-			(cfg.buffer_count < FRAME_NUM)) {
+			(cfg.buffer_count != FRAME_NUM)) {
 			rc = -EINVAL;
 			break;
 		}
@@ -535,7 +535,11 @@ long audio_in_compat_ioctl(struct file *file,
 		 */
 		if ((cfg.buffer_size < (audio->min_frame_size +
 			sizeof(struct meta_out_dsp))) ||
-			(cfg.buffer_count < FRAME_NUM)) {
+			(cfg.buffer_count != FRAME_NUM)) {
+			rc = -EINVAL;
+			break;
+		}
+		if (cfg.buffer_size > MAX_BUFFER_SIZE) {
 			rc = -EINVAL;
 			break;
 		}
