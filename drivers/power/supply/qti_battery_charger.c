@@ -1139,8 +1139,11 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
 				BATT_CHG_CTRL_LIM, val);
-	if (rc < 0)
+	if (rc < 0) {
+		/* Keep the old level, or the same value is ignored next time */
 		pr_err("Failed to set ccl:%d, rc=%d\n", val, rc);
+		return rc;
+	}
 
 	bcdev->curr_thermal_level = val;
 
@@ -1366,6 +1369,38 @@ static const struct thermal_zone_device_ops psy_tzd_ops = {
 	.get_temp = power_supply_read_temp,
 };
 
+static int battery_tcd_get_max_state(struct thermal_cooling_device *tcd,
+				     unsigned long *state)
+{
+	struct battery_chg_dev *bcdev = tcd->devdata;
+
+	*state = bcdev->num_thermal_levels - 1;
+
+	return 0;
+}
+
+static int battery_tcd_get_cur_state(struct thermal_cooling_device *tcd,
+				     unsigned long *state)
+{
+	struct battery_chg_dev *bcdev = tcd->devdata;
+
+	*state = bcdev->curr_thermal_level;
+
+	return 0;
+}
+
+static int battery_tcd_set_cur_state(struct thermal_cooling_device *tcd,
+				     unsigned long state)
+{
+	return battery_psy_set_charge_current(tcd->devdata, state);
+}
+
+static const struct thermal_cooling_device_ops battery_tcd_ops = {
+	.get_max_state = battery_tcd_get_max_state,
+	.get_cur_state = battery_tcd_get_cur_state,
+	.set_cur_state = battery_tcd_set_cur_state,
+};
+
 /*
  * Battery health in percent, as Android's health HAL looks for it: it reads
  * state_of_health in the battery's power supply directory when the file is
@@ -1397,6 +1432,7 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 {
 	struct power_supply_config psy_cfg = {};
 	struct power_supply_config batt_psy_cfg;
+	struct thermal_cooling_device *tcd;
 	int rc;
 	struct power_supply *psy;
 
@@ -1424,6 +1460,20 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 		if (rc)
 			pr_warn("Failed to enable battery thermal zone, rc=%d\n",
 				rc);
+	}
+
+	/*
+	 * The power supply core no longer registers a cooling device for
+	 * supplies with a charge control limit. The thermal daemon of the
+	 * vendor partition and the zone of the charger PMIC depend on it.
+	 */
+	if (bcdev->num_thermal_levels > 0) {
+		tcd = devm_thermal_of_cooling_device_register(bcdev->dev,
+					bcdev->dev->of_node, psy->desc->name,
+					bcdev, &battery_tcd_ops);
+		if (IS_ERR(tcd))
+			pr_warn("Failed to register battery cooling device, rc=%ld\n",
+				PTR_ERR(tcd));
 	}
 
 	bcdev->psy_list[PSY_TYPE_USB].psy =
@@ -1466,6 +1516,16 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 		if (rc < 0)
 			pr_err("Failed to set FCC (%u uA), rc=%d\n",
 				bcdev->last_fcc_ua, rc);
+	}
+
+	/* The restarted firmware does not know the thermal level */
+	if (bcdev->curr_thermal_level) {
+		rc = write_property_id(bcdev,
+				&bcdev->psy_list[PSY_TYPE_BATTERY],
+				BATT_CHG_CTRL_LIM, bcdev->curr_thermal_level);
+		if (rc < 0)
+			pr_err("Failed to set ccl:%d, rc=%d\n",
+				bcdev->curr_thermal_level, rc);
 	}
 
 	if (bcdev->usb_icl_ua) {
