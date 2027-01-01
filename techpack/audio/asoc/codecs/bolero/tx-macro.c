@@ -45,9 +45,15 @@
 #define TX_MACRO_ADC_MODE_CFG0_SHIFT 1
 
 #define TX_MACRO_DMIC_UNMUTE_DELAY_MS	40
-#define TX_MACRO_AMIC_UNMUTE_DELAY_MS	100
-#define TX_MACRO_DMIC_HPF_DELAY_MS	300
-#define TX_MACRO_AMIC_HPF_DELAY_MS	300
+#define TX_MACRO_AMIC_UNMUTE_DELAY_MS	200
+#define TX_MACRO_DMIC_HPF_DELAY_MS	200
+#define TX_MACRO_AMIC_HPF_DELAY_MS	100
+
+/* The headset microphone is on DEC2 */
+#define TX_MACRO_HS_UNPLUG_MUTE_MS	1200
+#define TX_MACRO_HS_UNPLUG_MUTE_GAIN	0xac
+
+static struct tx_macro_priv *g_tx_priv;
 
 static int tx_amic_unmute_delay = TX_MACRO_AMIC_UNMUTE_DELAY_MS;
 module_param(tx_amic_unmute_delay, int, 0664);
@@ -163,7 +169,9 @@ struct tx_macro_priv {
 	struct work_struct tx_macro_add_child_devices_work;
 	struct hpf_work tx_hpf_work[NUM_DECIMATORS];
 	struct tx_mute_work tx_mute_dwork[NUM_DECIMATORS];
+	struct delayed_work tx_hs_unmute_dwork;
 	u16 dmic_clk_div;
+	u16 reg_before_mute;
 	u32 version;
 	u32 is_used_tx_swr_gpio;
 	unsigned long active_ch_mask[TX_MACRO_MAX_DAIS];
@@ -576,11 +584,11 @@ static void tx_macro_tx_hpf_corner_freq_callback(struct work_struct *work)
 				dec_cfg_reg, TX_HPF_CUT_OFF_FREQ_MASK,
 				hpf_cut_off_freq << 5);
 		snd_soc_component_update_bits(component, hpf_gate_reg,
-						0x02, 0x02);
+						0x03, 0x02);
 		/* Minimum 1 clk cycle delay is required as per HW spec */
 		usleep_range(1000, 1010);
 		snd_soc_component_update_bits(component, hpf_gate_reg,
-						0x02, 0x00);
+						0x03, 0x01);
 	}
 }
 
@@ -606,6 +614,44 @@ static void tx_macro_mute_update_callback(struct work_struct *work)
 	dev_dbg(tx_priv->dev, "%s: decimator %u unmute\n",
 		__func__, decimator);
 }
+
+static void tx_macro_hs_unmute_dwork(struct work_struct *work)
+{
+	struct tx_macro_priv *tx_priv = container_of(to_delayed_work(work),
+				struct tx_macro_priv, tx_hs_unmute_dwork);
+	struct snd_soc_component *component = tx_priv->component;
+
+	if (!component)
+		return;
+
+	/* Keep a gain that was set for the next microphone in the meantime */
+	if (snd_soc_component_read(component, BOLERO_CDC_TX2_TX_VOL_CTL) ==
+						TX_MACRO_HS_UNPLUG_MUTE_GAIN)
+		snd_soc_component_write(component, BOLERO_CDC_TX2_TX_VOL_CTL,
+					tx_priv->reg_before_mute);
+}
+
+/* Hide the noise of the contacts while the plug of a headset is pulled out */
+void bolero_tx_macro_mute_hs(void)
+{
+	struct tx_macro_priv *tx_priv = g_tx_priv;
+	struct snd_soc_component *component = NULL;
+
+	if (!tx_priv || !tx_priv->component)
+		return;
+
+	component = tx_priv->component;
+	if (delayed_work_pending(&tx_priv->tx_hs_unmute_dwork))
+		return;
+
+	tx_priv->reg_before_mute = snd_soc_component_read(component,
+						BOLERO_CDC_TX2_TX_VOL_CTL);
+	snd_soc_component_write(component, BOLERO_CDC_TX2_TX_VOL_CTL,
+				TX_MACRO_HS_UNPLUG_MUTE_GAIN);
+	schedule_delayed_work(&tx_priv->tx_hs_unmute_dwork,
+			      msecs_to_jiffies(TX_MACRO_HS_UNPLUG_MUTE_MS));
+}
+EXPORT_SYMBOL(bolero_tx_macro_mute_hs);
 
 static int tx_macro_put_dec_enum(struct snd_kcontrol *kcontrol,
 			      struct snd_ctl_elem_value *ucontrol)
@@ -1114,18 +1160,18 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 				hpf_gate_reg, 0x03, 0x02);
 		if (!is_smic_enabled(component, decimator))
 			snd_soc_component_update_bits(component,
-				hpf_gate_reg, 0x03, 0x00);
-		snd_soc_component_update_bits(component,
-				hpf_gate_reg, 0x03, 0x01);
+				hpf_gate_reg, 0x02, 0x00);
 		/*
 		 * 6ms delay is required as per HW spec
 		 */
 		usleep_range(6000, 6010);
+		snd_soc_component_update_bits(component,
+				hpf_gate_reg, 0x02, 0x00);
 		/* apply gain after decimator is enabled */
 		snd_soc_component_write(component, tx_gain_ctl_reg,
 			      snd_soc_component_read(component,
 					tx_gain_ctl_reg));
-		if (tx_priv->bcs_enable) {
+		if (tx_priv->bcs_enable && decimator == 0) {
 			if (tx_priv->version == BOLERO_VERSION_2_1)
 				snd_soc_component_update_bits(component,
 					BOLERO_CDC_VA_TOP_CSR_SWR_CTRL, 0x0F,
@@ -1219,7 +1265,7 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 			dec_cfg_reg, 0x06, 0x00);
 		snd_soc_component_update_bits(component, tx_vol_ctl_reg,
 						0x10, 0x00);
-		if (tx_priv->bcs_enable) {
+		if (tx_priv->bcs_enable && decimator == 0) {
 			snd_soc_component_update_bits(component, dec_cfg_reg,
 					0x01, 0x00);
 			snd_soc_component_update_bits(component,
@@ -3187,7 +3233,10 @@ static int tx_macro_init(struct snd_soc_component *component)
 		INIT_DELAYED_WORK(&tx_priv->tx_mute_dwork[i].dwork,
 			  tx_macro_mute_update_callback);
 	}
+	INIT_DELAYED_WORK(&tx_priv->tx_hs_unmute_dwork,
+			  tx_macro_hs_unmute_dwork);
 	tx_priv->component = component;
+	g_tx_priv = tx_priv;
 
 	for (i = 0; i < ARRAY_SIZE(tx_macro_reg_init); i++)
 		snd_soc_component_update_bits(component,
@@ -3206,6 +3255,8 @@ static int tx_macro_deinit(struct snd_soc_component *component)
 	if (!tx_macro_get_data(component, &tx_dev, &tx_priv, __func__))
 		return -EINVAL;
 
+	g_tx_priv = NULL;
+	cancel_delayed_work_sync(&tx_priv->tx_hs_unmute_dwork);
 	tx_priv->component = NULL;
 	return 0;
 }
