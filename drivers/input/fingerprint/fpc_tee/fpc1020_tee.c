@@ -838,19 +838,27 @@ static ssize_t power_cfg_set(struct device *dev,
 				  const char *buf, size_t count)
 {
 	int rc = 0;
+	int cfg;
 	struct fpc1020_data *fpc1020 = dev_get_drvdata(dev);
+
+	if (!strncmp(buf, "1V8", strlen("1V8")))
+		cfg = 0;
+	else if (!strncmp(buf, "3V3", strlen("3V3")))
+		cfg = 1;
+	else
+		return -EINVAL;
 
 	mutex_lock(&fpc1020->lock);
 
-	if (fpc1020->prepared || !IS_ERR_OR_NULL(vreg)) {
+	/*
+	 * Only a change has to wait until the sensor is off. The fingerprint
+	 * service writes the same value again when it restarts after a crash,
+	 * with the sensor still powered, and gives up if that fails.
+	 */
+	if (cfg != power_cfg && (fpc1020->prepared || !IS_ERR_OR_NULL(vreg)))
 		rc = -EBUSY;
-	} else if (!strncmp(buf, "1V8", strlen("1V8"))) {
-		power_cfg = 0;
-	} else if (!strncmp(buf, "3V3", strlen("3V3"))) {
-		power_cfg = 1;
-	} else {
-		rc = -EINVAL;
-	}
+	else
+		power_cfg = cfg;
 
 	mutex_unlock(&fpc1020->lock);
 
