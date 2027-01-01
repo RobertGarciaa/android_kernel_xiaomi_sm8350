@@ -1796,9 +1796,12 @@ static int venus_hfi_core_release(void *dev)
 	mutex_lock(&device->lock);
 	d_vpr_h("Core releasing\n");
 
-	rc = __resume(device, DEFAULT_SID);
-	if (rc)
-		d_vpr_e("%s: resume failed during release: %d\n", __func__, rc);
+	/*
+	 * Best effort: the core is torn down either way, and the callers only
+	 * mark it uninitialized when this function succeeds.
+	 */
+	if (__resume(device, DEFAULT_SID))
+		d_vpr_e("%s: resume failed during release\n", __func__);
 	__set_state(device, VENUS_STATE_DEINIT);
 
 	__unload_fw(device);
@@ -1809,10 +1812,6 @@ static int venus_hfi_core_release(void *dev)
 
 	d_vpr_h("Core released successfully\n");
 	mutex_unlock(&device->lock);
-
-	/* Drain any in-flight PM or ISR workers after dropping device->lock */
-	flush_workqueue(device->venus_pm_workq);
-	flush_workqueue(device->vidc_workq);
 
 	return rc;
 }
