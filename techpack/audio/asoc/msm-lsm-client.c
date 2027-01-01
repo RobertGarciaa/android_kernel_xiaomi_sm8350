@@ -43,6 +43,7 @@
 #define CAPTURE_MIN_PERIOD_SIZE     320
 #define LISTEN_MAX_STATUS_PAYLOAD_SIZE 256
 
+#define WAKELOCK_TIMEOUT	2000
 
 #define LAB_BUFFER_ALLOC 1
 #define LAB_BUFFER_DEALLOC 0
@@ -159,6 +160,7 @@ struct lsm_priv {
 	int xrun_count;
 	int xrun_index;
 	spinlock_t xrun_lock;
+	struct wakeup_source *ws;
 };
 
 enum { /* lsm session states */
@@ -177,6 +179,7 @@ static void msm_lsm_priv_release(struct kref *ref)
 	kfree(prtd->det_event);
 	prtd->det_event = NULL;
 	spin_unlock_irqrestore(&prtd->event_lock, flags);
+	wakeup_source_unregister(prtd->ws);
 	mutex_destroy(&prtd->lsm_api_lock);
 	kfree(prtd);
 }
@@ -301,6 +304,8 @@ static void lsm_event_handler(uint32_t opcode, uint32_t token,
 	}
 	rtd = substream->private_data;
 
+	/* Until user space has read the event or takes its own wake lock */
+	pm_wakeup_ws_event(prtd->ws, WAKELOCK_TIMEOUT, true);
 	dev_dbg(rtd->dev, "%s: opcode %x\n", __func__, opcode);
 	switch (opcode) {
 	case LSM_DATA_EVENT_READ_DONE: {
@@ -2003,6 +2008,7 @@ static int msm_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 		dev_err(rtd->dev, "%s: cmd 0x%x failed %d\n",
 			__func__, cmd, rc);
 
+	__pm_relax(prtd->ws);
 	return rc;
 }
 
@@ -3189,6 +3195,7 @@ static int msm_lsm_open(struct snd_soc_component *component, struct snd_pcm_subs
 	for (i = 0; i < LSM_MAX_STAGES_PER_SESSION; i++)
 		INIT_LIST_HEAD(&prtd->lsm_client->stage_cfg[i].sound_models);
 
+	prtd->ws = wakeup_source_register(rtd->dev, "lsm-client");
 
 #ifdef ENABLE_SVA_MIXER_CTL
 	if (substream->pcm && component && component->dev) {
