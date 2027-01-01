@@ -507,7 +507,7 @@ static int compat_get_fastrpc_ioctl_mem_map(
 	err |= get_user(u, &map32->m.flags);
 	memcpy(&map->m.flags, &u, sizeof(u));
 	err |= get_user(p, &map32->m.vaddrin);
-	memcpy(&map->m.vaddrin, &s, sizeof(s));
+	memcpy(&map->m.vaddrin, &p, sizeof(p));
 	err |= get_user(s, &map32->m.length);
 	memcpy(&map->m.length, &s, sizeof(s));
 	err |= get_user(u, &map32->m.attrs);
