@@ -1100,6 +1100,9 @@ static struct snd_soc_component_driver msm_soc_component = {
 	.prepare		= msm_pcm_prepare,
 	.trigger		= msm_pcm_trigger,
 	.ioctl		= msm_pcm_ioctl,
+#if IS_ENABLED(CONFIG_AUDIO_QGKI)
+	.compat_ioctl	= msm_pcm_ioctl,
+#endif /* CONFIG_AUDIO_QGKI */
 };
 
 static int msm_pcm_probe(struct platform_device *pdev)
