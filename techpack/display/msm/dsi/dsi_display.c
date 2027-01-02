@@ -8971,6 +8971,12 @@ int dsi_display_enable(struct dsi_display *display)
 			return -EINVAL;
 		}
 
+		/*
+		 * The panel is lit already. The LP property does not change
+		 * before the first screen off, so nothing else sets this and
+		 * dsi_display_check_status() would skip every check until then.
+		 */
+		display->panel->power_mode = SDE_MODE_DPMS_ON;
 		display->panel->panel_initialized = true;
 		DSI_DEBUG("cont splash enabled, display enable not required\n");
 		dsi_display_panel_id_notification(display);
