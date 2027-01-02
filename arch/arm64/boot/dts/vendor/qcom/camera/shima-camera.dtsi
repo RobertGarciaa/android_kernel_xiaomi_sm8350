@@ -462,7 +462,9 @@
 				<&apps_smmu 0x2C60 0x400>,
 				<&apps_smmu 0x2820 0x400>,
 				<&apps_smmu 0x2C20 0x400>;
-			qcom,iommu-dma-addr-pool = <0x10c00000 0xee300000>;
+			/* Leaves out iova-region-discard: the ICP cannot use it */
+			qcom,iommu-dma-addr-pool = <0x10c00000 0xcf300000>,
+				<0xe0200000 0x1ed00000>;
 			dma-coherent-hint-cached;
 			iova-region-discard = <0xdff00000 0x300000>;
 			cam-smmu-label = "icp";
