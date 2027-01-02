@@ -714,12 +714,23 @@ static int ipa3_qmi_init_modem_send_sync_msg(void)
 		req.is_ssr_bootup = 1;
 	}
 
-	req.hw_fiter_stats_info_valid = true;
-	req.hw_filter_stats_info.hw_filter_stats_start_addr =
-		IPA_MEM_PART(stats_fnr_ofst);
-	req.hw_filter_stats_info.hw_filter_stats_size = IPA_Q6_FNR_STATS_SIZE;
-	req.hw_filter_stats_info.hw_filter_stats_start_index = IPA_Q6_FNR_START_IDX;
-	req.hw_filter_stats_info.hw_filter_stats_end_index = IPA_Q6_FNR_END_IDX;
+	/*
+	 * The counters of the modem follow those of the AP. Older IPA versions
+	 * have no room for them: their partition ends with the last counter of
+	 * the AP, and the drop statistics and the memory of the modem follow.
+	 */
+	if (IPA_MEM_PART(stats_fnr_size) >=
+		IPA_Q6_FNR_END_IDX * IPA_Q6_FNR_CNT_SIZE) {
+		req.hw_fiter_stats_info_valid = true;
+		req.hw_filter_stats_info.hw_filter_stats_start_addr =
+			IPA_MEM_PART(stats_fnr_ofst);
+		req.hw_filter_stats_info.hw_filter_stats_size =
+			IPA_Q6_FNR_STATS_SIZE;
+		req.hw_filter_stats_info.hw_filter_stats_start_index =
+			IPA_Q6_FNR_START_IDX;
+		req.hw_filter_stats_info.hw_filter_stats_end_index =
+			IPA_Q6_FNR_END_IDX;
+	}
 
 	req.smem_info_valid = true;
 	req.smem_info.size = ipa3_ctx->ipa_smem_size;
