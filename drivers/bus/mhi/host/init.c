@@ -1179,24 +1179,13 @@ int mhi_prepare_for_power_up(struct mhi_controller *mhi_cntrl)
 	if (mhi_cntrl->rddm_size) {
 		/*
 		 * This controller supports RDDM, so we need to manually clear
-		 * BHIE RX registers since POR values are undefined.
+		 * BHIE RX registers since POR values are undefined. Use 32-bit
+		 * writes to avoid multi-DWORD PCIe writes on endpoints that
+		 * reject them.
 		 */
-		if (!((uintptr_t)(mhi_cntrl->bhie + BHIE_RXVECADDR_LOW_OFFS) & 0x0f)) {
-			memset_io(mhi_cntrl->bhie + BHIE_RXVECADDR_LOW_OFFS,
-			 0, BHIE_RXVECSTATUS_OFFS - BHIE_RXVECADDR_LOW_OFFS +
-			 4);
-		} else {
-			for (offset = BHIE_RXVECADDR_LOW_OFFS;
-				offset <= BHIE_RXVECSTATUS_OFFS - BHIE_RXVECADDR_LOW_OFFS;
-				offset += 4) {
-				mhi_write_reg(mhi_cntrl, mhi_cntrl->bhie, offset, 0);
-				if (!((uintptr_t)(mhi_cntrl->bhie + offset + 4) & 0x0f))
-					break;
-			}
-			if (offset <= BHIE_RXVECSTATUS_OFFS - BHIE_RXVECADDR_LOW_OFFS)
-				memset_io(mhi_cntrl->bhie + offset + 4,
-					0, BHIE_RXVECSTATUS_OFFS - offset);
-		}
+		for (offset = BHIE_RXVECADDR_LOW_OFFS;
+		     offset <= BHIE_RXVECSTATUS_OFFS; offset += sizeof(u32))
+			mhi_write_reg(mhi_cntrl, mhi_cntrl->bhie, offset, 0);
 		/*
 		 * Allocate RDDM table for debugging purpose if specified
 		 */
