@@ -554,6 +554,7 @@ static void msm_geni_serial_power_off(struct uart_port *uport);
 static int msm_geni_serial_poll_bit(struct uart_port *uport,
 				int offset, int bit_field, bool set);
 static void msm_geni_serial_stop_rx(struct uart_port *uport);
+static int stop_rx_sequencer(struct uart_port *uport);
 static int msm_geni_serial_runtime_resume(struct device *dev);
 static int msm_geni_serial_runtime_suspend(struct device *dev);
 static int msm_geni_serial_get_ver_info(struct uart_port *uport);
@@ -586,13 +587,6 @@ static void setup_config0_tre(struct uart_port *uport,
 			      unsigned int rx_parity, unsigned int loopback);
 static void msm_geni_uart_gsi_tx_cb(void *ptr);
 static void msm_geni_uart_gsi_rx_cb(void *ptr);
-
-static bool device_pending_suspend(struct uart_port *uport)
-{
-	int usage_count = atomic_read(&uport->dev->power.usage_count);
-
-	return (pm_runtime_status_suspended(uport->dev) && !usage_count);
-}
 
 /*
  * geni_se_dump_dbg_regs() - Dumps uart debug registers content for debug
@@ -627,9 +621,9 @@ void geni_se_dump_dbg_regs(struct uart_port *uport)
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
 	void __iomem *base = uport->membase;
 
-	if (device_pending_suspend(uport)) {
+	if (!pm_runtime_active(uport->dev)) {
 		UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-			     "%s: Device is suspended, Return\n", __func__);
+			     "%s: Device is not active, Return\n", __func__);
 		return;
 	}
 
@@ -1476,9 +1470,9 @@ static void msm_geni_serial_break_ctl(struct uart_port *uport, int ctl)
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
 	int ret = 0;
 
-	if (!uart_console(uport) && device_pending_suspend(uport)) {
+	if (!uart_console(uport) && !pm_runtime_active(uport->dev)) {
 		UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-			"%s.Device is suspended, %s\n",
+			"%s.Device is not active, %s\n",
 			__func__, current->comm);
 		return;
 	}
@@ -1521,9 +1515,9 @@ static unsigned int msm_geni_serial_get_mctrl(struct uart_port *uport)
 					__func__, current->comm);
 			return mctrl;
 		}
-		if (device_pending_suspend(uport)) {
+		if (!pm_runtime_active(uport->dev)) {
 			UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-					"%s.Device is suspended, %s\n",
+					"%s.Device is not active, %s\n",
 					__func__, current->comm);
 			mutex_unlock(&port->suspend_resume_lock);
 			return mctrl | TIOCM_CTS;
@@ -1573,9 +1567,9 @@ static void msm_geni_serial_set_mctrl(struct uart_port *uport,
 		return;
 	}
 
-	if (device_pending_suspend(uport)) {
+	if (!uart_console(uport) && !pm_runtime_active(uport->dev)) {
 		UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-			     "%s.Device is suspended, %s: mctrl=0x%x\n",
+			     "%s.Device is not active, %s: mctrl=0x%x\n",
 			     __func__, current->comm, mctrl);
 		return;
 	}
@@ -2895,10 +2889,9 @@ static void msm_geni_serial_stop_tx(struct uart_port *uport)
 {
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
 
-	if (!uart_console(uport) && device_pending_suspend(uport)) {
-		dev_err(uport->dev, "%s.Device is suspended.\n", __func__);
+	if (!uart_console(uport) && !pm_runtime_active(uport->dev)) {
 		UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-				"%s.Device is suspended.\n", __func__);
+				"%s.Device is not active.\n", __func__);
 		return;
 	}
 	stop_tx_sequencer(uport);
@@ -2946,7 +2939,8 @@ static void start_rx_sequencer(struct uart_port *uport)
 			geni_se_common_rx_dma_start(uport->membase, DMA_RX_BUF_SIZE,
 								&port->rx_dma);
 		}
-		msm_geni_serial_stop_rx(uport);
+		/* The port is not active yet when it is being resumed */
+		stop_rx_sequencer(uport);
 	}
 
 	if (port->xfer_mode == GENI_SE_DMA) {
@@ -2975,10 +2969,9 @@ static void msm_geni_serial_start_rx(struct uart_port *uport)
 {
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
 
-	if (!uart_console(uport) && device_pending_suspend(uport)) {
-		dev_err(uport->dev, "%s.Device is suspended.\n", __func__);
+	if (!uart_console(uport) && !pm_runtime_active(uport->dev)) {
 		UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-				"%s.Device is suspended.\n", __func__);
+				"%s.Device is not active.\n", __func__);
 		return;
 	}
 	start_rx_sequencer(&port->uport);
@@ -3282,9 +3275,9 @@ static void msm_geni_serial_stop_rx(struct uart_port *uport)
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
 	int ret;
 
-	if (!uart_console(uport) && device_pending_suspend(uport)) {
+	if (!uart_console(uport) && !pm_runtime_active(uport->dev)) {
 		UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-				"%s.Device is suspended.\n", __func__);
+				"%s.Device is not active.\n", __func__);
 		complete(&port->xfer);
 		return;
 	}
@@ -4192,7 +4185,6 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 	struct device *tx_dev = msm_port->wrapper_dev;
 	int ret = 0, j = 0, i, timeout;
 	unsigned long long start_time;
-	int usage_count = atomic_read(&uport->dev->power.usage_count);
 
 	UART_LOG_DBG(msm_port->ipc_log_misc, uport->dev, "%s: %d\n", __func__, true);
 	msm_port->port_state = UART_PORT_SHUTDOWN_IN_PROGRESS;
@@ -4210,7 +4202,8 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 		console_suspend(uport->cons);
 		disable_irq(uport->irq);
 	} else {
-		if (!usage_count)
+		/* The wakeup work above may have dropped the last vote */
+		if (!atomic_read(&uport->dev->power.usage_count))
 			msm_geni_serial_power_on(uport);
 
 		if (msm_port->xfer_mode == GENI_GPI_DMA) {
@@ -4297,7 +4290,7 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 						     __func__, ret, j);
 					/* Sleep for 50msecs and check if port is suspended */
 					usleep_range(45000, 50000);
-					if (device_pending_suspend(uport)) {
+					if (pm_runtime_status_suspended(uport->dev)) {
 						UART_LOG_DBG(msm_port->ipc_log_pwr, uport->dev,
 							     "%s Uport Suspended\n", __func__);
 						ret = 0;
@@ -4309,7 +4302,7 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 		}
 
 		if (j == SUSPEND_RETRY_COUNT + 1) {
-			if (device_pending_suspend(uport))
+			if (pm_runtime_status_suspended(uport->dev))
 				UART_LOG_DBG(msm_port->ipc_log_pwr, uport->dev,
 					     "%s Uport Suspended\n", __func__);
 			else
@@ -4918,7 +4911,7 @@ static unsigned int msm_geni_serial_tx_empty(struct uart_port *uport)
 	unsigned int is_tx_empty = 1;
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
 
-	if (!uart_console(uport) && device_pending_suspend(uport))
+	if (!uart_console(uport) && !pm_runtime_active(uport->dev))
 		return 1;
 
 	if (port->xfer_mode == GENI_SE_DMA)
@@ -5969,6 +5962,13 @@ static int msm_geni_serial_probe(struct platform_device *pdev)
 	ret = uart_add_one_port(drv, uport);
 	if (ret)
 		dev_err(&pdev->dev, "Failed to register uart_port: %d\n", ret);
+
+	/*
+	 * The serial core adds a child device that stays on for 500 ms after
+	 * each transfer. The port has its own, shorter delay.
+	 */
+	if (!ret && !is_console)
+		pm_suspend_ignore_children(uport->dev, true);
 
 	msm_geni_check_stop_engine(uport);
 
