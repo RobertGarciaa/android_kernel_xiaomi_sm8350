@@ -90,6 +90,27 @@
 	cd-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
 };
 
+/*
+ * The upstream sdhci-msm does not read the qcom,vdd* properties above. It takes
+ * the voltages from the limits of the two supplies.
+ */
+&L6C {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <2960000>;
+};
+
+&L9C {
+	regulator-min-microvolt = <2960000>;
+	regulator-max-microvolt = <2960000>;
+};
+
+&apps_rsc {
+	rpmh-regulator-ldoc6 {
+		/* it asks for 22 mA, which needs the high power mode */
+		qcom,mode-threshold-currents = <0 10000>;
+	};
+};
+
 &ufsphy_mem {
 	compatible = "qcom,ufs-phy-qmp-v4-lahaina";
 
