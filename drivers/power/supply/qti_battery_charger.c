@@ -162,6 +162,7 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 		WRITE_ONCE(bcdev->expected_opcode, U32_MAX);
 		WRITE_ONCE(bcdev->expected_prop_id, -1);
 	}
+	WRITE_ONCE(bcdev->error_prop, false);
 	reinit_completion(&bcdev->ack);
 
 	/*
@@ -195,7 +196,8 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 			return -ETIMEDOUT;
 		}
 
-		rc = 0;
+		/* The firmware answered at once, but with an error */
+		rc = READ_ONCE(bcdev->error_prop) ? -ENODATA : 0;
 	}
 	WRITE_ONCE(bcdev->expected_opcode, U32_MAX);
 	WRITE_ONCE(bcdev->expected_prop_id, -1);
@@ -338,7 +340,7 @@ int qti_battery_charger_get_prop(const char *name,
 EXPORT_SYMBOL(qti_battery_charger_get_prop);
 
 static bool validate_message(struct battery_charger_resp_msg *resp_msg,
-				size_t len)
+				size_t len, bool *error)
 {
 	struct xm_verify_digest_resp_msg *verify_digest_resp_msg = (struct xm_verify_digest_resp_msg *)resp_msg;
 	struct xm_ss_auth_resp_msg *ss_auth_resp_msg = (struct xm_ss_auth_resp_msg *)resp_msg;
@@ -354,9 +356,10 @@ static bool validate_message(struct battery_charger_resp_msg *resp_msg,
 	}
 
 	if (resp_msg->ret_code) {
-		pr_err("Error in response for opcode %#x prop_id %u, rc=%d\n",
+		pr_err_ratelimited("Error in response for opcode %#x prop_id %u, rc=%d\n",
 			resp_msg->hdr.opcode, resp_msg->property_id,
 			(int)resp_msg->ret_code);
+		*error = true;
 		return false;
 	}
 
@@ -380,6 +383,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	struct wireless_fw_get_version_resp *fw_ver_msg;
 	struct psy_state *pst;
 	bool ack_set = false;
+	bool error = false;
 
 	switch (resp_msg->hdr.opcode) {
 	case BC_BATTERY_STATUS_GET:
@@ -395,7 +399,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		}
 
 		/* Other response should be of same type as they've u32 value */
-		if (validate_message(resp_msg, len) &&
+		if (validate_message(resp_msg, len, &error) &&
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
@@ -404,7 +408,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	case BC_USB_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
-		if (validate_message(resp_msg, len) &&
+		if (validate_message(resp_msg, len, &error) &&
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			if (resp_msg->property_id == USB_ADAP_TYPE) {
@@ -439,7 +443,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 			break;
 		}
 
-		if (validate_message(resp_msg, len) &&
+		if (validate_message(resp_msg, len, &error) &&
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
@@ -460,7 +464,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 			ack_set = true;
 			break;
 		}
-		if (validate_message(resp_msg, len) &&
+		if (validate_message(resp_msg, len, &error) &&
 			resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
@@ -471,7 +475,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	case BC_USB_STATUS_SET:
 	case BC_WLS_STATUS_SET:
 	case BC_XM_STATUS_SET:
-		if (validate_message(data, len))
+		if (validate_message(data, len, &error))
 			ack_set = true;
 
 		break;
@@ -528,14 +532,16 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	}
 
-	if (ack_set &&
+	if ((ack_set || error) &&
 	    resp_msg->hdr.opcode == READ_ONCE(bcdev->expected_opcode)) {
 		int exp_prop = READ_ONCE(bcdev->expected_prop_id);
 
 		if (exp_prop < 0 ||
 		    (len >= sizeof(*resp_msg) &&
-		     resp_msg->property_id == (u32)exp_prop))
+		     resp_msg->property_id == (u32)exp_prop)) {
+			WRITE_ONCE(bcdev->error_prop, error);
 			complete(&bcdev->ack);
+		}
 	}
 }
 

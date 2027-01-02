@@ -24,6 +24,7 @@
 #include <linux/soc/qcom/pmic_glink.h>
 
 #define NUM_LOG_PAGES		10
+#define GLINK_WRITE_RETRIES	5
 
 #define pmic_glink_dbg(pgdev, fmt, ...) \
 	do { \
@@ -245,6 +246,7 @@ static struct pmic_glink_dev *get_pmic_glink_from_rpdev(
 int pmic_glink_write(struct pmic_glink_client *client, void *data,
 			size_t len)
 {
+	int retries = GLINK_WRITE_RETRIES;
 	int rc;
 
 	if (!client || !client->pgdev || !client->name)
@@ -258,8 +260,14 @@ int pmic_glink_write(struct pmic_glink_client *client, void *data,
 		return -ENOTCONN;
 	}
 
+	/* The remote side may have no receive buffer ready for a moment */
 	mutex_lock(&client->lock);
-	rc = rpmsg_send(client->pgdev->rpdev->ept, data, len);
+	do {
+		rc = rpmsg_send(client->pgdev->rpdev->ept, data, len);
+		if (rc != -ECANCELED && rc != -EAGAIN)
+			break;
+		usleep_range(10000, 11000);
+	} while (--retries > 0);
 	mutex_unlock(&client->lock);
 	up_read(&client->pgdev->rpdev_sem);
 

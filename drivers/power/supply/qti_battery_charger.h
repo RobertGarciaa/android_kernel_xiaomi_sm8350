@@ -519,6 +519,7 @@ struct battery_chg_dev {
 	struct delayed_work		charger_debug_info_print_work;
 	u32				expected_opcode;
 	int				expected_prop_id;
+	bool				error_prop;
 	/* To track the driver initialization status */
 	bool				initialized;
 };
