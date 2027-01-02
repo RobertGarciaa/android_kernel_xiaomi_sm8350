@@ -73,11 +73,13 @@ struct qrtr_server {
 	unsigned int port;
 
 	struct list_head qli;
+	struct rcu_head rcu;
 };
 
 struct qrtr_node {
 	unsigned int id;
 	struct xarray servers;
+	struct rcu_head rcu;
 };
 
 /* Max lookup limit is chosen based on the current platform requirements. If the
@@ -127,17 +129,24 @@ int qrtr_get_service_id(unsigned int node_id, unsigned int port_id)
 	struct qrtr_server *srv;
 	struct qrtr_node *node;
 	unsigned long index;
+	int ret = -EINVAL;
 
+	/* The name service can remove the entries at the same time */
+	rcu_read_lock();
 	node = xa_load(&nodes, node_id);
 	if (!node)
-		return -EINVAL;
+		goto out;
 
 	xa_for_each(&node->servers, index, srv) {
-		if (srv->node == node_id && srv->port == port_id)
-			return srv->service;
+		if (srv->node == node_id && srv->port == port_id) {
+			ret = srv->service;
+			break;
+		}
 	}
+out:
+	rcu_read_unlock();
 
-	return -EINVAL;
+	return ret;
 }
 EXPORT_SYMBOL(qrtr_get_service_id);
 
@@ -301,7 +310,7 @@ static struct qrtr_server *server_add(unsigned int service,
 			       srv->service, srv->instance, xa_err(old));
 			goto err;
 		} else {
-			kfree(old);
+			kfree_rcu(old, rcu);
 		}
 	}
 
@@ -345,7 +354,7 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
 		lookup_notify(&lookup->sq, srv, false);
 	}
 
-	kfree(srv);
+	kfree_rcu(srv, rcu);
 
 	return 0;
 }
@@ -440,7 +449,7 @@ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
 
 delete_node:
 	xa_erase(&nodes, from->sq_node);
-	kfree(node);
+	kfree_rcu(node, rcu);
 	node_count--;
 
 	return ret;

@@ -821,7 +821,7 @@ static void mhi_process_sfr(struct mhi_controller *mhi_cntrl,
 {
 	struct mhi_buf *mhi_buf = mhi_cntrl->rddm_image->mhi_buf;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
-	u8 *sfr_buf, *file_offset = info->file_offset;
+	u8 *sfr_buf, *pos, *file_offset = info->file_offset;
 	u32 file_size = info->file_size;
 	u32 rem_seg_len = info->rem_seg_len;
 	u32 seg_idx = info->seg_idx;
@@ -829,6 +829,7 @@ static void mhi_process_sfr(struct mhi_controller *mhi_cntrl,
 	sfr_buf = kzalloc(file_size + 1, GFP_KERNEL);
 	if (!sfr_buf)
 		return;
+	pos = sfr_buf;
 
 	while (file_size) {
 		/* file offset starting from seg base */
@@ -841,12 +842,12 @@ static void mhi_process_sfr(struct mhi_controller *mhi_cntrl,
 		}
 
 		if (file_size <= rem_seg_len) {
-			memcpy(sfr_buf, file_offset, file_size);
+			memcpy(pos, file_offset, file_size);
 			break;
 		}
 
-		memcpy(sfr_buf, file_offset, rem_seg_len);
-		sfr_buf += rem_seg_len;
+		memcpy(pos, file_offset, rem_seg_len);
+		pos += rem_seg_len;
 		file_size -= rem_seg_len;
 		rem_seg_len = 0;
 		seg_idx++;
