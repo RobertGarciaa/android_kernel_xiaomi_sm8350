@@ -251,7 +251,12 @@ static int gov_resume(struct devfreq *df)
 static void gov_stop(struct devfreq *df)
 {
 	struct memlat_node *node = df->data;
-	struct memlat_hwmon *hw = node->hw;
+	struct memlat_hwmon *hw;
+
+	/* devfreq_add_device() also stops a governor that failed to start */
+	if (!node)
+		return;
+	hw = node->hw;
 
 	sysfs_remove_group(&df->dev.kobj, node->attr_grp);
 	stop_monitor(df);

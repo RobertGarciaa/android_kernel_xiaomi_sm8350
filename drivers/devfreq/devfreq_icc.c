@@ -363,7 +363,22 @@ static struct platform_driver devfreq_icc_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
-module_platform_driver(devfreq_icc_driver);
+
+/*
+ * The monitors have to be there before the governors are started, so this
+ * driver comes after the ones in the device_initcall() level.
+ */
+static int __init devfreq_icc_init(void)
+{
+	return platform_driver_register(&devfreq_icc_driver);
+}
+late_initcall(devfreq_icc_init);
+
+static void __exit devfreq_icc_exit(void)
+{
+	platform_driver_unregister(&devfreq_icc_driver);
+}
+module_exit(devfreq_icc_exit);
 
 MODULE_DESCRIPTION("Device DDR bandwidth voting driver MSM SoCs");
 MODULE_LICENSE("GPL");
