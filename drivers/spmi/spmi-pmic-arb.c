@@ -1114,8 +1114,11 @@ static int pmic_arb_read_apid_map_v5(struct spmi_pmic_arb *pmic_arb)
 			break;
 
 		regval = readl_relaxed(pmic_arb->core + offset);
-		if (!regval)
+		if (!regval) {
+			/* 0 would mean that it belongs to this processor */
+			apidd->irq_ee = INVALID_EE;
 			continue;
+		}
 		ppid = (regval >> 8) & PMIC_ARB_PPID_MASK;
 		is_irq_ee = PMIC_ARB_CHAN_IS_IRQ_OWNER(regval);
 
