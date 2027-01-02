@@ -2417,6 +2417,7 @@ static int gen8_gmu_iommu_init(struct gen8_gmu_device *gmu)
 	gmu->domain = iommu_paging_domain_alloc(&gmu->pdev->dev);
 	if (IS_ERR(gmu->domain)) {
 		dev_err(&gmu->pdev->dev, "Unable to allocate GMU IOMMU domain\n");
+		gmu->domain = NULL;
 		return -ENODEV;
 	}
 
