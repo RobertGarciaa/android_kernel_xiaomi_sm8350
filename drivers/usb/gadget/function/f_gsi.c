@@ -648,6 +648,12 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 	log_event_dbg("IN: num_bufs:=%zu, buf_len=%zu\n",
 		d_port->in_request.num_bufs, d_port->in_request.buf_len);
 
+	/*
+	 * Set DWC3 endpoint mode to GSI for cases where disconnect/connect
+	 * channels occurs w/o bind(). (i.e. RNDIS adapter enable/disable)
+	 */
+	msm_ep_set_mode(d_port->in_ep, USB_EP_GSI);
+
 	ret = usb_gsi_ep_op(d_port->in_ep, &d_port->in_request,
 			GSI_EP_OP_PREPARE_TRBS);
 	if (ret) {
@@ -702,6 +708,10 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 		log_event_dbg("OUT: num_bufs:=%zu, buf_len=%zu\n",
 			d_port->out_request.num_bufs,
 			d_port->out_request.buf_len);
+
+		/* See the comment for the IN endpoint above */
+		msm_ep_set_mode(d_port->out_ep, USB_EP_GSI);
+
 		ret = usb_gsi_ep_op(d_port->out_ep, &d_port->out_request,
 			GSI_EP_OP_PREPARE_TRBS);
 		if (ret) {
@@ -1002,6 +1012,11 @@ static int gsi_ep_enable(struct f_gsi *gsi)
 			return ret;
 
 		log_event_dbg("%s: Enable IN ep", __func__);
+		/*
+		 * A bus reset comes here again w/o bind(), and the endpoint is
+		 * only configured for GSI if it has this mode.
+		 */
+		msm_ep_set_mode(gsi->d_port.in_ep, USB_EP_GSI);
 		ret = usb_gsi_ep_op(gsi->d_port.in_ep,
 				&gsi->d_port.in_request, GSI_EP_OP_CONFIG);
 		if (ret)
@@ -1015,6 +1030,7 @@ static int gsi_ep_enable(struct f_gsi *gsi)
 			return ret;
 
 		log_event_dbg("%s: Enable OUT ep", __func__);
+		msm_ep_set_mode(gsi->d_port.out_ep, USB_EP_GSI);
 		ret = usb_gsi_ep_op(gsi->d_port.out_ep,
 				&gsi->d_port.out_request, GSI_EP_OP_CONFIG);
 		if (ret) {
