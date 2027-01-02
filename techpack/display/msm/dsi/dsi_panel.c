@@ -5942,6 +5942,7 @@ int dsi_panel_enable(struct dsi_panel *panel)
 		}
 	}
 	panel->panel_initialized = true;
+	panel->power_mode = SDE_MODE_DPMS_ON;
 
 	if (panel->fod_hbm_enabled || panel->hbm_state)
 		rc = dsi_panel_set_hbm_status(panel, panel->fod_hbm_enabled,
