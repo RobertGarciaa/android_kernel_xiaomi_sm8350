@@ -1174,7 +1174,9 @@ static int cnss_setup_dms_mac(struct cnss_plat_data *plat_priv)
 			}
 		}
 		for (i = 0; i < CNSS_DMS_QMI_CONNECTION_WAIT_RETRY; i++) {
-			if (plat_priv->dms.mac_valid)
+			/* Waiting does not help if the modem has no address */
+			if (plat_priv->dms.mac_valid ||
+			    plat_priv->dms.nv_mac_not_prov)
 				break;
 
 			ret = cnss_qmi_get_dms_mac(plat_priv);
@@ -1182,7 +1184,7 @@ static int cnss_setup_dms_mac(struct cnss_plat_data *plat_priv)
 				break;
 			msleep(CNSS_DMS_QMI_CONNECTION_WAIT_MS);
 		}
-		if (!plat_priv->dms.mac_valid) {
+		if (!plat_priv->dms.nv_mac_not_prov && !plat_priv->dms.mac_valid) {
 			cnss_pr_err("Unable to get MAC from DMS after retries\n");
 			CNSS_ASSERT(0);
 			return -EINVAL;
