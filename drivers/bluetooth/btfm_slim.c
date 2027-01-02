@@ -550,10 +550,17 @@ static int btfm_slim_status(struct slim_device *sdev,
 	int ret = 0;
 	struct device *dev = &sdev->dev;
 	struct btfmslim *btfm_slim;
+
 	btfm_slim = dev_get_drvdata(dev);
+	if (!btfm_slim || status != SLIM_DEVICE_STATUS_UP ||
+	    btfm_slim->codec_registered)
+		return 0;
+
 	ret = btfm_slim_register_codec(btfm_slim);
 	if (ret)
 		BTFMSLIM_ERR("error, registering slimbus codec failed");
+	else
+		btfm_slim->codec_registered = true;
 	return ret;
 }
 
@@ -596,7 +603,6 @@ static int btfm_slim_probe(struct slim_device *slim)
 	btfm_slim->dev = &slim->dev;
 	ret = btpower_register_slimdev(&slim->dev);
 	if (ret < 0) {
-		btfm_slim_unregister_codec(&slim->dev);
 		ret = -EPROBE_DEFER;
 		goto dealloc;
 	}
@@ -613,9 +619,12 @@ static void btfm_slim_remove(struct slim_device *slim)
 	struct device *dev = &slim->dev;
 	struct btfmslim *btfm_slim = dev_get_drvdata(dev);
 	BTFMSLIM_DBG("");
+	if (btfm_slim->codec_registered) {
+		btfm_slim_unregister_codec(&slim->dev);
+		btfm_slim->codec_registered = false;
+	}
 	mutex_destroy(&btfm_slim->io_lock);
 	mutex_destroy(&btfm_slim->xfer_lock);
-	snd_soc_unregister_component(&slim->dev);
 	kfree(btfm_slim);
 }
 

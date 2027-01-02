@@ -63,6 +63,7 @@ struct btfmslim {
 	struct mutex io_lock;
 	struct mutex xfer_lock;
 	uint8_t enabled;
+	bool codec_registered;
 	uint32_t num_rx_port;
 	uint32_t num_tx_port;
 	uint32_t sample_rate;
