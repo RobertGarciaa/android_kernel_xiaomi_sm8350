@@ -291,6 +291,7 @@ struct afe_ctl {
 	struct notifier_block event_notifier;
 #ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
 	struct rtac_cal_block_data tfa_cal;
+	struct mutex tfa_cal_lock;
 	atomic_t tfa_state;
 #endif
 	/* FTM spk params */
@@ -1011,7 +1012,8 @@ static int32_t sp_make_afe_callback(uint32_t opcode, uint32_t *payload,
 		atomic_set(&this_afe.state, 0);
 	} else {
 		pr_debug("%s: status: %d", __func__, data_dest[0]);
-		atomic_set(&this_afe.state, -1);
+		atomic_set(&this_afe.status, data_dest[0]);
+		atomic_set(&this_afe.state, 0);
 	}
 
 	return 0;
@@ -1111,7 +1113,8 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 			aw_cal_unmap_memory();
 		#endif /*CONFIG_SND_SOC_AWINIC_AW882XX*/
 		#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
-			send_tfa_cal_unmap_memory();
+			this_afe.tfa_cal.map_data.map_handle = 0;
+			atomic_set(&this_afe.tfa_state, 0);
 		#endif
 
 		pr_debug("%s: reset event = %d %d apr[%pK]\n",
@@ -1210,10 +1213,7 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 		if (atomic_read(&this_afe.tfa_state) == 1 &&
 		    data->payload_size == sizeof(uint32_t)) {
 			atomic_set(&this_afe.status, payload[0]);
-			if (payload[0])
-				atomic_set(&this_afe.state, -1);
-			else
-				atomic_set(&this_afe.state, 0);
+			atomic_set(&this_afe.state, 0);
 			atomic_set(&this_afe.tfa_state, 0);
 			wake_up(&this_afe.wait[data->token]);
 			return 0;
@@ -12555,6 +12555,9 @@ int __init afe_init(void)
 	mutex_init(&this_afe.afe_cmd_lock);
 	mutex_init(&this_afe.afe_apr_lock);
 	mutex_init(&this_afe.afe_clk_lock);
+#ifdef CONFIG_SND_SOC_TFA9874_FOR_DAVI
+	mutex_init(&this_afe.tfa_cal_lock);
+#endif
 	for (i = 0; i < AFE_MAX_PORTS; i++) {
 		this_afe.afe_cal_mode[i] = AFE_CAL_MODE_DEFAULT;
 		this_afe.afe_sample_rates[i] = 0;
@@ -12613,6 +12616,15 @@ int send_tfa_cal_apr(void *buf, int cmd_size, bool bRead)
 	struct mem_mapping_hdr mem_hdr;
 	struct param_hdr_v3 param_hdr;
 
+	if (!buf || cmd_size <= 0 ||
+	    cmd_size > (int)(SZ_4K - sizeof(struct param_hdr_v3))) {
+		pr_err("%s: Invalid payload buf=%pK size=%d\n",
+		       __func__, buf, cmd_size);
+		return -EINVAL;
+	}
+
+	mutex_lock(&this_afe.tfa_cal_lock);
+
 	memset(&mem_hdr, 0x00, sizeof(mem_hdr));
 	memset(&param_hdr, 0x00, sizeof(param_hdr));
 
@@ -12640,12 +12652,6 @@ int send_tfa_cal_apr(void *buf, int cmd_size, bool bRead)
 	port_index = q6audio_get_port_index(port_id);
 	if (port_index >= AFE_MAX_PORTS) {
 		pr_err("%s: Invalid AFE port = 0x%x\n", __func__, port_id);
-		result = -EINVAL;
-		goto err;
-	}
-
-	if (cmd_size > (SZ_4K - sizeof(struct param_hdr_v3))) {
-		pr_err("%s: Invalid payload size = %d\n", __func__, cmd_size);
 		result = -EINVAL;
 		goto err;
 	}
@@ -12691,22 +12697,26 @@ int send_tfa_cal_apr(void *buf, int cmd_size, bool bRead)
 			resp += sizeof(struct param_hdr_v1);
 		}
 		if (result) {
+			atomic_set(&this_afe.tfa_state, 0);
 			pr_err("%s: get response from port 0x%x failed %d\n", __func__, port_id, result);
 			goto err;
 		}
 		memcpy(buf, resp, cmd_size);
 	}
 err:
+	mutex_unlock(&this_afe.tfa_cal_lock);
 	return result;
 }
 EXPORT_SYMBOL(send_tfa_cal_apr);
 
 void send_tfa_cal_unmap_memory(void)
 {
+	mutex_lock(&this_afe.tfa_cal_lock);
 	if (this_afe.tfa_cal.map_data.map_handle) {
 		if (afe_unmap_rtac_block(&this_afe.tfa_cal.map_data.map_handle))
 			this_afe.tfa_cal.map_data.map_handle = 0;
 	}
+	mutex_unlock(&this_afe.tfa_cal_lock);
 }
 EXPORT_SYMBOL(send_tfa_cal_unmap_memory);
 

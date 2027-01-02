@@ -1655,6 +1655,9 @@ static int wcd_mbhc_usbc_ana_event_handler(struct notifier_block *nb,
 		WCD_MBHC_REG_UPDATE_BITS(WCD_MBHC_L_DET_EN, 0);
 		WCD_MBHC_REG_UPDATE_BITS(WCD_MBHC_L_DET_EN, 1);
 	} else if (mode == TYPEC_ACCESSORY_NONE) {
+		bool locked = mbhc->mbhc_cb->lock_sleep ?
+			      mbhc->mbhc_cb->lock_sleep(mbhc, true) : false;
+
 		WCD_MBHC_RSC_LOCK(mbhc);
 		/* This drops the lock while it waits for the work */
 		if (mbhc->current_plug == MBHC_PLUG_TYPE_NONE &&
@@ -1668,20 +1671,22 @@ static int wcd_mbhc_usbc_ana_event_handler(struct notifier_block *nb,
 		 * insertion turned on.
 		 */
 		if (mbhc->current_plug == MBHC_PLUG_TYPE_NONE) {
-			/* Disable HW FSM */
+			/* Disable HW FSM while clocks/bus are still active */
 			WCD_MBHC_REG_UPDATE_BITS(WCD_MBHC_FSM_EN, 0);
 			WCD_MBHC_REG_UPDATE_BITS(WCD_MBHC_BTN_ISRC_CTL, 0);
 			mbhc->extn_cable_hph_rem = false;
 
 			WCD_MBHC_REG_UPDATE_BITS(WCD_MBHC_L_DET_EN, 0);
-			if (mbhc->mbhc_cb->clk_setup)
-				mbhc->mbhc_cb->clk_setup(mbhc->component,
-							 false);
 			/* Wait for an insertion again */
 			WCD_MBHC_REG_UPDATE_BITS(WCD_MBHC_MECH_DETECTION_TYPE,
 						 1);
+			if (mbhc->mbhc_cb->clk_setup)
+				mbhc->mbhc_cb->clk_setup(mbhc->component,
+							 false);
 		}
 		WCD_MBHC_RSC_UNLOCK(mbhc);
+		if (locked)
+			mbhc->mbhc_cb->lock_sleep(mbhc, false);
 	}
 	return 0;
 }
