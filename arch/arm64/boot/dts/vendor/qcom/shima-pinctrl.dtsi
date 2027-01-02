@@ -1662,7 +1662,8 @@
 
 			sd-cd {
 				pins = "gpio92";
-				bias-disable;
+				/* read by slot-gpio while the slot is off */
+				bias-pull-up;
 				drive-strength = <2>;
 			};
 		};
