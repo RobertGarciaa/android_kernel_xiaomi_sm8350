@@ -4013,7 +4013,11 @@ static struct platform_driver arm_smmu_driver = {
 	},
 	.probe	= arm_smmu_device_probe,
 	.remove = arm_smmu_device_remove,
-	.shutdown = arm_smmu_device_shutdown,
+	/*
+	 * No .shutdown, as on msm-5.4: USB, WLAN and IPA keep running until
+	 * the SoC is reset. With the translation turned off their IOVAs would
+	 * be taken as physical addresses, which are DDR here.
+	 */
 };
 
 static int __init arm_smmu_init(void)
