@@ -2990,6 +2990,8 @@
 
 	msm_fastrpc: qcom,msm_fastrpc {
 		compatible = "qcom,msm-fastrpc-compute";
+		#address-cells = <1>;
+		#size-cells = <1>;
 		qcom,adsp-remoteheap-vmid = <22 37>;
 		qcom,fastrpc-adsp-audio-pdr;
 		qcom,fastrpc-adsp-sensors-pdr;
@@ -3791,6 +3793,8 @@
 
 	ipa_hw: qcom,ipa@1e00000 {
 		compatible = "qcom,ipa";
+		#address-cells = <1>;
+		#size-cells = <1>;
 		mboxes = <&qmp_aop 0>;
 		reg =
 			<0x1e00000 0x84000>,

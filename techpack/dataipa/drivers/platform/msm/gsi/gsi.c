@@ -1298,6 +1298,10 @@ int gsi_map_base(phys_addr_t gsi_base_addr, u32 gsi_size, enum gsi_ver ver)
 		return -GSI_STATUS_NODEV;
 	}
 
+	/* still mapped when the IPA is probed again after a deferral */
+	if (gsi_ctx->base)
+		return 0;
+
 	gsi_ctx->base = devm_ioremap(
 		gsi_ctx->dev, gsi_base_addr, gsi_size);
 

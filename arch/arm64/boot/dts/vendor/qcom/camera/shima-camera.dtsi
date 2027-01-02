@@ -403,6 +403,8 @@
 
 	qcom,cam_smmu {
 		compatible = "qcom,msm-cam-smmu", "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
 		status = "ok";
 
 		msm_cam_smmu_ife {

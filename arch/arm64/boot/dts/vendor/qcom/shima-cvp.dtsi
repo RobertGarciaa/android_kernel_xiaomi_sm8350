@@ -6,6 +6,8 @@
 &soc {
 	msm_cvp: qcom,cvp@ab00000 {
 		compatible = "qcom,msm-cvp", "qcom,shima-cvp";
+		#address-cells = <1>;
+		#size-cells = <1>;
 		status = "ok";
 		reg = <0xab00000 0x100000>;
 		interrupts = <GIC_SPI 234 IRQ_TYPE_LEVEL_HIGH>;
