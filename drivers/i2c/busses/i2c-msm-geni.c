@@ -290,10 +290,16 @@ struct geni_i2c_clk_fld {
 	u8	t_cycle;
 };
 
+/*
+ * The SCL counters have to fit the I2C firmware of the serial engines. These
+ * are the ones of msm-5.4, for the firmware of lahaina and shima (0x103).
+ * Newer kernels have {7, 10, 12, 26}, {2, 3 or 5, 11, 22} and {1, 2, 8, 18}
+ * here, which are made for firmware 0x203 and above.
+ */
 static struct geni_i2c_clk_fld geni_i2c_clk_map[] = {
-	{KHz(100), 7, 10, 12, 26},
-	{KHz(400), 2,  3, 11, 22},
-	{KHz(1000), 1, 2,  8, 18},
+	{KHz(100), 7, 10, 11, 26},
+	{KHz(400), 2,  7, 10, 24},
+	{KHz(1000), 1, 3,  9, 18},
 };
 
 static struct geni_i2c_clk_fld geni_i2c_hub_clk_map[] = {
