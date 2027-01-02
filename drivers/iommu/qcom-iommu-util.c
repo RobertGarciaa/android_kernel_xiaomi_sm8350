@@ -576,6 +576,13 @@ static inline unsigned long iovad_get_max_align_shift(struct iova_domain *iovad)
 	return (unsigned long)max_shift;
 }
 
+/*
+ * The 5.4 kernel capped the alignment of every domain with
+ * CONFIG_IOMMU_IOVA_ALIGNMENT=9, so its device trees do not carry
+ * "qcom,iova-max-align-shift".
+ */
+#define QCOM_IOVAD_DEFAULT_MAX_ALIGN_SHIFT	9
+
 static void init_iovad_attr(void *unused, struct device *dev,
 		struct iova_domain *iovad)
 {
@@ -583,13 +590,18 @@ static void init_iovad_attr(void *unused, struct device *dev,
 	u32 shift;
 
 	node = dev->of_node;
-	/* The 5.4 msm_vidc selected best fit for its context banks itself */
+	/*
+	 * The 5.4 msm_vidc and camera drivers selected best fit for their
+	 * context banks themselves.
+	 */
 	if (of_property_read_bool(node, "qcom,iova-best-fit") ||
-	    of_device_is_compatible(node, "qcom,msm-vidc,context-bank"))
+	    of_device_is_compatible(node, "qcom,msm-vidc,context-bank") ||
+	    of_device_is_compatible(node, "qcom,msm-cam-smmu-cb"))
 		iovad_set_best_fit_iova(iovad);
 
-	if (!of_property_read_u32(node, "qcom,iova-max-align-shift", &shift))
-		iovad_set_max_align_shift(iovad, (unsigned long)shift);
+	if (of_property_read_u32(node, "qcom,iova-max-align-shift", &shift))
+		shift = QCOM_IOVAD_DEFAULT_MAX_ALIGN_SHIFT;
+	iovad_set_max_align_shift(iovad, (unsigned long)shift);
 }
 
 static void register_iommu_iovad_init_alloc_algo_vh(void)
