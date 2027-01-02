@@ -202,7 +202,7 @@ static int sde_hw_get_axi_halt_status(struct sde_hw_vbif *vbif)
 	int ctrl = 0;
 
 	return read_poll_timeout(sde_reg_read, ctrl, (ctrl & BIT(0)),
-			100, false, 4000, c, VBIF_AXI_HALT_CTRL1);
+			100, 4000, false, c, VBIF_AXI_HALT_CTRL1);
 }
 
 static void sde_hw_set_qos_remap(struct sde_hw_vbif *vbif,
