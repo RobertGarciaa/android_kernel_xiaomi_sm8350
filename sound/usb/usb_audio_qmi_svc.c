@@ -170,15 +170,17 @@ enum usb_qmi_audio_format {
 };
 
 #define uaudio_print(level, fmt, ...) do { \
-	ipc_log_string(uaudio_svc->uaudio_ipc_log, "%s%s: " fmt, "", __func__,\
-			##__VA_ARGS__); \
+	if (uaudio_svc && uaudio_svc->uaudio_ipc_log) \
+		ipc_log_string(uaudio_svc->uaudio_ipc_log, "%s%s: " fmt, "", __func__,\
+				##__VA_ARGS__); \
 	printk("%s%s: " fmt, level, __func__, ##__VA_ARGS__); \
 	} while (0)
 
 #ifdef CONFIG_DYNAMIC_DEBUG
 #define uaudio_dbg(fmt, ...) do { \
-	ipc_log_string(uaudio_svc->uaudio_ipc_log, "%s: " fmt, __func__,\
-			##__VA_ARGS__); \
+	if (uaudio_svc && uaudio_svc->uaudio_ipc_log) \
+		ipc_log_string(uaudio_svc->uaudio_ipc_log, "%s: " fmt, __func__,\
+				##__VA_ARGS__); \
 	dynamic_pr_debug("%s: " fmt, __func__, ##__VA_ARGS__); \
 	} while (0)
 #else

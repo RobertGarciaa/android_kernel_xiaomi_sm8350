@@ -1782,6 +1782,13 @@ static int haptics_wait_brake_complete(struct haptics_chip *chip)
 	} while (--timeout);
 
 	if (timeout == 0) {
+		/*
+		 * If SWR play is active in the background, HPWR_DISABLED will
+		 * not be set and toggling HAPTICS_EN would glitch hBoost.
+		 */
+		if (is_swr_play_enabled(chip))
+			return 0;
+
 		dev_warn(chip->dev, "poll HPWR_DISABLED failed after stopped play\n");
 		return haptics_toggle_module_enable(chip);
 	}
@@ -2597,7 +2604,7 @@ static u32 get_play_length_effect_us(struct haptics_effect *effect)
 	if ((effect->src == PATTERN1 || effect->src == PATTERN2)
 			&& effect->pattern)
 		length_us += effect->pattern->play_length_us;
-	else if (effect->src == FIFO && effect->fifo)
+	else if ((effect->src == FIFO || effect->src == PATTERN_MEM) && effect->fifo)
 		length_us += effect->fifo->play_length_us;
 
 	return length_us;
