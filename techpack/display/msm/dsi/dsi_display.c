@@ -9,8 +9,10 @@
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/err.h>
+#include <linux/io.h>
 #include <linux/version.h>
 #include <linux/ktime.h>
+#include <linux/pinctrl/qcom-pinctrl.h>
 
 #include "msm_drv.h"
 #include "sde_connector.h"
@@ -458,6 +460,9 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 	struct platform_device *pdev;
 	struct device *dev;
 	unsigned int te_irq;
+	struct resource te_res;
+	void __iomem *te_cfg = NULL;
+	u32 te_cfg_val = 0;
 
 	pdev = display->pdev;
 	if (!pdev) {
@@ -487,9 +492,25 @@ static void dsi_display_register_te_irq(struct dsi_display *display)
 	/* Avoid deferred spurious irqs with disable_irq() */
 	irq_set_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
 
+	/*
+	 * The pin driver switches a pin to the GPIO function when its
+	 * interrupt is requested. The MDP needs this one as mdp_vsync, so put
+	 * the setting back afterwards.
+	 */
+	if (msm_gpio_get_pin_address(display->disp_te_gpio, &te_res))
+		te_cfg = ioremap(te_res.start, sizeof(u32));
+	if (te_cfg)
+		te_cfg_val = readl_relaxed(te_cfg);
+
 	rc = devm_request_irq(dev, te_irq, dsi_display_panel_te_irq_handler,
 			      IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 			      "TE_GPIO", display);
+
+	if (te_cfg) {
+		writel_relaxed(te_cfg_val, te_cfg);
+		iounmap(te_cfg);
+	}
+
 	if (rc) {
 		DSI_ERR("TE request_irq failed for ESD rc:%d\n", rc);
 		irq_clear_status_flags(te_irq, IRQ_DISABLE_UNLAZY);
@@ -909,7 +930,7 @@ static void dsi_display_release_te_irq(struct dsi_display *display)
 
 	te_irq = gpio_to_irq(display->disp_te_gpio);
 	if (te_irq)
-		free_irq(te_irq, display);
+		devm_free_irq(&display->pdev->dev, te_irq, display);
 }
 
 static int dsi_display_status_check_te(struct dsi_display *display,
@@ -931,8 +952,8 @@ static int dsi_display_status_check_te(struct dsi_display *display,
 		if (!wait_for_completion_timeout(&display->esd_te_gate,
 					esd_te_timeout)) {
 			DSI_ERR("TE check failed\n");
-			dsi_display_change_te_irq_status(display, false);
-			return -EINVAL;
+			rc = -EINVAL;
+			break;
 		}
 	}
 
@@ -1025,14 +1046,14 @@ int dsi_display_check_status(struct drm_connector *connector, void *display,
 		panel->esd_config.esd_enabled = false;
 	}
 
-	if (rc <= 0 && te_check_override)
+	/*
+	 * After a frame timeout the panel may still answer but send no TE.
+	 * Only call it alive if both are fine.
+	 */
+	if (rc > 0 && te_check_override)
 		rc = dsi_display_status_check_te(dsi_display, te_rechecks);
-	if (rc > 0) {
+	if (rc > 0)
 		dsi_display_set_ctrl_esd_check_flag(dsi_display, false);
-		if (te_check_override && panel->esd_config.esd_enabled == false)
-			rc = dsi_display_status_check_te(dsi_display,
-					te_rechecks);
-	}
 
 	/* Handle Panel failures during display disable sequence */
 	if (rc <=0)
