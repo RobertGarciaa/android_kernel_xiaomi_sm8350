@@ -647,6 +647,13 @@ static int ucsi_setup(struct ucsi_dev *udev)
 
 	ucsi_set_drvdata(udev->ucsi, udev);
 
+	/*
+	 * The charger firmware of this generation can crash when it is asked
+	 * for the PDOs of a partner, and has no sane PDOs of its own before a
+	 * PD partner is there. Mainline sets the same quirks for qcm6490.
+	 */
+	udev->ucsi->quirks = UCSI_NO_PARTNER_PDOS | UCSI_DELAY_DEVICE_PDOS;
+
 	rc = ucsi_register(udev->ucsi);
 	if (rc) {
 		dev_err(udev->dev, "ucsi_register failed rc=%d\n", rc);
