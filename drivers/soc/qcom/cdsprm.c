@@ -1131,7 +1131,11 @@ static int cdsprm_rpmsg_callback(struct rpmsg_device *dev, void *data,
 	} else if (msg->feature_id == SYSMON_CDSP_DCVS_CLIENTS_RX_STATUS) {
 		gcdsprm.dcvs_clients_votes.status = 0;
 		memset(&gcdsprm.dcvs_clients_votes, 0, sizeof(gcdsprm.dcvs_clients_votes));
-		memcpy(&gcdsprm.dcvs_clients_votes, &msg_v2->fs.dcvs_clients_votes, msg_v2->size);
+		/* The size of the message includes its header */
+		if (len > offsetof(struct sysmon_msg_v2, fs))
+			memcpy(&gcdsprm.dcvs_clients_votes, &msg_v2->fs.dcvs_clients_votes,
+				min_t(size_t, len - offsetof(struct sysmon_msg_v2, fs),
+					sizeof(gcdsprm.dcvs_clients_votes)));
 		complete(&gcdsprm.dcvs_clients_votes_complete);
 		dev_dbg(&dev->dev, "Received DCVS clients information");
 	} else {

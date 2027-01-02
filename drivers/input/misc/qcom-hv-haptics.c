@@ -629,6 +629,7 @@ struct haptics_chip {
 	struct delayed_work		hbst_off_work;
 	struct notifier_block		hboost_nb;
 	struct mutex			vmax_lock;
+	struct mutex			status_lock;
 	struct work_struct		set_gain_work;
 	int				fifo_empty_irq;
 	int				haptic_gpio;
@@ -1008,6 +1009,9 @@ static int haptics_get_status_data(struct haptics_chip *chip,
 		"BRAKE_CAL_SCALAR",
 	};
 	const char *name = NULL;
+
+	/* Selecting a status and reading it belong together */
+	guard(mutex)(&chip->status_lock);
 
 	mod_sel_val[0] = sel & 0xff;
 	mod_sel_val[1] = (sel >> 8) & 0xff;
@@ -5181,6 +5185,7 @@ static int haptics_probe(struct platform_device *pdev)
 	}
 
 	mutex_init(&chip->vmax_lock);
+	mutex_init(&chip->status_lock);
 
 	rc = haptics_hw_init(chip);
 	if (rc < 0) {
