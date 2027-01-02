@@ -702,6 +702,13 @@ static long dsi_pll_pclk_round_rate(struct clk_hw *hw, unsigned long rate,
 	return pll_res->pclk_rate;
 }
 
+/* Without the splash screen of the boot loader the PLL may have no power */
+static bool dsi_pll_5nm_gdsc_is_off(struct dsi_pll_resource *pll)
+{
+	return pll->gdsc_base &&
+		!(DSI_PLL_REG_R(pll->gdsc_base, 0x0) & BIT(31));
+}
+
 static unsigned long dsi_pll_vco_recalc_rate(struct dsi_pll_resource *pll)
 {
 	u64 ref_clk;
@@ -772,6 +779,9 @@ static unsigned long dsi_pll_byteclk_recalc_rate(struct clk_hw *hw,
 		return  pll->byteclk_rate;
 	}
 
+	if (dsi_pll_5nm_gdsc_is_off(pll))
+		return 0;
+
 	vco_rate = dsi_pll_vco_recalc_rate(pll);
 
 	phy_post_div = dsi_pll_get_phy_post_div(pll);
@@ -812,6 +822,9 @@ static unsigned long dsi_pll_pclk_recalc_rate(struct clk_hw *hw,
 				pll->pclk_rate, parent_rate);
 		return pll->pclk_rate;
 	}
+
+	if (dsi_pll_5nm_gdsc_is_off(pll))
+		return 0;
 
 	vco_rate = dsi_pll_vco_recalc_rate(pll);
 
