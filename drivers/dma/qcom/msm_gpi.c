@@ -2369,7 +2369,7 @@ static void gpi_process_xfer_compl_event(struct gpii_chan *gpii_chan,
 {
 	struct gpii *gpii = gpii_chan->gpii;
 	struct gpi_ring *ch_ring = gpii_chan->ch_ring;
-	void *ev_rp = to_virtual(ch_ring, compl_event->ptr);
+	void *ev_rp;
 	struct virt_dma_desc *vd;
 	struct msm_gpi_dma_async_tx_cb_param *tx_cb_param;
 	struct gpi_desc *gpi_desc;
@@ -2386,6 +2386,20 @@ static void gpi_process_xfer_compl_event(struct gpii_chan *gpii_chan,
 				      __LINE__);
 		return;
 	}
+
+	/* the read pointer of the ring must not be set from a wrong address */
+	if (compl_event->ptr < ch_ring->phys_addr ||
+	    compl_event->ptr >= ch_ring->phys_addr + ch_ring->len) {
+		GPII_ERR(gpii, gpii_chan->chid,
+			 "TRE address 0x%llx is not in the ring 0x%llx-0x%llx\n",
+			 (u64)compl_event->ptr, (u64)ch_ring->phys_addr,
+			 (u64)ch_ring->phys_addr + ch_ring->len);
+		gpi_generate_cb_event(gpii_chan, MSM_GPI_QUP_EOT_DESC_MISMATCH,
+				      __LINE__);
+		return;
+	}
+
+	ev_rp = to_virtual(ch_ring, compl_event->ptr);
 
 	spin_lock_irqsave(&gpii_chan->vc.lock, flags);
 	vd = vchan_next_desc(&gpii_chan->vc);
