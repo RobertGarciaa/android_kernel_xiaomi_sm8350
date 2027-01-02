@@ -92,6 +92,7 @@
 
 /* Per spec.max 40 bytes per received message */
 #define SLIM_MSGQ_BUF_LEN	40
+#define SLIM_MSG_RESPONSE_HDR_LEN	4
 #define QCOM_SLIM_NGD_DESC_NUM	30
 
 #define SLIM_MSG_ASM_FIRST_WORD(l, mt, mc, dt, ad) \
@@ -705,7 +706,14 @@ static void qcom_slim_ngd_rx(struct qcom_slim_ngd_ctrl *ctrl, u8 *buf)
 	    mt == SLIM_MSG_MT_SRC_REFERRED_USER) ||
 		(mc == SLIM_USR_MC_GENERIC_ACK &&
 		 mt == SLIM_MSG_MT_SRC_REFERRED_USER)) {
-		slim_msg_response(&ctrl->ctrl, &buf[4], buf[3], len - 4);
+		/* The length field is 5 bits, so it always fits the buffer */
+		if (len < SLIM_MSG_RESPONSE_HDR_LEN) {
+			SLIM_WARN(ctrl, "Invalid response len:%d mc:0x%x\n", len, mc);
+			return;
+		}
+
+		slim_msg_response(&ctrl->ctrl, &buf[4], buf[3],
+				  len - SLIM_MSG_RESPONSE_HDR_LEN);
 		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
 	}
 }
