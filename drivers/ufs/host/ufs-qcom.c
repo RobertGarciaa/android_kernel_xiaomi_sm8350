@@ -5554,6 +5554,14 @@ static void ufs_qcom_update_sdev(void *param, struct scsi_device *sdev)
 	sdev->broken_fua = 1;
 }
 
+static void ufs_qcom_hook_use_threaded_intr(void *param, struct ufs_hba *hba,
+					bool *use_threaded)
+{
+	/* Without MCQ the thread is only an extra wakeup for every request */
+	if (!is_mcq_enabled(hba))
+		*use_threaded = false;
+}
+
 /*
  * Refer: common/include/trace/hooks/ufshcd.h for available hooks
  */
@@ -5570,6 +5578,8 @@ static void ufs_qcom_register_hooks(void)
 	register_trace_android_vh_ufs_check_int_errors(
 				ufs_qcom_hook_check_int_errors, NULL);
 	register_trace_android_vh_ufs_update_sdev(ufs_qcom_update_sdev, NULL);
+	register_trace_android_vh_ufs_use_threaded_intr(
+				ufs_qcom_hook_use_threaded_intr, NULL);
 }
 
 #ifdef CONFIG_ARM_QCOM_CPUFREQ_HW
