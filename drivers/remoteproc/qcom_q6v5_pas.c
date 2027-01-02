@@ -1018,7 +1018,7 @@ int rproc_set_state(struct rproc *rproc, bool state)
 	}
 
 	adsp = (struct qcom_adsp *)rproc->priv;
-	if (!adsp->q6v5.running) {
+	if (!atomic_read(&adsp->q6v5.running)) {
 		dev_err(adsp->dev, "rproc is not running\n");
 		return -EINVAL;
 	} else if (!adsp->q6v5.handover_issued) {
@@ -1448,7 +1448,7 @@ timer_setup:
 		dev_err(adsp->dev, "Timed out on ping/pong, assuming device crashed\n");
 		rproc->state = RPROC_CRASHED;
 	}
-	adsp->q6v5.running = true;
+	atomic_set(&adsp->q6v5.running, 1);
 	return ret;
 }
 

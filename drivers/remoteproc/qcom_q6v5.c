@@ -56,7 +56,7 @@ int qcom_q6v5_prepare(struct qcom_q6v5 *q6v5)
 	reinit_completion(&q6v5->start_done);
 	reinit_completion(&q6v5->stop_done);
 
-	q6v5->running = true;
+	atomic_set(&q6v5->running, 1);
 	q6v5->handover_issued = false;
 
 	enable_irq(q6v5->handover_irq);
@@ -291,8 +291,11 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 	if (q6v5->early_boot && !completion_done(&q6v5->subsys_booted))
 		complete(&q6v5->subsys_booted);
 
-	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
-	if (!q6v5->running) {
+	/*
+	 * Sometimes the stop triggers a watchdog rather than a stop-ack. One
+	 * crash can also raise both interrupts, only the first one counts.
+	 */
+	if (!atomic_xchg(&q6v5->running, 0)) {
 		dev_info(q6v5->dev, "received wdog irq while q6 is offline\n");
 		complete(&q6v5->stop_done);
 		return IRQ_HANDLED;
@@ -307,7 +310,6 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 		dev_err(q6v5->dev, "watchdog without message\n");
 	}
 
-	q6v5->running = false;
 	dev_err(q6v5->dev, "rproc recovery state: %s\n",
 		q6v5->rproc->recovery_disabled ?
 		"disabled and lead to device crash" :
@@ -333,7 +335,7 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 	if (q6v5->early_boot && !completion_done(&q6v5->subsys_booted))
 		complete(&q6v5->subsys_booted);
 
-	if (!q6v5->running) {
+	if (!atomic_xchg(&q6v5->running, 0)) {
 		dev_info(q6v5->dev, "received fatal irq while q6 is offline\n");
 		return IRQ_HANDLED;
 	}
@@ -356,7 +358,6 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 	}
 #endif
 
-	q6v5->running = false;
 	dev_err(q6v5->dev, "rproc recovery state: %s\n",
 		q6v5->rproc->recovery_disabled ? "disabled and lead to device crash" :
 		"enabled and kick reovery process");
@@ -444,7 +445,7 @@ int qcom_q6v5_request_stop(struct qcom_q6v5 *q6v5, struct qcom_sysmon *sysmon)
 {
 	int ret;
 
-	q6v5->running = false;
+	atomic_set(&q6v5->running, 0);
 
 	/* Don't perform SMP2P dance if sysmon already shut
 	 * down the remote or if it isn't running

@@ -6,6 +6,7 @@
 #ifndef __QCOM_Q6V5_H__
 #define __QCOM_Q6V5_H__
 
+#include <linux/atomic.h>
 #include <linux/kernel.h>
 #include <linux/completion.h>
 
@@ -57,7 +58,7 @@ struct qcom_q6v5 {
 	int crash_stack;
 	unsigned int smem_host_id;
 
-	bool running;
+	atomic_t running;
 
 	void (*handover)(struct qcom_q6v5 *q6v5);
 	unsigned long long seq;
